@@ -43,8 +43,8 @@ defineProps({
   right: 0;
   bottom: 0;
   background-color: rgba(255, 255, 255, 0.25);
-  backdrop-filter: blur(1.5px);
-  -webkit-backdrop-filter: blur(1.5px);
+  /* backdrop-filter: blur(1.5px); */
+  /* -webkit-backdrop-filter: blur(1.5px); */
 }
 
 :global(body.dark-theme) .loading-container.full-page {
