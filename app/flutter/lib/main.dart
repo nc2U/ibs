@@ -1,8 +1,10 @@
+import 'dart:developer' as developer;
 import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'core/providers/theme_provider.dart';
@@ -19,11 +21,11 @@ Future<void> main() async {
   // ── 전역 런타임 에러 바운더리 (Crash Shield & 로깅) ──────────────────────
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
-    debugPrint('🚨 [FlutterError] ${details.exceptionAsString()}');
+    _reportError('FlutterError', details.exception, details.stack);
   };
 
   PlatformDispatcher.instance.onError = (error, stack) {
-    debugPrint('🚨 [PlatformDispatcher] Unhandled async error: $error\n$stack');
+    _reportError('PlatformDispatcher', error, stack);
     return true; // 에러 흡수 및 비정상 프로세스 강제 종료 방지
   };
 
@@ -61,24 +63,54 @@ Future<void> main() async {
     );
   };
 
-  // 한국어 로케일 및 날짜 포맷 초기화
-  await initializeDateFormatting('ko_KR', null);
-
-  // Firebase 초기화 및 백그라운드 푸시 리스너 등록
-  try {
-    if (Firebase.apps.isEmpty) {
-      await Firebase.initializeApp();
-    }
-    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
-  } catch (e) {
-    debugPrint('⚠️ [Main] Firebase background init skipped: $e');
-  }
+  // 날짜 포맷 초기화와 Firebase 초기화는 서로 독립적이므로 병렬 실행
+  await Future.wait([
+    initializeDateFormatting('ko_KR', null),
+    _initFirebase(),
+  ]);
 
   runApp(
     const ProviderScope(
       child: IBSApp(),
     ),
   );
+}
+
+/// Firebase 초기화 성공 여부 (Crashlytics 전송 가능 여부)
+bool _firebaseReady = false;
+
+/// Firebase 초기화 및 백그라운드 푸시 리스너 등록. 실패해도 앱은 계속 실행된다.
+Future<void> _initFirebase() async {
+  try {
+    if (Firebase.apps.isEmpty) {
+      await Firebase.initializeApp();
+    }
+    _firebaseReady = true;
+    // 릴리스 빌드에서만 원격 수집
+    await FirebaseCrashlytics.instance
+        .setCrashlyticsCollectionEnabled(kReleaseMode);
+    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+  } catch (e, stack) {
+    _reportError('Firebase init failed', e, stack);
+  }
+}
+
+/// 에러 보고 단일 진입점. 로컬 로그 + (Firebase 초기화 성공 시) Crashlytics 전송.
+void _reportError(String tag, Object error, StackTrace? stack) {
+  developer.log(
+    '🚨 [$tag] $error',
+    name: 'IBS',
+    error: error,
+    stackTrace: stack,
+    level: 1000,
+  );
+
+  // 디버그 모드에서는 수집하지 않음 (setCrashlyticsCollectionEnabled 참고)
+  if (_firebaseReady) {
+    FirebaseCrashlytics.instance
+        .recordError(error, stack, reason: tag)
+        .catchError((_) {});
+  }
 }
 
 class IBSApp extends ConsumerWidget {
@@ -90,7 +122,8 @@ class IBSApp extends ConsumerWidget {
     final themeMode = ref.watch(themeModeProvider);
 
     // 앱 시작 시 네트워크 모니터를 초기화 (warm-up)
-    ref.watch(networkMonitorProvider);
+    // (watch 시 상태 변경마다 MaterialApp 전체가 rebuild 되므로 listen 사용)
+    ref.listen(networkMonitorProvider, (_, __) {});
 
     return MaterialApp.router(
       title: 'IBS 웍스',
