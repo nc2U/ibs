@@ -4,7 +4,6 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_core/firebase_core.dart';
-import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'core/providers/theme_provider.dart';
@@ -76,26 +75,20 @@ Future<void> main() async {
   );
 }
 
-/// Firebase 초기화 성공 여부 (Crashlytics 전송 가능 여부)
-bool _firebaseReady = false;
-
 /// Firebase 초기화 및 백그라운드 푸시 리스너 등록. 실패해도 앱은 계속 실행된다.
 Future<void> _initFirebase() async {
   try {
     if (Firebase.apps.isEmpty) {
       await Firebase.initializeApp();
     }
-    _firebaseReady = true;
-    // 릴리스 빌드에서만 원격 수집
-    await FirebaseCrashlytics.instance
-        .setCrashlyticsCollectionEnabled(kReleaseMode);
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
   } catch (e, stack) {
     _reportError('Firebase init failed', e, stack);
   }
 }
 
-/// 에러 보고 단일 진입점. 로컬 로그 + (Firebase 초기화 성공 시) Crashlytics 전송.
+/// 에러 보고 단일 진입점. 릴리스에서도 로그가 남도록 developer.log 사용.
+/// TODO: 원격 에러 수집(Crashlytics/Sentry 등) 도입 시 이곳에서 전송.
 void _reportError(String tag, Object error, StackTrace? stack) {
   developer.log(
     '🚨 [$tag] $error',
@@ -104,13 +97,6 @@ void _reportError(String tag, Object error, StackTrace? stack) {
     stackTrace: stack,
     level: 1000,
   );
-
-  // 디버그 모드에서는 수집하지 않음 (setCrashlyticsCollectionEnabled 참고)
-  if (_firebaseReady) {
-    FirebaseCrashlytics.instance
-        .recordError(error, stack, reason: tag)
-        .catchError((_) {});
-  }
 }
 
 class IBSApp extends ConsumerWidget {
