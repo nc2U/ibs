@@ -130,7 +130,7 @@ const openAccountDrilldown = async (row: MonthlySummaryRow, sort: 1 | 2) => {
 const loadMoreDrill = () => fetchDrillPage(drillPage.value + 1)
 
 watch(
-  () => props.company,
+  () => [props.company, summary.value?.from_date, summary.value?.to_date],
   () => {
     drillSeq++
     drillModalVisible.value = false

@@ -327,25 +327,36 @@ export const useComLedger = defineStore('comLedger', () => {
     comLedgerLastDealList.value.length ? comLedgerLastDealList.value[0] : null,
   )
 
+  let balanceByAccSeq = 0
+  let dailyTxSeq = 0
+
   const fetchComLedgerBalanceByAccList = async (payload: {
     company: number
     date: string
     is_balance?: '' | 'true'
   }) => {
     const { company, date, is_balance = '' } = payload
+    const seq = ++balanceByAccSeq
     return await api
       .get(
         `/ledger/company-transaction/balance_by_account/?company=${company}&date=${date}&is_balance=${is_balance}`,
       )
-      .then(res => (comLedgerBalanceByAccList.value = res.data))
+      .then(res => {
+        if (seq === balanceByAccSeq) comLedgerBalanceByAccList.value = res.data
+        return res.data
+      })
       .catch(err => errorHandle(err))
   }
 
   const fetchDateLedgerTransactionList = async (payload: { company: number; date: string }) => {
     const { company, date } = payload
+    const seq = ++dailyTxSeq
     return await api
       .get(`/ledger/company-transaction/daily_transactions/?company=${company}&date=${date}`)
-      .then(res => (dateLedgerTransactions.value = res.data.results))
+      .then(res => {
+        if (seq === dailyTxSeq) dateLedgerTransactions.value = res.data.results
+        return res.data.results
+      })
       .catch(err => errorHandle(err))
   }
 

@@ -27,6 +27,7 @@ watch(date, val => {
     date.value = getToday()
     return
   }
+  if (val === props.value) return // 부모가 내려준 값 동기화는 재emit하지 않음
   setDate()
 })
 const setDate = () => emit('set-date', date.value)
