@@ -22,5 +22,7 @@ overrides:
   minimatch: '>=11.0.3'
   # minimatch 11 은 brace-expansion 5.x 가 필요 (위의 전역 1.1.x 고정과 충돌 방지)
   'minimatch>brace-expansion': '^5.0.12'
+  # glob 13.0.5~14.0.5: ignore 패턴 braceExpandMax 누락 (Dependabot #376) → js-beautify(@vue/test-utils, dev) 경유분만 14.0.6+ 로 고정
+  'js-beautify>glob': '^14.0.6'
 
 minimumReleaseAge: 0
