@@ -32,7 +32,7 @@ const canLedgerCreate = computed(() =>
 const canAccessProject = (projId?: number | null) =>
   projId ? can(PERM.LEDGER_READ, projId) : can(PERM.LEDGER_READ)
 
-const listControl = ref()
+const listControl = ref<InstanceType<typeof ListController> | null>(null)
 const [route, router] = [useRoute() as Loaded & { name: string }, useRouter()]
 
 const highlightId = computed(() => {
@@ -49,13 +49,28 @@ const loadImprest = () => localStorage.getItem(IMPREST_KEY) === 'all'
 
 const imprest = ref(loadImprest()) // 운영계좌 내역 포함 여부
 
-const setImprest = () => {
-  if (!project.value || !canAccessProject(project.value)) return
-  dataFilter.value.page = 1
-  imprest.value = !imprest.value
-  const is_imprest = imprest.value ? 'all' : 'false'
-  localStorage.setItem(IMPREST_KEY, is_imprest)
-  fetchProBankTransList({ ...dataFilter.value, project: project.value, is_imprest })
+let imprestBusy = false
+const setImprest = async () => {
+  if (!project.value || !canAccessProject(project.value) || imprestBusy) return
+  imprestBusy = true
+  const prevImprest = imprest.value
+  const prevPage = dataFilter.value.page
+  const next = !prevImprest
+  try {
+    proLedgerStore.proBankTransFilter.page = 1
+    imprest.value = next
+    const is_imprest = next ? 'all' : 'false'
+    await fetchProBankTransList({ ...dataFilter.value, project: project.value, is_imprest })
+    // 조회 성공 후에만 설정을 저장 (실패 시 UI/저장값 불일치 방지)
+    localStorage.setItem(IMPREST_KEY, is_imprest)
+  } catch (err) {
+    console.error('Error toggling imprest:', err)
+    imprest.value = prevImprest
+    proLedgerStore.proBankTransFilter.page = prevPage
+    message('warning', '알림!', '목록을 불러오는 중 에러가 발생하였습니다.')
+  } finally {
+    imprestBusy = false
+  }
 }
 
 // URL에서 project 파라미터 읽기
@@ -245,7 +260,7 @@ onBeforeRouteLeave(() => {
         <div v-if="route.name === '거래 내역 관리'">
           <ListController
             ref="listControl"
-            :project="project as number"
+            :project="project ?? null"
             :imprest="imprest"
             :data-filter="dataFilter"
             @list-filtering="listFiltering"
@@ -253,7 +268,7 @@ onBeforeRouteLeave(() => {
 
           <AddProTrans
             v-if="canLedgerCreate"
-            :project="project as number"
+            :project="project ?? null"
             route-name="거래 내역 관리 - 생성"
           />
 
@@ -279,7 +294,7 @@ onBeforeRouteLeave(() => {
             </div>
           </TableTitleRow>
           <ProTransList
-            :project="project as number"
+            :project="project ?? null"
             :highlight-id="highlightId ?? undefined"
             :current-page="dataFilter.page || 1"
             @on-bank-create="onBankCreate"
@@ -293,7 +308,7 @@ onBeforeRouteLeave(() => {
             route.name === '거래 내역 관리 - 수정' || route.name === '거래 내역 관리 - 생성'
           "
         >
-          <ProTransForm :project="project as number" />
+          <ProTransForm :project="project ?? null" />
         </div>
       </CCardBody>
     </ContentBody>
