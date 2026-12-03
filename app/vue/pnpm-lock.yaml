@@ -7994,21 +7994,11 @@ snapshots:
 
   npm-run-all2@9.1.0:
     dependencies:
-<<<<<<< HEAD
       argsclopts: 1.1.1
       cross-spawn: 7.1.2
       picomatch: 4.0.7
       pidtree: 1.0.0
       read-package-json-fast: 6.0.0
-=======
-      ansi-styles: 3.2.1
-      chalk: 2.4.2
-      cross-spawn: 6.0.10
-      memorystream: 0.3.1
-      minimatch: 11.0.10
-      pidtree: 0.3.1
-      read-pkg: 3.0.0
->>>>>>> 5c83034ea98ef3240fb4eb1ff60d8f33b671ca43
       shell-quote: 1.12.0
       which: 7.0.0
 
