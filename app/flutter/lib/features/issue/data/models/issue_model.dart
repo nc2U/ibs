@@ -307,7 +307,7 @@ class IssueModel with _$IssueModel {
     @Default([]) List<IssueRelationModel> outgoingRelations,
     IssueRelationModel? incomingRelation,
     SimpleUserModel? creator,
-    int? updater,
+    SimpleUserModel? updater,
     required String created,
     required String updated,
   }) = _IssueModel;

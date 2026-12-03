@@ -333,7 +333,9 @@ _$IssueModelImpl _$$IssueModelImplFromJson(
   creator: json['creator'] == null
       ? null
       : SimpleUserModel.fromJson(json['creator'] as Map<String, dynamic>),
-  updater: (json['updater'] as num?)?.toInt(),
+  updater: json['updater'] == null
+      ? null
+      : SimpleUserModel.fromJson(json['updater'] as Map<String, dynamic>),
   created: json['created'] as String,
   updated: json['updated'] as String,
 );

@@ -3282,7 +3282,7 @@ mixin _$IssueModel {
   IssueRelationModel? get incomingRelation =>
       throw _privateConstructorUsedError;
   SimpleUserModel? get creator => throw _privateConstructorUsedError;
-  int? get updater => throw _privateConstructorUsedError;
+  SimpleUserModel? get updater => throw _privateConstructorUsedError;
   String get created => throw _privateConstructorUsedError;
   String get updated => throw _privateConstructorUsedError;
 
@@ -3331,7 +3331,7 @@ abstract class $IssueModelCopyWith<$Res> {
     List<IssueRelationModel> outgoingRelations,
     IssueRelationModel? incomingRelation,
     SimpleUserModel? creator,
-    int? updater,
+    SimpleUserModel? updater,
     String created,
     String updated,
   });
@@ -3346,6 +3346,7 @@ abstract class $IssueModelCopyWith<$Res> {
   $MeetingDescModelCopyWith<$Res>? get meetingDesc;
   $IssueRelationModelCopyWith<$Res>? get incomingRelation;
   $SimpleUserModelCopyWith<$Res>? get creator;
+  $SimpleUserModelCopyWith<$Res>? get updater;
 }
 
 /// @nodoc
@@ -3507,7 +3508,7 @@ class _$IssueModelCopyWithImpl<$Res, $Val extends IssueModel>
             updater: freezed == updater
                 ? _value.updater
                 : updater // ignore: cast_nullable_to_non_nullable
-                      as int?,
+                      as SimpleUserModel?,
             created: null == created
                 ? _value.created
                 : created // ignore: cast_nullable_to_non_nullable
@@ -3644,6 +3645,20 @@ class _$IssueModelCopyWithImpl<$Res, $Val extends IssueModel>
       return _then(_value.copyWith(creator: value) as $Val);
     });
   }
+
+  /// Create a copy of IssueModel
+  /// with the given fields replaced by the non-null parameter values.
+  @override
+  @pragma('vm:prefer-inline')
+  $SimpleUserModelCopyWith<$Res>? get updater {
+    if (_value.updater == null) {
+      return null;
+    }
+
+    return $SimpleUserModelCopyWith<$Res>(_value.updater!, (value) {
+      return _then(_value.copyWith(updater: value) as $Val);
+    });
+  }
 }
 
 /// @nodoc
@@ -3683,7 +3698,7 @@ abstract class _$$IssueModelImplCopyWith<$Res>
     List<IssueRelationModel> outgoingRelations,
     IssueRelationModel? incomingRelation,
     SimpleUserModel? creator,
-    int? updater,
+    SimpleUserModel? updater,
     String created,
     String updated,
   });
@@ -3708,6 +3723,8 @@ abstract class _$$IssueModelImplCopyWith<$Res>
   $IssueRelationModelCopyWith<$Res>? get incomingRelation;
   @override
   $SimpleUserModelCopyWith<$Res>? get creator;
+  @override
+  $SimpleUserModelCopyWith<$Res>? get updater;
 }
 
 /// @nodoc
@@ -3868,7 +3885,7 @@ class __$$IssueModelImplCopyWithImpl<$Res>
         updater: freezed == updater
             ? _value.updater
             : updater // ignore: cast_nullable_to_non_nullable
-                  as int?,
+                  as SimpleUserModel?,
         created: null == created
             ? _value.created
             : created // ignore: cast_nullable_to_non_nullable
@@ -4021,7 +4038,7 @@ class _$IssueModelImpl implements _IssueModel {
   @override
   final SimpleUserModel? creator;
   @override
-  final int? updater;
+  final SimpleUserModel? updater;
   @override
   final String created;
   @override
@@ -4169,7 +4186,7 @@ abstract class _IssueModel implements IssueModel {
     final List<IssueRelationModel> outgoingRelations,
     final IssueRelationModel? incomingRelation,
     final SimpleUserModel? creator,
-    final int? updater,
+    final SimpleUserModel? updater,
     required final String created,
     required final String updated,
   }) = _$IssueModelImpl;
@@ -4232,7 +4249,7 @@ abstract class _IssueModel implements IssueModel {
   @override
   SimpleUserModel? get creator;
   @override
-  int? get updater;
+  SimpleUserModel? get updater;
   @override
   String get created;
   @override
