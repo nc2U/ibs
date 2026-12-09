@@ -1,3 +1,7 @@
+{{- if .Values.enabled }}
+{{- $useAuth := or .Values.redis.password .Values.redis.existingSecret }}
+{{- $secretName := .Values.redis.existingSecret | default (printf "%s-auth" (include "redis.fullname" .)) }}
+{{- $secretKey := .Values.redis.existingSecretPasswordKey | default "redis-password" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5,42 +9,128 @@ metadata:
   labels:
     {{- include "redis.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
+  replicas: {{ if hasKey .Values "replicaCount" }}{{ min (int .Values.replicaCount) 1 }}{{ else }}1{{ end }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "redis.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- if or (and .Values.redis.password (not .Values.redis.existingSecret)) .Values.podAnnotations }}
+      annotations:
+        {{- if and .Values.redis.password (not .Values.redis.existingSecret) }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
       labels:
         {{- include "redis.selectorLabels" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 60 }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: redis
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: TZ
+              value: "Asia/Seoul"
+            {{- if $useAuth }}
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $secretKey }}
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $secretKey }}
+            {{- end }}
           ports:
             - name: redis
               containerPort: 6379
               protocol: TCP
-          command:
+          args:
             - redis-server
             {{- if .Values.redis.appendOnly }}
             - --appendonly
             - "yes"
+            - --appendfsync
+            - {{ .Values.redis.appendfsync | default "everysec" | quote }}
+            - --no-appendfsync-on-rewrite
+            - "yes"
+            - --auto-aof-rewrite-percentage
+            - {{ .Values.redis.autoAofRewritePercentage | default 100 | quote }}
+            - --auto-aof-rewrite-min-size
+            - {{ .Values.redis.autoAofRewriteMinSize | default "64mb" | quote }}
             {{- end }}
+            {{- if .Values.redis.maxmemory }}
+            - --maxmemory
+            - {{ .Values.redis.maxmemory | quote }}
+            {{- end }}
+            {{- if .Values.redis.maxmemoryPolicy }}
+            - --maxmemory-policy
+            - {{ .Values.redis.maxmemoryPolicy | quote }}
+            {{- end }}
+            {{- if $useAuth }}
+            - --requirepass
+            - "$(REDIS_PASSWORD)"
+            {{- end }}
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test "$(redis-cli ping)" = "PONG"
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 24
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test "$(redis-cli ping)" = "PONG"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - test "$(redis-cli ping)" = "PONG"
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 5
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
-            {{- if .Values.persistence.enabled }}
             - name: redis-data
               mountPath: /data
-            {{- end }}
       volumes:
-        {{- if .Values.persistence.enabled }}
         - name: redis-data
+          {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "redis.fullname" . }}-data
-        {{- end }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -53,3 +143,4 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+{{- end }}

@@ -1,4 +1,6 @@
+enabled: true
 replicaCount: 1
+terminationGracePeriodSeconds: 60
 
 fullnameOverride: "redis"
 
@@ -26,7 +28,18 @@ persistence:
 
 redis:
   password: ""
+  existingSecret: ""
+  existingSecretPasswordKey: "redis-password"
   appendOnly: true
+  appendfsync: "everysec"
+  autoAofRewritePercentage: 100
+  autoAofRewriteMinSize: "64mb"
+  maxmemory: "384mb"
+  maxmemoryPolicy: "volatile-lru"
+
+podAnnotations: {}
+podSecurityContext: {}
+securityContext: {}
 
 nodeSelector: {}
 tolerations: []
