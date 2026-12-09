@@ -1,13 +1,19 @@
 name: 'slack-notify'
+description: 'Send GitHub Actions workflow job status notification to Slack Incoming Webhook'
 
 inputs:
   status:
     required: false
     default: 'failure'
-    description: 'default -> failure'
+    description: 'Job execution status (success, failure, cancelled)'
   slack_incoming_url:
-    required: true
-    description: 'required -> true'
+    required: false
+    default: ''
+    description: 'Slack Incoming Webhook URL (e.g. secrets.SLACK_INCOMING_URL)'
+  fail_on_error:
+    required: false
+    default: 'false'
+    description: 'Fail the step if sending the Slack notification fails (true/false)'
 
 runs:
   using: 'composite'
@@ -18,13 +24,110 @@ runs:
       env:
         INPUT_STATUS: ${{ inputs.status }}
         SLACK_INCOMING_URL: ${{ inputs.slack_incoming_url }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail_on_error }}
       run: |
-        if [ "$INPUT_STATUS" = "success" ]; then
-          EMOTICON="✅"
-        else
-          EMOTICON="⛔"
+        set -euo pipefail
+
+        FAIL_ON_ERROR=$(printf '%s' "${INPUT_FAIL_ON_ERROR:-false}" | tr '[:upper:]' '[:lower:]')
+
+        handle_error() {
+          if [ "$FAIL_ON_ERROR" = "true" ]; then
+            echo "::error::${1}"
+            exit 1
+          else
+            echo "::warning::${1}"
+            exit 0
+          fi
+        }
+
+        if ! command -v curl >/dev/null 2>&1; then
+          handle_error "curl is not installed; skipping Slack notification."
         fi
-        BRANCH_NAME="${GITHUB_REF#refs/heads/}"
-        TEXT=">${EMOTICON} workflow (<https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}|${GITHUB_WORKFLOW}>) in <https://github.com/${GITHUB_REPOSITORY}|${GITHUB_REPOSITORY}>"$'\n'"> <https://github.com/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}/checks|${GITHUB_JOB}> job ${INPUT_STATUS}, branch=\`${BRANCH_NAME}\`"
-        PAYLOAD=$(jq -n --arg text "$TEXT" '{text: $text}')
-        curl -fsS -X POST -H 'Content-type: application/json' --data "$PAYLOAD" "$SLACK_INCOMING_URL"
+        if ! command -v jq >/dev/null 2>&1; then
+          handle_error "jq is not installed; skipping Slack notification."
+        fi
+
+        if [ -z "${SLACK_INCOMING_URL:-}" ]; then
+          handle_error "slack_incoming_url is empty; skipping Slack notification."
+        fi
+
+        if [[ ! "$SLACK_INCOMING_URL" =~ ^https://[^[:space:]\"\\]+$ ]]; then
+          handle_error "slack_incoming_url must be a valid HTTPS URL."
+        fi
+
+        STATUS=$(printf '%s' "${INPUT_STATUS:-failure}" | tr '[:upper:]' '[:lower:]')
+        [ -n "$STATUS" ] || STATUS="failure"
+
+        case "$STATUS" in
+          success)
+            EMOTICON="✅"
+            ;;
+          cancelled|canceled)
+            EMOTICON="⚠️"
+            ;;
+          *)
+            EMOTICON="⛔"
+            ;;
+        esac
+
+        SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+        RAW_REF="${GITHUB_REF:-}"
+        BRANCH_NAME="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-${RAW_REF#refs/heads/}}}"
+
+        PAYLOAD=$(jq -n \
+          --arg emoji "$EMOTICON" \
+          --arg server_url "$SERVER_URL" \
+          --arg repo "${GITHUB_REPOSITORY:-}" \
+          --arg run_id "${GITHUB_RUN_ID:-}" \
+          --arg workflow "${GITHUB_WORKFLOW:-}" \
+          --arg sha "${GITHUB_SHA:-}" \
+          --arg job "${GITHUB_JOB:-}" \
+          --arg status "$STATUS" \
+          --arg branch "$BRANCH_NAME" \
+          '
+          def esc: gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;");
+          def esc_code: esc | gsub("`"; "\u0027");
+          {
+            text: (
+              "> \($emoji) workflow (<\($server_url)/\($repo)/actions/runs/\($run_id)|\($workflow | esc)>) in <\($server_url)/\($repo)|\($repo | esc)>\n" +
+              "> <\($server_url)/\($repo)/commit/\($sha)/checks|\($job | esc)> job \($status | esc), branch=`\($branch | esc_code)`"
+            )
+          }
+          ')
+
+        RESP_FILE=$(mktemp)
+        CURL_CFG=$(mktemp)
+        chmod 600 "$CURL_CFG"
+        trap 'rm -f "$RESP_FILE" "$CURL_CFG"' EXIT
+
+        printf 'url = "%s"\n' "$SLACK_INCOMING_URL" > "$CURL_CFG"
+
+        set +e
+        HTTP_CODE=$(
+          curl -sS \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --retry 2 \
+            --retry-delay 2 \
+            --retry-connrefused \
+            -X POST \
+            -H 'Content-Type: application/json; charset=utf-8' \
+            --data-binary "$PAYLOAD" \
+            -o "$RESP_FILE" \
+            -w '%{http_code}' \
+            -K "$CURL_CFG"
+        )
+        CURL_EXIT=$?
+        set -e
+
+        RESP_BODY=$(cat "$RESP_FILE" 2>/dev/null || true)
+
+        if [ "$CURL_EXIT" -ne 0 ]; then
+          handle_error "Slack notification failed (curl exit ${CURL_EXIT}): ${RESP_BODY}"
+        fi
+
+        if [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+          handle_error "Slack notification rejected (HTTP ${HTTP_CODE:-unknown}): ${RESP_BODY}"
+        fi
+
+        echo "Slack notification sent (HTTP ${HTTP_CODE})."

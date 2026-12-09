@@ -283,15 +283,9 @@ jobs:
 
           echo "Initial setup successful: $WEB_PODS web pod(s) running"
 
-      - name: Send Slack notification on success
-        if: success()
+      - name: Send Slack notification
+        if: always()
         uses: ./.github/actions/slack-notify
         with:
-          status: success
-          slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}
-
-      - name: Send Slack notification on failure
-        if: failure()
-        uses: ./.github/actions/slack-notify
-        with:
+          status: ${{ job.status }}
           slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}
