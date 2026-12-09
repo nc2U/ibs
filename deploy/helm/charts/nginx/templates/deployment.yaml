@@ -14,23 +14,30 @@ spec:
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       {{- include "nginx.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       labels:
         {{- include "nginx.selectorLabels" . | nindent 8 }}
-      {{- with .Values.podAnnotations }}
-      annotations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "nginx.serviceAccountName" . | default "default" }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 30 }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
 
@@ -38,14 +45,22 @@ spec:
       initContainers:
         - name: copy-static
           image: "{{ .Values.web.image.repository | default "nc2u/django" }}:{{ .Values.web.image.tag | default "latest" }}"
-          imagePullPolicy: Always
+          imagePullPolicy: {{ .Values.web.image.pullPolicy | default "IfNotPresent" }}
           command:
             - sh
             - -c
             - |
+              set -e
               echo "Copying static files from web container..."
-              cp -ru /app/django/static/* /target-static/ || true
+              cp -ru /app/django/static/. /target-static/
               echo "Static files copy completed."
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
           volumeMounts:
             - name: static
               mountPath: /target-static
@@ -56,38 +71,39 @@ spec:
             {{- toYaml .Values.securityContext | nindent 12 }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          envFrom:
-            - configMapRef:
-                name: {{ include "nginx.fullname" . }}-config
           ports:
             - name: http
-              containerPort: 80
-              protocol: TCP
-            - name: https
-              containerPort: 443
+              containerPort: {{ .Values.service.port | default 80 }}
               protocol: TCP
           startupProbe:
-            tcpSocket:
-              port: {{ .Values.service.port | default "80" }}
+            httpGet:
+              path: /nginx-healthz/
+              port: http
             periodSeconds: 5
-            failureThreshold: 30
+            timeoutSeconds: 3
+            failureThreshold: 12
           readinessProbe:
             httpGet:
               path: /nginx-healthz/
-              port: {{ .Values.service.port | default "80" }}
-            initialDelaySeconds: 10    # 컨테이너 시작 후 20초 후에 Probe 시작
-            periodSeconds: 30          # 30초마다 상태 확인
-            timeoutSeconds: 5          # 5초 후에 실패로 간주
-            failureThreshold: 5        # 몇 번 실패해야 Pod를 Ready 상태가 아니라고 판단할 것인지
-            successThreshold: 1        # 몇 번 성공해야 Ready 상태로 간주할 것인지
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+            successThreshold: 1
           livenessProbe:
-            tcpSocket:
-              port: {{ .Values.service.port | default "80" }}
-            initialDelaySeconds: 20    # 최초 20초 후에 LivenessProbe 체크를 시작함
-            periodSeconds: 30           # 30초마다 LivenessProbe 체크
-            timeoutSeconds: 5           # 5초 후에 실패로 간주
-            failureThreshold: 5         # 5번 실패시 Pod Restart
-            successThreshold: 1         # 몇 번 성공해야 Ready 상태로 간주할 것인지
+            httpGet:
+              path: /nginx-healthz/
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 5
+            successThreshold: 1
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5 && /usr/sbin/nginx -s quit"]
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -112,6 +128,7 @@ spec:
               mountPath: /django/media
             - name: tz-seoul
               mountPath: /etc/localtime
+              readOnly: true
       volumes:
         - name: nginx-conf
           configMap:
@@ -136,7 +153,7 @@ spec:
               - key: MAINTENANCE.HTML
                 path: maintenance.html
         - name: static
-          emptyDir: { }
+          emptyDir: {}
         - name: vue-frontend-nfs
           nfs:
             server: {{ .Values.global.cicdServerHost }}
@@ -147,6 +164,7 @@ spec:
         - name: tz-seoul
           hostPath:
             path: /usr/share/zoneinfo/Asia/Seoul
+            type: File
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

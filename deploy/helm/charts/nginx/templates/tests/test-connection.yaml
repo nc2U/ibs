@@ -11,5 +11,5 @@ spec:
     - name: wget
       image: busybox
       command: ['wget']
-      args: ['{{ include "nginx.fullname" . }}:{{ .Values.service.port }}']
+      args: ['-qO-', 'http://{{ include "nginx.fullname" . }}:{{ .Values.service.port }}/nginx-healthz/']
   restartPolicy: Never

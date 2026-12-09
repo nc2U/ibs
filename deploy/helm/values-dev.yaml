@@ -56,8 +56,8 @@ web:
         memory: 768Mi
 
 nginx:
-  image:
-    tag: "latest"
+  autoscaling:
+    enabled: false
 
   # Django web image for init container (to copy static files)
   web:
@@ -81,4 +81,4 @@ nginx:
       - secretName: web-devbox-kr-cert
         hosts:
           - my-dev-host.com
-          - my-dev-subhost.com
+          - my-dev-subhost.comt

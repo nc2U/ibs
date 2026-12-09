@@ -2,10 +2,9 @@
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 
-# This will set the replicaset count more information can be found here: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/
 replicaCount: 1
+terminationGracePeriodSeconds: 30
 
-# This sets the container image more information can be found here: https://kubernetes.io/docs/concepts/containers/images/
 image:
   repository: nginx
   pullPolicy: IfNotPresent
@@ -19,33 +18,37 @@ web:
     tag: latest
     pullPolicy: IfNotPresent
 
-imagePullSecrets: [ ]
+imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: "nginx"
+
 imageConfigMaps:
   backendHost: "web:8000"
-  workerProcesses: "1"
+  workerProcesses: "auto"
   workerConnections: "1024"
   keepaliveTimeout: "65"
   backendMaxFails: "3"
   backendMaxTimeout: "10s"
-  logStdout: "true"
+
+cors:
+  allowedOrigins: []
 
 serviceAccount:
   # Specifies whether a service account should be created
   create: true
+  automount: false
   # Annotations to add to the service account
-  annotations: { }
+  annotations: {}
   # The name of the service account to use.
   # If not set and create is true, a name is generated using the fullname template
   name: ""
 
-podAnnotations: { }
+podAnnotations: {}
 
-podSecurityContext: { }
+podSecurityContext: {}
 # fsGroup: 2000
 
-securityContext: { }
+securityContext: {}
 # capabilities:
 #   drop:
 #   - ALL
@@ -54,7 +57,7 @@ securityContext: { }
 # runAsUser: 1000
 
 service:
-  type: LoadBalancer
+  type: ClusterIP
   port: 80
 
 ingress:
@@ -65,8 +68,8 @@ ingress:
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
     nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
     nginx.ingress.kubernetes.io/proxy-body-size: "100m"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "300"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
   hosts:
     - host: chart-example.local
       paths:
@@ -80,8 +83,6 @@ ingress:
 volumes:
   RWMAccessModes:
     - ReadWriteMany
-  staticStorageProd: 500Mi
-  staticStorageDev: 200Mi
   mediaStorageProd: 20Gi
   mediaStorageDev: 10Gi
 
@@ -92,16 +93,6 @@ resources:
   limits:
     cpu: 250m
     memory: 256Mi
-# We usually recommend not specifying default resources and to leave this as a conscious
-# choice for the user. This also increases the chances charts run on environments with little
-# resources, such as Minikube. If you do want to specify resources, uncomment the following
-# lines, adjust them as necessary, and remove the curly braces after 'resources:'.
-# limits:
-#   cpu: 100m
-#   memory: 128Mi
-# requests:
-#   cpu: 100m
-#   memory: 128Mi
 
 autoscaling:
   enabled: true
@@ -110,9 +101,9 @@ autoscaling:
   targetCPUUtilizationPercentage: 80
   # targetMemoryUtilizationPercentage: 80
 
-nodeSelector: { }
+nodeSelector: {}
 
-tolerations: [ ]
+tolerations: []
 
 affinity:
   podAntiAffinity:
