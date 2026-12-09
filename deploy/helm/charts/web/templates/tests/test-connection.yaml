@@ -11,5 +11,5 @@ spec:
     - name: wget
       image: busybox
       command: ['wget']
-      args: ['{{ include "web.fullname" . }}:{{ .Values.service.port }}']
+      args: ['-qO-', '--header=Host: localhost', 'http://{{ include "web.fullname" . }}:{{ .Values.service.port }}/healthz/live/']
   restartPolicy: Never

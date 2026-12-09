@@ -1,3 +1,4 @@
+{{- if .Values.imageCleaner.enabled }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -6,7 +7,9 @@ metadata:
   labels:
     {{- include "web.labels" . | nindent 4 }}
 spec:
-  schedule: "0 3 * * *" # KST 기준 매일 새벽 3시
+  schedule: {{ .Values.imageCleaner.schedule | default "0 3 * * *" | quote }}
+  timeZone: {{ .Values.imageCleaner.timeZone | default "Asia/Seoul" | quote }}
+  concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 1
   jobTemplate:
@@ -15,15 +18,23 @@ spec:
       ttlSecondsAfterFinished: 300 # 완료 후 5분 뒤 자동 삭제
       template:
         spec:
+          automountServiceAccountToken: false
           hostNetwork: true
           hostPID: true
           tolerations:
             - operator: Exists
           containers:
             - name: crictl-cleaner
-              image: alpine:3.20
+              image: {{ .Values.imageCleaner.image | default "alpine:3.20" }}
               securityContext:
                 privileged: true
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 32Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
               command:
                 - /bin/sh
                 - -c
@@ -39,3 +50,4 @@ spec:
               hostPath:
                 path: /
           restartPolicy: OnFailure
+{{- end }}

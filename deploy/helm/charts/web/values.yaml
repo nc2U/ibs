@@ -3,12 +3,14 @@
 # Declare variables to be passed into your templates.
 
 replicaCount: 1
+terminationGracePeriodSeconds: 30
 
 # Celery worker configuration
 celery:
   replicaCount: 1
   concurrency: 2
   maxTasksPerChild: 50
+  terminationGracePeriodSeconds: 120
   resources:
     requests:
       cpu: 100m
@@ -16,39 +18,51 @@ celery:
     limits:
       cpu: 1000m
       memory: 600Mi
+  affinity: {}
+
+# Database migration job configuration
+migration:
+  databaseHostOverride: ""
+
+# Optional node image cleaner CronJob (disabled by default; K3s kubelet GC handles node images)
+imageCleaner:
+  enabled: false
+  schedule: "0 3 * * *"
+  timeZone: "Asia/Seoul"
+  image: "alpine:3.20"
 
 image:
   repository: nc2u/django
   tag: "latest" # Overridden by GitHub Actions with git SHA
-  pullPolicy: Always
+  pullPolicy: IfNotPresent
 
-imagePullSecrets: [ ]
+imagePullSecrets: []
 nameOverride:
 fullnameOverride: "web"
 
-imageConfigMaps:
-  djangoSettingsModule: _config.settings
+redis:
+  cacheUrl: "redis://redis:6379/1"
+  brokerUrl: "redis://redis:6379/0"
+  resultBackend: "redis://redis:6379/0"
 
-  awsStorageBucketName: ""
-  imageSecrets:
-    awsAccessKeyId: ''
-    awsSecretAccessKey: ''
+mediaPvcName: ""
 
 serviceAccount:
   # Specifies whether a service account should be created
   create: true
+  automount: false
   # Annotations to add to the service account
-  annotations: { }
+  annotations: {}
   # The name of the service account to use.
-  # If not a set and create is true, a name is generated using the fullname template
+  # If not set and create is true, a name is generated using the fullname template
   name: ""
 
-podAnnotations: { }
+podAnnotations: {}
 
-podSecurityContext: { }
+podSecurityContext: {}
 # fsGroup: 2000
 
-securityContext: { }
+securityContext: {}
 # capabilities:
 #   drop:
 #   - ALL
@@ -60,30 +74,6 @@ service:
   type: ClusterIP
   port: 8000
 
-ingress:
-  enabled: false
-  className: ""
-  annotations: { }
-  # kubernetes.io/ingress.class: nginx
-  # kubernetes.io/tls-acme: "true"
-  hosts:
-    - host: chart-example.local
-      paths:
-        - path: /
-          pathType: ImplementationSpecific
-  tls: [ ]
-  #  - secretName: chart-example-tls
-  #    hosts:
-  #      - chart-example.local
-
-volumes:
-  djangoAccessModes:
-    - ReadWriteMany
-  djangoPvStorageProd: 1Gi
-  djangoPvStorageDev: 400Mi
-  djangoPvcStorageProd: 1Gi
-  djangoPvcStorageDev: 400Mi
-
 resources:
   requests:
     cpu: 250m
@@ -91,16 +81,6 @@ resources:
   limits:
     cpu: 500m
     memory: 1Gi
-# We usually recommend not specifying default resources and to leave this as a conscious
-# choice for the user. This also increases the chances charts run on environments with little
-# resources, such as Minikube. If you do want to specify resources, uncomment the following
-# lines, adjust them as necessary, and remove the curly braces after 'resources:'.
-# limits:
-#   cpu: 100m
-#   memory: 128Mi
-# requests:
-#   cpu: 100m
-#   memory: 128Mi
 
 autoscaling:
   enabled: true
@@ -109,9 +89,9 @@ autoscaling:
   targetCPUUtilizationPercentage: 80
   # targetMemoryUtilizationPercentage: 80
 
-nodeSelector: { }
+nodeSelector: {}
 
-tolerations: [ ]
+tolerations: []
 
 affinity:
   podAntiAffinity:

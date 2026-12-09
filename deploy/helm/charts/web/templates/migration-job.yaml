@@ -1,7 +1,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "web.fullname" . }}-migration-{{ .Release.Revision }}
+  name: {{ include "web.fullname" . }}-migration
   labels:
     {{- include "web.labels" . | nindent 4 }}
     app.kubernetes.io/component: migration
@@ -19,8 +19,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "web.selectorLabels" . | nindent 8 }}
-        app.kubernetes.io/component: migration
+        {{- include "web.migrationSelectorLabels" . | nindent 8 }}
     spec:
       restartPolicy: Never
       serviceAccountName: {{ include "web.serviceAccountName" . }}
@@ -93,19 +92,18 @@ spec:
             - secretRef:
                 name: {{ include "web.fullname" . }}-db-auth
           env:
-            - name: DATABASE_NAME
-              value: "{{ .Values.global.databaseName | default "ibs" }}"
-            - name: DATABASE_USER
-              value: "{{ .Values.global.databaseUser | default "ibs" }}"
             - name: REDIS_URL
-              value: "redis://redis:6379/1"
+              value: {{ .Values.redis.cacheUrl | default "redis://redis:6379/1" | quote }}
             # Use CNPG read-write service (same as web pods)
             - name: DATABASE_HOST_OVERRIDE
-              value: "postgres-rw.{{ .Release.Namespace }}.svc.cluster.local"
+              value: {{ .Values.migration.databaseHostOverride | default (printf "postgres-rw.%s.svc.cluster.local" .Release.Namespace) | quote }}
           volumeMounts:
             - name: env-config
               mountPath: /app/django/.env
               subPath: .env
+              readOnly: true
+            - name: tz-seoul
+              mountPath: /etc/localtime
               readOnly: true
           resources:
             limits:
@@ -119,3 +117,7 @@ spec:
           nfs:
             server: {{ .Values.global.cicdServerHost }}
             path: {{ .Values.global.cicdPath }}/{{ .Values.global.appMode }}/app/django
+        - name: tz-seoul
+          hostPath:
+            path: /usr/share/zoneinfo/Asia/Seoul
+            type: File

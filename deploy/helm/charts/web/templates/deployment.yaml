@@ -19,10 +19,12 @@ spec:
       {{- include "web.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.podAnnotations }}
       annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secrets.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- end }}
       labels:
         {{- include "web.selectorLabels" . | nindent 8 }}
     spec:
@@ -31,6 +33,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       serviceAccountName: {{ include "web.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 30 }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -46,15 +49,25 @@ spec:
                 name: {{ include "web.fullname" . }}-db-auth
           env:
             - name: REDIS_URL
-              value: "redis://redis:6379/1"
+              value: {{ .Values.redis.cacheUrl | default "redis://redis:6379/1" | quote }}
             - name: CELERY_BROKER_URL
-              value: "redis://redis:6379/0"
+              value: {{ .Values.redis.brokerUrl | default "redis://redis:6379/0" | quote }}
             - name: CELERY_RESULT_BACKEND
-              value: "redis://redis:6379/0"
+              value: {{ .Values.redis.resultBackend | default "redis://redis:6379/0" | quote }}
           ports:
             - name: web
               containerPort: 8000
               protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /healthz/live/
+              port: 8000
+              httpHeaders:
+                - name: Host
+                  value: localhost
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 12
           readinessProbe:
             httpGet:
               path: /healthz/ready/
@@ -77,6 +90,10 @@ spec:
             periodSeconds: 30
             timeoutSeconds: 5
             failureThreshold: 5
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
           volumeMounts:
             - name: env-config
               mountPath: /app/django/.env
@@ -90,6 +107,7 @@ spec:
               mountPath: /app/django/media
             - name: tz-seoul
               mountPath: /etc/localtime
+              readOnly: true
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:
@@ -103,10 +121,11 @@ spec:
             path: {{ .Values.global.cicdPath }}/{{ .Values.global.appMode }}/app/django/static
         - name: media
           persistentVolumeClaim:
-            claimName: {{ .Release.Name }}-nginx-{{ .Values.global.appMode }}-media-pvc
+            claimName: {{ .Values.mediaPvcName | default (printf "%s-nginx-%s-media-pvc" .Release.Name .Values.global.appMode) }}
         - name: tz-seoul
           hostPath:
             path: /usr/share/zoneinfo/Asia/Seoul
+            type: File
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -117,6 +136,5 @@ spec:
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
-
         {{- toYaml . | nindent 8 }}
       {{- end }}

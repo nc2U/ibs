@@ -60,3 +60,21 @@ Create the name of the service account to use
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+Celery worker selector labels (isolated from web Service and HPA)
+*/}}
+{{- define "web.celerySelectorLabels" -}}
+app.kubernetes.io/name: {{ include "web.name" . }}-celery
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: celery
+{{- end }}
+
+{{/*
+Migration job selector labels (isolated from web Service and HPA)
+*/}}
+{{- define "web.migrationSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "web.name" . }}-migration
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: migration
+{{- end }}

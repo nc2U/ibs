@@ -52,6 +52,19 @@ if [ -f "$SCRIPT_DIR/.env" ]; then
       kubectl label cluster postgres -n ibs-prod app.kubernetes.io/managed-by=Helm --overwrite || true
       kubectl annotate cluster postgres -n ibs-prod meta.helm.sh/release-name=${RELEASE_NAME} meta.helm.sh/release-namespace=ibs-prod --overwrite || true
     fi
+    # 기존 Hook 기반 리소스(ConfigMap, Secret, ServiceAccount)를 Helm 일반 관리 리소스로 일회성 편입
+    for res in configmap/web-config secret/web-db-auth serviceaccount/web; do
+      if kubectl get "$res" -n ibs-prod > /dev/null 2>&1; then
+        kubectl label "$res" -n ibs-prod app.kubernetes.io/managed-by=Helm --overwrite || true
+        kubectl annotate "$res" -n ibs-prod meta.helm.sh/release-name=${RELEASE_NAME} meta.helm.sh/release-namespace=ibs-prod --overwrite || true
+      fi
+    done
+    # Celery selector 분리(web -> web-celery) 전환 시 immutable selector 충돌 방지
+    CELERY_SEL_NAME=$(kubectl get deployment web-celery -n ibs-prod -o jsonpath='{.spec.selector.matchLabels.app\.kubernetes\.io/name}' 2>/dev/null || true)
+    if [ "$CELERY_SEL_NAME" = "web" ]; then
+      echo "Recreating deployment/web-celery to migrate immutable selector labels..."
+      kubectl delete deployment web-celery -n ibs-prod --ignore-not-found=true || true
+    fi
     kubectl apply -f "$CURR_DIR/../kubectl/class-roles"
     cd "$CURR_DIR"
     # IMAGE_TAG가 미지정된 경우(예: Helm 전용 변경) 기존 실행 중인 web 태그를 유지하여 의도치 않은 :latest 롤백을 방지합니다.

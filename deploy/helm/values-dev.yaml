@@ -33,6 +33,8 @@ cnpg:
       secretAccessKey: "dev-secret-password-mock"
 
 web:
+  autoscaling:
+    enabled: false
   image:
     tag: dev-latest  # Overridden by GitHub Actions with git SHA
   resources:
