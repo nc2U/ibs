@@ -396,3 +396,28 @@ class SubjectsViewTestCase(TestCase):
         res = self.client.get(reverse('book:subject_index', args=[empty_book.id]), {'q': '키워드'})
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, '해당 키워드의 검색 항목이 존재하지 않습니다.')
+
+    def test_mdeditor_upload_endpoint_removed(self):
+        """[T-MDEDITOR-SEC] 비인증 파일 업로드 취약점이 있던 /mdeditor/uploads/ 라우트 제거 검증"""
+        res_get = self.client.get('/mdeditor/uploads/')
+        self.assertEqual(res_get.status_code, 404)
+
+        malicious = SimpleUploadedFile('shell.png', b'fake', content_type='image/png')
+        res_post = self.client.post('/mdeditor/uploads/', {'editormd-image-file': malicious})
+        self.assertEqual(res_post.status_code, 404)
+
+    def test_book_and_subject_forms_render_easymde_widget(self):
+        """[T-EASYMDE] 도서/단원 등록 폼에 클라이언트 전용 EasyMDE 위젯 및 정적 에셋이 렌더링되는지 검증"""
+        self.client.force_login(self.user)
+
+        res_book = self.client.get(reverse('book:add'))
+        self.assertEqual(res_book.status_code, 200)
+        self.assertContains(res_book, 'data-easymde="true"')
+        self.assertContains(res_book, 'easymde.min.js')
+        self.assertContains(res_book, 'book/js/easymde-init.js')
+
+        res_sub = self.client.get(reverse('book:subject_add', args=[self.book.id]))
+        self.assertEqual(res_sub.status_code, 200)
+        self.assertContains(res_sub, 'data-easymde="true"')
+        self.assertContains(res_sub, 'easymde.min.js')
+        self.assertContains(res_sub, 'book/js/easymde-init.js')

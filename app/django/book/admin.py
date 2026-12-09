@@ -1,9 +1,9 @@
 from django.contrib import admin
 from django.db import models
 from import_export.admin import ImportExportMixin
-from mdeditor.widgets import MDEditorWidget
 
 from .models import Book, Subject, Image
+from .widgets import EasyMDEWidget
 
 
 class BooksAdmin(ImportExportMixin, admin.ModelAdmin):
@@ -13,7 +13,7 @@ class BooksAdmin(ImportExportMixin, admin.ModelAdmin):
     list_display_links = ('title',)
     list_filter = ('disclosure', 'pub_date')
     formfield_overrides = {
-        models.TextField: {'widget': MDEditorWidget}
+        models.TextField: {'widget': EasyMDEWidget}
     }
 
 
@@ -29,6 +29,9 @@ class SubjectAdmin(ImportExportMixin, admin.ModelAdmin):
     list_filter = ('book',)
     list_select_related = ('book',)
     inlines = (ImagesInline,)
+    formfield_overrides = {
+        models.TextField: {'widget': EasyMDEWidget}
+    }
 
 
 admin.site.register(Book, BooksAdmin)

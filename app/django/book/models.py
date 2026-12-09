@@ -1,7 +1,6 @@
 from django.conf import settings
 from django.db import models
 from django.urls import reverse_lazy
-from mdeditor.fields import MDTextField
 
 from _utils.file_cleanup import file_cleanup_signals
 from _utils.file_upload import get_book_image_path
@@ -15,7 +14,7 @@ class Book(models.Model):
     publisher = models.CharField('출판사', max_length=50)
     pub_date = models.DateField('출간일 (최종)', null=True, blank=True)
     # description = models.TextField(blank=True, null=True)
-    description = MDTextField('책설명', blank=True)
+    description = models.TextField('책설명', blank=True)
     creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
@@ -45,7 +44,7 @@ class Subject(models.Model):
         _5 = 5
 
     level = models.IntegerField('단원 레벨', choices=SubLevel.choices)
-    content = MDTextField('단원 내용', blank=True)
+    content = models.TextField('단원 내용', blank=True)
     creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)

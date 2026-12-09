@@ -2,7 +2,6 @@
 
 import _utils.file_upload
 import django.db.models.deletion
-import mdeditor.fields
 from django.conf import settings
 from django.db import migrations, models
 
@@ -26,7 +25,7 @@ class Migration(migrations.Migration):
                 ('translator', models.CharField(blank=True, max_length=50, verbose_name='번역자')),
                 ('publisher', models.CharField(max_length=50, verbose_name='출판사')),
                 ('pub_date', models.DateField(blank=True, null=True, verbose_name='출간일 (최종)')),
-                ('description', mdeditor.fields.MDTextField(blank=True, verbose_name='책설명')),
+                ('description', models.TextField(blank=True, verbose_name='책설명')),
                 ('created', models.DateTimeField(auto_now_add=True)),
                 ('updated', models.DateTimeField(auto_now=True)),
                 ('creator', models.ForeignKey(null=True, on_delete=django.db.models.deletion.SET_NULL, to=settings.AUTH_USER_MODEL, verbose_name='등록자')),
@@ -44,7 +43,7 @@ class Migration(migrations.Migration):
                 ('seq', models.PositiveSmallIntegerField(db_index=True, verbose_name='순서')),
                 ('title', models.CharField(db_index=True, max_length=100, verbose_name='단원 명칭')),
                 ('level', models.IntegerField(choices=[(1, ' 1'), (2, ' 2'), (3, ' 3'), (4, ' 4'), (5, ' 5')], verbose_name='단원 레벨')),
-                ('content', mdeditor.fields.MDTextField(blank=True, verbose_name='단원 내용')),
+                ('content', models.TextField(blank=True, verbose_name='단원 내용')),
                 ('created', models.DateTimeField(auto_now_add=True)),
                 ('updated', models.DateTimeField(auto_now=True)),
                 ('book', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='subjects', to='book.book')),

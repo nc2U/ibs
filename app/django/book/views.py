@@ -8,7 +8,7 @@ from django.urls import reverse_lazy, reverse
 from django.views.generic import TemplateView, ListView, DetailView
 from django.views.generic.edit import CreateView, UpdateView, DeleteView
 
-from .forms import ImageFormSet
+from .forms import BookForm, SubjectForm, ImageFormSet
 from .models import Book, Subject, Image
 
 
@@ -80,7 +80,7 @@ class BooksDetailView(LoginRequiredMixin, DetailView):
 
 class BooksCreateView(SuccessMessageMixin, LoginRequiredMixin, CreateView):
     model = Book
-    fields = ('title', 'disclosure', 'author', 'translator', 'publisher', 'pub_date', 'description')
+    form_class = BookForm
     success_message = "새 게시물이 등록되었습니다."
 
     def get_success_url(self):
@@ -93,7 +93,7 @@ class BooksCreateView(SuccessMessageMixin, LoginRequiredMixin, CreateView):
 
 class BooksUpdateView(SuccessMessageMixin, LoginRequiredMixin, BookOwnerOrStaffRequiredMixin, UpdateView):
     model = Book
-    fields = ('title', 'disclosure', 'author', 'translator', 'publisher', 'pub_date', 'description')
+    form_class = BookForm
     success_message = "수정하신 내용이 저장되었습니다."
 
     def get_success_url(self):
@@ -201,7 +201,7 @@ class SubjectsDetailView(LoginRequiredMixin, BookScopedMixin, DetailView, Breadc
 
 class SubjectsCreateView(SuccessMessageMixin, LoginRequiredMixin, BookScopedMixin, CreateView):
     model = Subject
-    fields = ('title', 'level', 'content')
+    form_class = SubjectForm
     success_message = "새 게시물이 등록되었습니다."
     template_name = 'book/subjects/subject_form.html'
 
@@ -244,7 +244,7 @@ class SubjectsCreateView(SuccessMessageMixin, LoginRequiredMixin, BookScopedMixi
 
 class SubjectsUpdateView(SuccessMessageMixin, LoginRequiredMixin, BookScopedMixin, SubjectOwnerOrStaffRequiredMixin, UpdateView):
     model = Subject
-    fields = ('title', 'level', 'content')
+    form_class = SubjectForm
     success_message = "수정하신 내용이 저장되었습니다."
     template_name = 'book/subjects/subject_form.html'
 

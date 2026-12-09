@@ -1,12 +1,25 @@
 from django import forms
 
-from .models import Subject, Image
+from .models import Book, Subject, Image
+from .widgets import EasyMDEWidget
+
+
+class BookForm(forms.ModelForm):
+    class Meta:
+        model = Book
+        fields = ('title', 'disclosure', 'author', 'translator', 'publisher', 'pub_date', 'description')
+        widgets = {
+            'description': EasyMDEWidget(),
+        }
 
 
 class SubjectForm(forms.ModelForm):
     class Meta:
         model = Subject
         fields = ('title', 'level', 'content')
+        widgets = {
+            'content': EasyMDEWidget(),
+        }
 
 
 class ImageForm(forms.ModelForm):

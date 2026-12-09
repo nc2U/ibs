@@ -27,7 +27,7 @@
 
 <div class="col-md-12">
     <label for="{{ field.id_for_name }}" class="col-sm-2 col-form-label">{{ form.content.label }}</label>
-    <div id="editormd_id" v-pre>{{ form.media }}{{ form.content }}</div>
+    <div id="easymde_id" v-pre>{{ form.media }}{{ form.content|add_class:"form-control" }}</div>
 
     <textarea name="md-imgUrl" id="md-imgUrl" rows="1" class="form-control" disabled></textarea>
 </div>

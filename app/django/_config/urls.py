@@ -100,8 +100,6 @@ urlpatterns = [
 
     path('', include('django.contrib.auth.urls')),  # 로그아웃 등 페이지 코드에 필요
     path('', install_check, name='home'),
-
-    path('mdeditor/', include('mdeditor.urls')),
 ]
 
 # DEBUG 모드에서 MEDIA 파일 제공
