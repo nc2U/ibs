@@ -1,74 +1,55 @@
 # ========================================
 # Stage 1: Builder
-# Rebuild trigger for latest settings.py MinIO S3 custom domain fix
 # Multi-stage build for Django Application
 # ========================================
 FROM python:3.14 AS builder
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
-# locales 설치 및 설정
-RUN apt-get update \
- && apt-get install -y locales \
- && sed -i 's/# ko_KR.UTF-8 UTF-8/ko_KR.UTF-8 UTF-8/' /etc/locale.gen \
- && locale-gen \
- && update-locale LANG=ko_KR.UTF-8
-
-ENV LANG=ko_KR.UTF-8
-ENV LC_ALL=ko_KR.UTF-8
-
-# set working directory
-RUN mkdir -pv /app/django
 WORKDIR /app/django
 
-# install build dependencies
+# Install build dependencies only
 RUN apt-get update \
- && apt-get upgrade -y \
- && apt-get install -y \
-      python3-dev \
+ && apt-get install -y --no-install-recommends \
       build-essential \
       libpq-dev \
-      gcc \
-      fonts-nanum \
-      fonts-nanum-extra \
- && apt-get autoremove -y
+ && rm -rf /var/lib/apt/lists/*
 
-# copy requirements and install Python dependencies
-COPY deploy/docker/python/requirements.txt .
-RUN pip install --upgrade pip setuptools \
- && pip install --trusted-host pypi.python.org -r requirements.txt
+# Create isolated virtualenv for clean multi-stage transfer
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 
-# copy entire Django application source code
+# Copy requirements to /tmp so requirements.txt is not leaked into /app/django
+COPY deploy/docker/python/requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+ && pip install --no-cache-dir -r /tmp/requirements.txt
+
+# Copy Django application source code (secrets/media/static excluded via .dockerignore)
 COPY app/django/ .
 
-# collect static files (no database connection required)
-# Using DJANGO_SETTINGS_MODULE to ensure proper settings
+# Collect static files (no database connection required)
+ENV DJANGO_SETTINGS_MODULE=_config.settings
 RUN python manage.py collectstatic --noinput --clear
 
 # ========================================
 # Stage 2: Runtime
 # ========================================
-FROM python:3.14-slim
+FROM python:3.14-slim AS runtime
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TZ=Asia/Seoul \
+    DJANGO_SETTINGS_MODULE=_config.settings
 
-# locales 설치 및 설정
+# Install runtime dependencies, Korean locale & fonts (WeasyPrint / Pillow / python-magic)
 RUN apt-get update \
- && apt-get install -y locales git \
- && sed -i 's/# ko_KR.UTF-8 UTF-8/ko_KR.UTF-8 UTF-8/' /etc/locale.gen \
- && locale-gen \
- && update-locale LANG=ko_KR.UTF-8 \
- && apt-get autoremove -y \
- && apt-get clean \
- && rm -rf /var/lib/apt/lists/*
-
-ENV LANG=ko_KR.UTF-8
-ENV LC_ALL=ko_KR.UTF-8
-
-# install runtime dependencies only
-RUN apt-get update \
- && apt-get install -y \
-      libpq-dev \
+ && apt-get install -y --no-install-recommends \
+      locales \
+      tzdata \
+      libpq5 \
+      fontconfig \
+      shared-mime-info \
       fonts-nanum \
       fonts-nanum-extra \
       libmagic1 \
@@ -87,29 +68,26 @@ RUN apt-get update \
       liblcms2-2 \
       libwebp7 \
       libopenjp2-7 \
- && apt-get autoremove -y \
- && apt-get clean \
+ && sed -i 's/# ko_KR.UTF-8 UTF-8/ko_KR.UTF-8 UTF-8/' /etc/locale.gen \
+ && locale-gen \
+ && update-locale LANG=ko_KR.UTF-8 \
+ && fc-cache -f \
  && rm -rf /var/lib/apt/lists/*
 
-# set working directory
-RUN mkdir -pv /app/django
+ENV LANG=ko_KR.UTF-8 \
+    LC_ALL=ko_KR.UTF-8
+
 WORKDIR /app/django
 
-# copy Python packages from builder
-COPY --from=builder /usr/local/lib/python3.14/site-packages /usr/local/lib/python3.14/site-packages
-COPY --from=builder /usr/local/bin /usr/local/bin
-
-# copy Django application source and collected static files from builder
+# Copy isolated virtualenv and Django application + collected static files from builder
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
 COPY --from=builder /app/django /app/django
 
-# git safe.directory 설정 (for work app integration)
-RUN git config --global --add safe.directory '*'
-
-# Note: .env file will be mounted from NFS at runtime
-# Do NOT copy .env file into the image
+# Note: .env file is mounted from NFS at runtime and excluded via .dockerignore
 
 EXPOSE 8000
 
-# ASGI Server (Daphne: HTTP + WebSocket Channels 동시 완벽 지원)
+# ASGI Server (Daphne: HTTP + WebSocket Channels)
 ENTRYPOINT ["daphne"]
 CMD ["-b", "0.0.0.0", "-p", "8000", "_config.asgi:application"]

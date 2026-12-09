@@ -21,8 +21,6 @@ djangorestframework==3.18.2
 djangorestframework-simplejwt==5.5.1
 drf-spectacular>=0.28.0
 
-gunicorn>=21.2
-
 psycopg2==2.9.11
 
 openpyxl==3.1.5

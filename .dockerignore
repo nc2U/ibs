@@ -1,0 +1,43 @@
+# Secrets & environment files
+**/.env
+**/.env.*
+app/django/env
+
+# Git & CI/agent metadata
+.git
+.github
+.agents
+
+# Non-Django workspaces & infra files
+app/vue
+app/flutter
+volume
+deploy/helm
+deploy/scripts
+deploy/docker/nginx
+deploy/docker/python/dev
+deploy/docker-compose.yml
+
+# Local runtime/generated Django artifacts (collectstatic runs inside builder)
+app/django/media
+app/django/static
+app/django/logs
+
+# Python & test caches
+**/__pycache__
+**/*.py[cod]
+**/*$py.class
+**/.venv
+**/venv
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage
+**/htmlcov
+**/*.sqlite3
+
+# IDE & OS metadata
+.idea
+.vscode
+.DS_Store
+Thumbs.db
