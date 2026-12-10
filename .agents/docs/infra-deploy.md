@@ -50,7 +50,7 @@
 * **운영 환경 (Prod)**: `master` 브랜치 푸시 시 `ibs-prod` 네임스페이스 배포
 
 1. **자동 검증 (`ci-verify.yml`)** — PR, `develop`·`master` 푸시 및 각 배포 워크플로우의 `workflow_call` 사전 게이트로 실행
-   * **Django (`app/django`)**: PostgreSQL 17(`template1` + `ibs` DB에 `pg_trgm` 확장 설치) + Redis 7 서비스 기동 → `python manage.py check` → `python manage.py makemigrations --check --dry-run` → `python manage.py test --noinput`
+   * **Django (`app/django`)**: PostgreSQL 18(`template1` + `ibs` DB에 `pg_trgm` 확장 설치) + Redis 7 서비스 기동 → `python manage.py check` → `python manage.py makemigrations --check --dry-run` → `python manage.py test --noinput`
    * **Vue (`app/vue`)**: `pnpm install --frozen-lockfile` → `pnpm lint:check` → `pnpm type-check` → `pnpm exec vitest run`
    * **Flutter (`app/flutter`)**: `flutter pub get` → `flutter analyze` → `flutter test`
 2. **백엔드 & Helm 배포 (`ci-cd-django-helm-dev.yml`, `ci-cd-django-helm-prod.yml`)**
