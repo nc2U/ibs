@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/router/app_router.dart';
@@ -16,6 +15,7 @@ import '../data/inbound_letter_repository.dart';
 import '../data/models/inbound_letter_model.dart';
 import '../providers/inbound_letter_providers.dart';
 import 'widgets/inbound_letter_card.dart';
+import '../../../core/utils/url_utils.dart';
 
 class InboundLetterTabView extends ConsumerStatefulWidget {
   const InboundLetterTabView({super.key});
@@ -64,7 +64,7 @@ class _InboundLetterTabViewState extends ConsumerState<InboundLetterTabView> {
               : '$appBaseUrl${scanUrl.startsWith('/') ? '' : '/'}$scanUrl';
       final uri = Uri.tryParse(fullUrl);
       if (uri != null) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
+        await launchSafeExternalUri(uri);
       }
       return;
     }

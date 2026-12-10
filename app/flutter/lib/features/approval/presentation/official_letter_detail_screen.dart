@@ -16,6 +16,7 @@ import '../../../../core/widgets/loading_shimmer.dart';
 import '../data/letter_repository.dart';
 import '../data/models/letter_model.dart';
 import '../providers/letter_providers.dart';
+import '../../../core/utils/url_utils.dart';
 
 class OfficialLetterDetailScreen extends ConsumerStatefulWidget {
   final int letterId;
@@ -41,8 +42,7 @@ class _OfficialLetterDetailScreenState
           ? rawUrl
           : '$appBaseUrl${rawUrl.startsWith('/') ? '' : '/'}$rawUrl';
       final uri = Uri.tryParse(fullUrl);
-      if (uri != null && await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (uri != null && await launchSafeExternalUri(uri)) {
       } else {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
@@ -74,8 +74,7 @@ class _OfficialLetterDetailScreenState
             ? rawUrl
             : '$appBaseUrl${rawUrl.startsWith('/') ? '' : '/'}$rawUrl';
         final uri = Uri.tryParse(fullUrl);
-        if (uri != null && await canLaunchUrl(uri)) {
-          await launchUrl(uri, mode: LaunchMode.externalApplication);
+        if (uri != null && await launchSafeExternalUri(uri)) {
         } else {
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../constants/app_text_styles.dart';
@@ -112,7 +113,7 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
           if (result == 'user_cancel' || elapsed >= 400) {
             ref.read(pendingSharePayloadProvider.notifier).clear();
           } else {
-            debugPrint('🛡️ [ShareActionChoiceSheet] Premature pop detected ($elapsed ms). Preserving payload for retry.');
+            if (kDebugMode) debugPrint('🛡️ [ShareActionChoiceSheet] Premature pop detected ($elapsed ms). Preserving payload for retry.');
           }
         }
       },

@@ -12,7 +12,7 @@ class AppBadgeService {
     try {
       _isSupportedCache = await AppBadgePlus.isSupported();
     } catch (e) {
-      debugPrint('⚠️ [AppBadge] 지원 여부 확인 오류: $e');
+      if (kDebugMode) debugPrint('⚠️ [AppBadge] 지원 여부 확인 오류: $e');
       _isSupportedCache = false;
     }
     return _isSupportedCache ?? false;
@@ -24,13 +24,13 @@ class AppBadgeService {
     try {
       if (count > 0) {
         await AppBadgePlus.updateBadge(count);
-        debugPrint('🏷️ [AppBadge] 뱃지 카운트 갱신: $count');
+        if (kDebugMode) debugPrint('🏷️ [AppBadge] 뱃지 카운트 갱신: $count');
       } else {
         await AppBadgePlus.updateBadge(0);
-        debugPrint('🏷️ [AppBadge] 뱃지 제거');
+        if (kDebugMode) debugPrint('🏷️ [AppBadge] 뱃지 제거');
       }
     } catch (e) {
-      debugPrint('⚠️ [AppBadge] 뱃지 갱신 오류: $e');
+      if (kDebugMode) debugPrint('⚠️ [AppBadge] 뱃지 갱신 오류: $e');
     }
   }
 
@@ -39,9 +39,9 @@ class AppBadgeService {
     if (kIsWeb) return;
     try {
       await AppBadgePlus.updateBadge(0);
-      debugPrint('🏷️ [AppBadge] 뱃지 제거 완료');
+      if (kDebugMode) debugPrint('🏷️ [AppBadge] 뱃지 제거 완료');
     } catch (e) {
-      debugPrint('⚠️ [AppBadge] 뱃지 제거 오류: $e');
+      if (kDebugMode) debugPrint('⚠️ [AppBadge] 뱃지 제거 오류: $e');
     }
   }
 }

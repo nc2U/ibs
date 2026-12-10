@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/constants/permissions.dart';
@@ -18,6 +17,7 @@ import '../data/inbound_letter_repository.dart';
 import '../data/models/inbound_letter_model.dart';
 import '../providers/inbound_letter_providers.dart';
 import 'widgets/inbound_report_submit_sheet.dart';
+import '../../../core/utils/url_utils.dart';
 
 class InboundLetterDetailScreen extends ConsumerStatefulWidget {
   final int letterId;
@@ -54,7 +54,7 @@ class _InboundLetterDetailScreenState
               : '$appBaseUrl${raw.startsWith('/') ? '' : '/'}$raw';
       final uri = Uri.tryParse(fullUrl);
       if (uri != null) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
+        await launchSafeExternalUri(uri);
       }
       return;
     }
@@ -598,8 +598,7 @@ class _InboundLetterDetailScreenState
                               ? rawUrl
                               : '$appBaseUrl${rawUrl.startsWith('/') ? '' : '/'}$rawUrl';
                           final uri = Uri.tryParse(fullUrl);
-                          if (uri != null && await canLaunchUrl(uri)) {
-                            await launchUrl(uri, mode: LaunchMode.externalApplication);
+                          if (uri != null && await launchSafeExternalUri(uri)) {
                           } else {
                             if (!context.mounted) return;
                             ScaffoldMessenger.of(context).showSnackBar(

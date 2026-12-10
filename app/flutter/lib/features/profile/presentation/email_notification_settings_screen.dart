@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -71,7 +72,7 @@ class _EmailNotificationSettingsScreenState
           _subscribedProjectIds = pids;
         }
       } catch (e) {
-        debugPrint('⚠️ [EmailNotification] 구독 프로젝트 로드 실패: $e');
+        if (kDebugMode) debugPrint('⚠️ [EmailNotification] 구독 프로젝트 로드 실패: $e');
       }
     }
 

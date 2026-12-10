@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/providers/auth_provider.dart';
@@ -16,6 +15,7 @@ import 'widgets/approval_action_bottom_sheet.dart';
 import 'widgets/approval_pdf_helper.dart';
 import 'widgets/approval_route_timeline.dart';
 import 'widgets/approval_status_chip.dart';
+import '../../../core/utils/url_utils.dart';
 
 class ApprovalDetailScreen extends ConsumerStatefulWidget {
   final int docId;
@@ -1568,8 +1568,7 @@ class _ApprovalDetailScreenState extends ConsumerState<ApprovalDetailScreen> {
                       ? rawUrl
                       : '$appBaseUrl${rawUrl.startsWith('/') ? '' : '/'}$rawUrl';
                   final uri = Uri.tryParse(fullUrl);
-                  if (uri != null && await canLaunchUrl(uri)) {
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
+                  if (uri != null && await launchSafeExternalUri(uri)) {
                   } else {
                     if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(

@@ -167,7 +167,7 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
         }
       }
     } catch (e) {
-      debugPrint('Error starting audio recording: $e');
+      if (kDebugMode) debugPrint('Error starting audio recording: $e');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -193,7 +193,7 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
         await _processAudioFileWithAi(File(finalPath));
       }
     } catch (e) {
-      debugPrint('Error stopping audio recording: $e');
+      if (kDebugMode) debugPrint('Error stopping audio recording: $e');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -220,7 +220,7 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
         _currentRecordingPath = null;
       });
     } catch (e) {
-      debugPrint('Error canceling audio recording: $e');
+      if (kDebugMode) debugPrint('Error canceling audio recording: $e');
     }
   }
 
@@ -250,7 +250,7 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
         }
       }
     } catch (e) {
-      debugPrint('Error picking audio file: $e');
+      if (kDebugMode) debugPrint('Error picking audio file: $e');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -268,7 +268,7 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
       final fileName = audioFile.path.split(RegExp(r'[/\\]')).last;
       await _processAudioBytesWithAi(bytes, fileName, tempFileToDelete: audioFile);
     } catch (e) {
-      debugPrint('Error reading audio file: $e');
+      if (kDebugMode) debugPrint('Error reading audio file: $e');
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(

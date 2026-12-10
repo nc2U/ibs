@@ -1,10 +1,12 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/models/common_models.dart';
+import '../../../core/providers/auth_provider.dart';
 import '../data/approval_repository.dart';
 import '../data/models/approval_model.dart';
 
 // ── 1. 결재 대기 목록 프로바이더 (내 결재 차례) ──────────────────────────────────
 final pendingApprovalsProvider = FutureProvider.autoDispose<List<ApprovalDocumentModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchMyPending();
 });
@@ -21,18 +23,21 @@ final pendingApprovalCountProvider = Provider.autoDispose<int>((ref) {
 
 // ── 3. 내 기안 문서 목록 프로바이더 ──────────────────────────────────────────
 final draftedApprovalsProvider = FutureProvider.autoDispose<List<ApprovalDocumentModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchMyDrafted();
 });
 
 // ── 4. 내 결재 완료 문서 목록 프로바이더 ───────────────────────────────────────
 final approvedApprovalsProvider = FutureProvider.autoDispose<List<ApprovalDocumentModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchMyApproved();
 });
 
 // ── 5. 내가 참조된 문서 목록 프로바이더 ─────────────────────────────────────────
 final observedApprovalsProvider = FutureProvider.autoDispose<List<ApprovalDocumentModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchMyObserved();
 });
@@ -92,6 +97,7 @@ final allApprovalsFilterProvider = StateProvider.autoDispose<AllApprovalsFilter>
 });
 
 final allApprovalsProvider = FutureProvider.autoDispose<ApprovalDocumentListResponse>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   final filter = ref.watch(allApprovalsFilterProvider);
   return repo.fetchAllDocuments(
@@ -108,27 +114,32 @@ final allApprovalsProvider = FutureProvider.autoDispose<ApprovalDocumentListResp
 
 // ── 7. 문서 상세 프로바이더 ──────────────────────────────────────────────────
 final approvalDetailProvider = FutureProvider.autoDispose.family<ApprovalDocumentModel, int>((ref, docId) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchDocumentDetail(docId);
 });
 
 // ── 8. 카테고리 / 문서 유형 / 보직 / 활성 사용자 프로바이더 ──────────────────────
 final docCategoriesProvider = FutureProvider.autoDispose<List<DocCategoryModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchDocCategories();
 });
 
 final forDraftDocTypesProvider = FutureProvider.autoDispose.family<List<DocumentTypeModel>, int?>((ref, assignmentId) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchForDraftDocTypes(assignmentId: assignmentId);
 });
 
 final myAssignmentsProvider = FutureProvider.autoDispose<List<StaffAssignmentItemModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchMyAssignments();
 });
 
 final activeUsersProvider = FutureProvider.autoDispose<List<SimpleUserModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchActiveUsers();
 });
@@ -221,12 +232,14 @@ class ApprovalActionController extends StateNotifier<AsyncValue<void>> {
 }
 
 final approvalActionControllerProvider = StateNotifierProvider<ApprovalActionController, AsyncValue<void>>((ref) {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return ApprovalActionController(repo, ref);
 });
 
 // ── 13. 결재 권한 위임(대결) 목록 프로바이더 ─────────────────────────────────────
 final delegationsProvider = FutureProvider.autoDispose<List<ApprovalDelegationModel>>((ref) async {
+  ref.watch(authSessionVersionProvider);
   final repo = ref.watch(approvalRepositoryProvider);
   return repo.fetchDelegations();
 });
