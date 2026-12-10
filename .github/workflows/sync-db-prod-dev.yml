@@ -3,15 +3,19 @@ name: "Sync Database & Media Prod to Dev"
 on:
   schedule:
     - cron: "0 17 * * 6" # UTC 기준으로 매주 토요일 오후 5시 (KST 일요일 새벽 2시) 마다 실행
-  
+
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+
+concurrency:
+  group: ibs-dev-deployment
+  cancel-in-progress: false
 
 jobs:
   sync:
     name: Sync Prod to Dev
     runs-on: ubuntu-latest
-    
+
     steps:
       # 로컬 커스텀 액션 사용을 위해 코드 체크아웃 필수
       - name: Checkout repository
@@ -19,7 +23,7 @@ jobs:
 
       # 1. Sync S3 DB Backup & Media Files (Production -> Dev)
       - name: Mirror S3 DB Backup & Media Files (Production -> Dev)
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.NFS_HOST }}
           username: ${{ secrets.NFS_USER }}
@@ -27,7 +31,11 @@ jobs:
           command: |
             set -euo pipefail
             export PATH=$PATH:/usr/local/bin:/usr/bin:/bin
-            # MC_HOST_* 환경변수를 사용하여 쉘 인용부호/명령행 노출 방지
+
+            MC_TMP_DIR=$(mktemp -d)
+            chmod 700 "$MC_TMP_DIR"
+            trap 'rm -rf "$MC_TMP_DIR"' EXIT
+
             NFS_USER_VAL=$(cat <<'EOF_USER'
             ${{ secrets.NFS_USER }}
             EOF_USER
@@ -36,21 +44,28 @@ jobs:
             ${{ secrets.NFS_PASS }}
             EOF_PASS
             )
-            mc alias set minio-s3 https://s3.dyibs.com "$NFS_USER_VAL" "$NFS_PASS_VAL"
+
+            if command -v python3 >/dev/null 2>&1; then
+              ENC_USER=$(printf '%s' "$NFS_USER_VAL" | python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.stdin.read(), safe=""))')
+              ENC_PASS=$(printf '%s' "$NFS_PASS_VAL" | python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.stdin.read(), safe=""))')
+              export MC_HOST_minio_s3="https://${ENC_USER}:${ENC_PASS}@s3.dyibs.com"
+            else
+              mc --config-dir "$MC_TMP_DIR" alias set minio_s3 https://s3.dyibs.com "$NFS_USER_VAL" "$NFS_PASS_VAL"
+            fi
 
             echo "🔄 Mirroring S3 DB Backup buckets (postgres-backup -> postgres-backup-dev)..."
-            mc mb minio-s3/postgres-backup-dev --ignore-existing
-            mc mirror minio-s3/postgres-backup minio-s3/postgres-backup-dev --overwrite
+            mc --config-dir "$MC_TMP_DIR" mb minio_s3/postgres-backup-dev --ignore-existing
+            mc --config-dir "$MC_TMP_DIR" mirror minio_s3/postgres-backup minio_s3/postgres-backup-dev --overwrite
             echo "✅ S3 DB Backup sync completed successfully"
 
             echo "🔄 Mirroring S3 media buckets (ibs-media -> ibs-media-dev)..."
-            mc mb minio-s3/ibs-media-dev --ignore-existing
-            mc mirror minio-s3/ibs-media minio-s3/ibs-media-dev --overwrite --remove
+            mc --config-dir "$MC_TMP_DIR" mb minio_s3/ibs-media-dev --ignore-existing
+            mc --config-dir "$MC_TMP_DIR" mirror minio_s3/ibs-media minio_s3/ibs-media-dev --overwrite --remove
             echo "✅ S3 media sync completed successfully"
 
       # 2. CloudNativePG Restore DB to Dev environment & purge Prod RRN ciphertexts
       - name: Restore DB to Dev environment
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
@@ -58,21 +73,43 @@ jobs:
           command: |
             set -euo pipefail
             export KUBECONFIG=$HOME/.kube/config
-            cd ${{ secrets.CICD_PATH }}/dev/deploy/helm/scripts
+
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/dev/deploy/helm/scripts"
 
             echo "Restoring production data to dev environment..."
             bash manual-s3-restore.sh dev "" restore --auto
             echo "✅ Database restore to dev completed successfully"
 
             echo "🧹 Sanitizing encrypted RRN table in ibs-dev (removing prod ciphertexts)..."
-            PRIMARY_POD=$(kubectl get pod -n ibs-dev -l "cnpg.io/cluster=postgres,role=primary" -o name 2>/dev/null | head -1 || true)
-            if [ -n "$PRIMARY_POD" ]; then
-              kubectl exec -n ibs-dev "$PRIMARY_POD" -c postgres -- psql -U postgres -d ibs -c \
-                "DO \$\$ BEGIN IF to_regclass('ibs.contract_contractor_sensitive_info') IS NOT NULL THEN TRUNCATE TABLE ibs.contract_contractor_sensitive_info; END IF; END \$\$;"
-              echo "✅ Dev RRN sanitization completed"
+            PRIMARY_POD=""
+            for i in $(seq 1 12); do
+              for LABEL in \
+                "cnpg.io/cluster=postgres,cnpg.io/instanceRole=primary" \
+                "cnpg.io/cluster=postgres,cnpg.io/role=primary" \
+                "cnpg.io/cluster=postgres,role=primary"; do
+                PRIMARY_POD=$(kubectl get pod -n ibs-dev -l "$LABEL" -o name 2>/dev/null | head -1 || true)
+                [ -n "$PRIMARY_POD" ] && break
+              done
+              [ -n "$PRIMARY_POD" ] && break
+              echo "  [${i}/12] Waiting for ibs-dev primary pod..."
+              sleep 5
+            done
+
+            if [ -z "$PRIMARY_POD" ]; then
+              echo "❌ ERROR: Primary pod not found in ibs-dev; aborting to prevent un-sanitized prod RRN data in dev."
+              exit 1
             fi
 
-      # 4. Slack notification on failure
+            kubectl exec -n ibs-dev "$PRIMARY_POD" -c postgres -- psql -U postgres -d ibs -c \
+              "DO \$\$ BEGIN IF to_regclass('ibs.contract_contractor_sensitive_info') IS NOT NULL THEN TRUNCATE TABLE ibs.contract_contractor_sensitive_info; END IF; END \$\$;"
+            echo "✅ Dev RRN sanitization completed (${PRIMARY_POD})"
+
+      # 3. Slack notification on failure
       - name: Send Slack Notification on Failure
         if: ${{ failure() }}
         uses: ./.github/actions/slack-notify

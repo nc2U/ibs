@@ -5,7 +5,7 @@ on:
 
 # Prevent concurrent deployments to the same environment
 concurrency:
-  group: ibs-dev-init-setup
+  group: ibs-dev-deployment
   cancel-in-progress: false
 
 env:
@@ -29,18 +29,23 @@ jobs:
 
       # Step 2: Create necessary NFS directories
       - name: Create NFS directories for persistent storage
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.NFS_HOST }}
           username: ${{ secrets.NFS_USER }}
           password: ${{ secrets.NFS_PASS }}
           command: |
             set -euo pipefail
+            NFS_BASE="${{ secrets.NFS_PATH }}"
+            if [ -z "$NFS_BASE" ]; then
+              echo "❌ ERROR: NFS_PATH secret is empty"
+              exit 1
+            fi
             NFS_PASS_VAL=$(cat <<'EOF_PASS'
             ${{ secrets.NFS_PASS }}
             EOF_PASS
             )
-            cd ${{ secrets.NFS_PATH }}/dev
+            cd "${NFS_BASE}/dev"
             mkdir -p ./app/django/media ./volume/backups
             printf '%s\n' "$NFS_PASS_VAL" | sudo -S chmod -R 775 ./app/django
 
@@ -64,7 +69,7 @@ jobs:
           echo "Generated image tag: dev-${SHORT_SHA}"
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
           file: ${{ env.DOCKERFILE_PATH }}
@@ -90,7 +95,7 @@ jobs:
           run_install: false
 
       - name: Install Vue dependencies
-        run: cd app/vue && pnpm i
+        run: cd app/vue && pnpm install --frozen-lockfile
 
       - name: Build Vue frontend
         env:
@@ -99,27 +104,43 @@ jobs:
         run: |
           cd app/vue
           export BUILD_DIR="../django/static/dist_${BUILD_TIMESTAMP}"
-          pnpm build
+          pnpm build-only
           pnpm docs:build
 
       - name: Create deployment metadata
         env:
           BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
         run: |
+          TARGET_COMMIT=$(git rev-parse HEAD)
           cd app/django/static
           cat > dist_${BUILD_TIMESTAMP}/deploy.json << EOF
           {
             "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
-            "commit": "${{ github.sha }}",
+            "commit": "${TARGET_COMMIT}",
             "build_number": "${{ github.run_number }}",
-            "branch": "${{ github.ref_name }}",
+            "branch": "develop",
             "workflow": "${{ github.workflow }}",
             "actor": "${{ github.actor }}"
           }
           EOF
 
+      - name: Ensure CICD static and deploy directories exist
+        uses: garygrossgarten/github-action-ssh@0.9.0
+        with:
+          host: ${{ secrets.CICD_HOST }}
+          username: ${{ secrets.CICD_USER }}
+          password: ${{ secrets.CICD_PASS }}
+          command: |
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            mkdir -p "${CICD_BASE}/dev/app/django/static" "${CICD_BASE}/dev/deploy"
+
       - name: Copy Vue build to CICD server
-        uses: appleboy/scp-action@master
+        uses: appleboy/scp-action@v1
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
@@ -128,13 +149,19 @@ jobs:
           target: ${{ secrets.CICD_PATH }}/dev/
 
       - name: Create symlink on CICD server
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
-            cd ${{ secrets.CICD_PATH }}/dev/app/django/static
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/dev/app/django/static"
             ln -sfn dist_${{ github.run_number }}_${{ github.sha }} dist
             echo "Symlink created: dist -> dist_${{ github.run_number }}_${{ github.sha }}"
             ls -la
@@ -161,7 +188,8 @@ jobs:
               nfs-subdir-external-provisioner/nfs-subdir-external-provisioner \
               -n kube-system \
               --set nfs.server=${{ secrets.NFS_SERVER || secrets.CICD_HOST }} \
-              --set nfs.path=/mnt/nfs-subdir-external-provisioner
+              --set nfs.path=/mnt/nfs-subdir-external-provisioner \
+              --set storageClass.archiveOnDelete=false
           else
             echo "nfs-subdir-external-provisioner already installed"
           fi
@@ -170,26 +198,88 @@ jobs:
         run: |
           kubectl apply -f ./deploy/kubectl/class-roles
 
-      - name: Generate custom helm values
+      - name: Clean up pending Helm releases and orphaned resources
         run: |
-          cat > ./values-dev-custom.yaml <<EOF
-          global:
-            dbPassword: "${{ secrets.DATABASE_PASS }}"
-            cicdServerHost: "${{ secrets.CICD_HOST }}"
-            cicdPath: "${{ secrets.CICD_PATH }}"
-            nfsServerHost: "${{ secrets.NFS_HOST }}"
-            nfsPath: "${{ secrets.NFS_PATH }}"
-            domainHost: "https://dev.${{ secrets.DOMAIN_NAME }}/"
-            emailHost: "${{ secrets.EMAIL_HOST }}"
-            emailHostUser: "${{ secrets.EMAIL_HOST_USER }}"
-            emailHostPassword: '${{ secrets.EMAIL_HOST_PASSWORD }}'
-            defaultFromEmail: "${{ secrets.EMAIL_DEFAULT_FROM }}"
+          echo "Checking for pending Helm operations..."
+          kubectl delete secret -n ${KUBE_NAMESPACE} -l owner=helm,status=pending-upgrade --ignore-not-found=true
+          kubectl delete secret -n ${KUBE_NAMESPACE} -l owner=helm,status=pending-install --ignore-not-found=true
+          kubectl delete secret -n ${KUBE_NAMESPACE} -l owner=helm,status=pending-rollback --ignore-not-found=true
+          echo "Pending operations cleaned up"
+
+          echo "Checking for existing PV/PVC resources without Helm labels..."
+          for pvc in ibs-nginx-dev-static-pvc ibs-nginx-dev-media-pvc ibs-web-dev-django-pvc; do
+            if kubectl get pvc $pvc -n ${KUBE_NAMESPACE} >/dev/null 2>&1; then
+              echo "Adopting PVC: $pvc"
+              kubectl label pvc $pvc -n ${KUBE_NAMESPACE} \
+                app.kubernetes.io/managed-by=Helm \
+                --overwrite || true
+              kubectl annotate pvc $pvc -n ${KUBE_NAMESPACE} \
+                meta.helm.sh/release-name=${HELM_RELEASE_NAME} \
+                meta.helm.sh/release-namespace=${KUBE_NAMESPACE} \
+                --overwrite || true
+            fi
+          done
+
+          for pv in ibs-nginx-dev-static-pv ibs-nginx-dev-media-pv ibs-web-dev-django-pv; do
+            if kubectl get pv $pv >/dev/null 2>&1; then
+              echo "Adopting PV: $pv"
+              kubectl label pv $pv \
+                app.kubernetes.io/managed-by=Helm \
+                --overwrite || true
+              kubectl annotate pv $pv \
+                meta.helm.sh/release-name=${HELM_RELEASE_NAME} \
+                meta.helm.sh/release-namespace=${KUBE_NAMESPACE} \
+                --overwrite || true
+            fi
+          done
+
+          echo "Existing resources adopted into Helm management"
+
+      - name: Generate custom helm values
+        env:
+          DATABASE_PASS: ${{ secrets.DATABASE_PASS }}
+          CICD_HOST: ${{ secrets.CICD_HOST }}
+          CICD_PATH: ${{ secrets.CICD_PATH }}
+          NFS_HOST: ${{ secrets.NFS_HOST }}
+          NFS_PATH: ${{ secrets.NFS_PATH }}
+          DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
+          EMAIL_HOST: ${{ secrets.EMAIL_HOST }}
+          EMAIL_HOST_USER: ${{ secrets.EMAIL_HOST_USER }}
+          EMAIL_HOST_PASSWORD: ${{ secrets.EMAIL_HOST_PASSWORD }}
+          EMAIL_DEFAULT_FROM: ${{ secrets.EMAIL_DEFAULT_FROM }}
+          NFS_USER: ${{ secrets.NFS_USER }}
+          NFS_PASS: ${{ secrets.NFS_PASS }}
+          DEV_AWS_ACCESS_KEY_ID: ${{ secrets.DEV_AWS_ACCESS_KEY_ID }}
+          DEV_AWS_SECRET_ACCESS_KEY: ${{ secrets.DEV_AWS_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          def y(val: str) -> str:
+              return json.dumps(val, ensure_ascii=False)
+
+          e = os.environ
+          domain = e["DOMAIN_NAME"]
+          content = f"""global:
+            dbPassword: {y(e["DATABASE_PASS"])}
+            cicdServerHost: {y(e["CICD_HOST"])}
+            cicdPath: {y(e["CICD_PATH"])}
+            nfsServerHost: {y(e["NFS_HOST"])}
+            nfsPath: {y(e["NFS_PATH"])}
+            domainHost: {y(f"https://dev.{domain}/")}
+            emailHost: {y(e["EMAIL_HOST"])}
+            emailHostUser: {y(e["EMAIL_HOST_USER"])}
+            emailHostPassword: {y(e["EMAIL_HOST_PASSWORD"])}
+            defaultFromEmail: {y(e["EMAIL_DEFAULT_FROM"])}
 
           postgres:
             auth:
-              postgresPassword: "${{ secrets.DATABASE_PASS }}"
-              password: "${{ secrets.DATABASE_PASS }}"
-              replicationPassword: "${{ secrets.DATABASE_PASS }}"
+              postgresPassword: {y(e["DATABASE_PASS"])}
+              password: {y(e["DATABASE_PASS"])}
+              replicationPassword: {y(e["DATABASE_PASS"])}
 
           cnpg:
             enabled: true
@@ -200,13 +290,13 @@ jobs:
                 bucket: "postgres-backup-dev"
                 region: "ap-northeast-2"
                 endpoint: "https://s3.dyibs.com"
-                accessKeyId: "${{ secrets.NFS_USER }}"
-                secretAccessKey: "${{ secrets.NFS_PASS }}"
+                accessKeyId: {y(e["NFS_USER"])}
+                secretAccessKey: {y(e["NFS_PASS"])}
 
           nginx:
             ingress:
               hosts:
-                - host: dev.${{ secrets.DOMAIN_NAME }}
+                - host: {y(f"dev.{domain}")}
                   paths:
                     - path: /
                       pathType: Prefix
@@ -217,7 +307,7 @@ jobs:
               tls:
                 - secretName: web-devbox-kr-cert
                   hosts:
-                    - dev.${{ secrets.DOMAIN_NAME }}
+                    - {y(f"dev.{domain}")}
                     - dev.brdnc.co.kr
 
           web:
@@ -225,9 +315,40 @@ jobs:
               awsStorageBucketName: "ibs-media-dev"
               awsS3EndpointUrl: "https://s3.dyibs.com"
               imageSecrets:
-                awsAccessKeyId: "${{ secrets.DEV_AWS_ACCESS_KEY_ID }}"
-                awsSecretAccessKey: "${{ secrets.DEV_AWS_SECRET_ACCESS_KEY }}"
-          EOF
+                awsAccessKeyId: {y(e["DEV_AWS_ACCESS_KEY_ID"])}
+                awsSecretAccessKey: {y(e["DEV_AWS_SECRET_ACCESS_KEY"])}
+          """
+          out = Path("values-dev-custom.yaml")
+          out.write_text(content, encoding="utf-8")
+          out.chmod(0o600)
+          PY
+
+      - name: Sync custom helm values to CICD server
+        uses: appleboy/scp-action@v1
+        with:
+          host: ${{ secrets.CICD_HOST }}
+          username: ${{ secrets.CICD_USER }}
+          password: ${{ secrets.CICD_PASS }}
+          source: 'values-dev-custom.yaml'
+          target: ${{ secrets.CICD_PATH }}/dev/deploy/
+
+      - name: Secure synced custom helm values on CICD server
+        uses: garygrossgarten/github-action-ssh@0.9.0
+        with:
+          host: ${{ secrets.CICD_HOST }}
+          username: ${{ secrets.CICD_USER }}
+          password: ${{ secrets.CICD_PASS }}
+          command: |
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/dev/deploy"
+            chmod 600 values-dev-custom.yaml
+            cp values-dev-custom.yaml values-dev-custom.yaml.bak
+            chmod 600 values-dev-custom.yaml.bak
 
       - name: Deploy with Helm
         run: |
@@ -282,6 +403,10 @@ jobs:
           fi
 
           echo "Initial setup successful: $WEB_PODS web pod(s) running"
+
+      - name: Clean up local custom helm values
+        if: always()
+        run: rm -f ./values-dev-custom.yaml
 
       - name: Send Slack notification
         if: always()

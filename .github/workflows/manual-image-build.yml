@@ -11,18 +11,40 @@ on:
         options:
           - dev
           - prod
+      skip_verify:
+        description: 'Skip CI verification (emergency hotfix use only)'
+        required: false
+        default: false
+        type: boolean
 
-# 수동 빌드 동시 실행 방지
+# 정규 배포(ci-cd-django-helm-*)와 동일 그룹으로 동시 실행 차단
 concurrency:
-  group: manual-image-build-${{ inputs.target_env }}
+  group: ibs-${{ inputs.target_env }}-deployment
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Verify Django
+    if: ${{ !inputs.skip_verify }}
+    uses: ./.github/workflows/ci-verify.yml
+    with:
+      run_django: true
+      run_vue: false
+      run_flutter: false
+
   build_and_deploy:
     name: Image Build & Deploy
+    needs: verify
+    if: ${{ !failure() && !cancelled() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     runs-on: ubuntu-latest
 
     steps:
+      - name: Enforce production branch guard
+        if: ${{ inputs.target_env == 'prod' && github.ref != 'refs/heads/master' }}
+        run: |
+          echo "::error::Production deployment is only allowed from 'master' branch (current ref: ${GITHUB_REF})."
+          exit 1
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -65,7 +87,7 @@ jobs:
             nc2u/django:${{ env.SHA_TAG }}
 
       - name: Deploy to Kubernetes & Rollout Restart Pods
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
@@ -73,19 +95,47 @@ jobs:
           command: |
             set -euo pipefail
             export KUBECONFIG=$HOME/.kube/config
-            cd ${{ secrets.CICD_PATH }}/${{ inputs.target_env }}/deploy/helm/scripts
+
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/${{ inputs.target_env }}/deploy/helm/scripts"
+
             IMAGE_TAG="${{ env.SHA_TAG }}" bash "${{ env.DEPLOY_SCRIPT }}"
+
+            echo "🔄 [1/2] Restarting Nginx pods..."
+            kubectl rollout restart deployment/nginx -n ${{ env.ENV_NAMESPACE }}
+            kubectl rollout status deployment/nginx -n ${{ env.ENV_NAMESPACE }} --timeout=5m
+
+            echo "🔄 [2/2] Restarting Web & Celery pods..."
             kubectl rollout restart deployment/web -n ${{ env.ENV_NAMESPACE }}
             kubectl rollout restart deployment/web-celery -n ${{ env.ENV_NAMESPACE }}
-            kubectl rollout restart deployment/nginx -n ${{ env.ENV_NAMESPACE }}
-            echo "⏳ Waiting for deployments to complete rollout status..."
-            kubectl rollout status deployment/web -n ${{ env.ENV_NAMESPACE }} --timeout=180s
-            kubectl rollout status deployment/web-celery -n ${{ env.ENV_NAMESPACE }} --timeout=180s
-            kubectl rollout status deployment/nginx -n ${{ env.ENV_NAMESPACE }} --timeout=180s
+            kubectl rollout status deployment/web -n ${{ env.ENV_NAMESPACE }} --timeout=5m
+            kubectl rollout status deployment/web-celery -n ${{ env.ENV_NAMESPACE }} --timeout=5m
             echo "✅ Force Rebuild & Rollout Restart Completed Successfully!"
 
-      - name: Send Slack Notification when failed
-        if: ${{ failure() }}
+      - name: Send Slack notification
+        if: always()
         uses: ./.github/actions/slack-notify
         with:
+          status: ${{ job.status }}
+          slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}
+
+  notify-verify-failure:
+    name: Notify Verify Failure
+    needs: verify
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out slack-notify action
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions/slack-notify
+
+      - name: Send Slack notification when verify failed
+        uses: ./.github/actions/slack-notify
+        with:
+          status: failure
           slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}

@@ -21,6 +21,10 @@ on:
         required: false
         default: 'manual'
 
+concurrency:
+  group: manual-db-backup-${{ inputs.target_env }}
+  cancel-in-progress: false
+
 jobs:
   backup:
     name: Manual CNPG Backup
@@ -30,8 +34,34 @@ jobs:
       - name: Check out source code
         uses: actions/checkout@v4
 
+      - name: Validate & sanitize inputs
+        id: params
+        env:
+          RAW_ENV: ${{ inputs.target_env }}
+          RAW_NAME: ${{ inputs.backup_name }}
+        run: |
+          set -euo pipefail
+          case "$RAW_ENV" in
+            prod|dev) ;;
+            *)
+              echo "::error::Invalid target_env: $RAW_ENV"
+              exit 1
+              ;;
+          esac
+
+          SAFE_NAME=$(printf '%s' "$RAW_NAME" \
+            | tr '[:upper:]' '[:lower:]' \
+            | tr -cs 'a-z0-9-' '-' \
+            | sed 's/^-*//;s/-*$//' \
+            | cut -c1-20 \
+            | sed 's/-*$//')
+          [ -n "$SAFE_NAME" ] || SAFE_NAME="manual"
+
+          echo "target_ns=ibs-${RAW_ENV}" >> "$GITHUB_OUTPUT"
+          echo "safe_name=${SAFE_NAME}" >> "$GITHUB_OUTPUT"
+
       - name: Trigger & Wait for CNPG Backup
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
@@ -40,9 +70,8 @@ jobs:
             set -euo pipefail
             export KUBECONFIG=$HOME/.kube/config
 
-            TARGET_NS="ibs-${{ inputs.target_env }}"
-            SAFE_NAME=$(printf '%s' "${{ inputs.backup_name }}" | tr -cs 'a-z0-9-' '-' | sed 's/^-//;s/-$//' | cut -c1-20)
-            [ -n "$SAFE_NAME" ] || SAFE_NAME="manual"
+            TARGET_NS="${{ steps.params.outputs.target_ns }}"
+            SAFE_NAME="${{ steps.params.outputs.safe_name }}"
             BACKUP_NAME="manual-${SAFE_NAME}-$(date +%Y%m%d-%H%M%S)"
 
             echo "🚀 Triggering CNPG manual backup in ${TARGET_NS}: ${BACKUP_NAME}"

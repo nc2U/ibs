@@ -21,8 +21,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  guard:
+    name: Enforce Production Branch Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check branch is master
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/master" ]; then
+            echo "::error::Production Flutter release must be triggered from 'master' branch (current ref: ${GITHUB_REF})."
+            exit 1
+          fi
+
   verify:
     name: Verify Flutter
+    needs: guard
     uses: ./.github/workflows/ci-verify.yml
     with:
       run_django: false
@@ -51,8 +63,15 @@ jobs:
 
       - name: Setup Flutter Environment & Secrets
         working-directory: app/flutter
+        env:
+          FLUTTER_ENV: ${{ secrets.FLUTTER_ENV_PROD }}
         run: |
-          echo "${{ secrets.FLUTTER_ENV_PROD }}" > .env
+          set -euo pipefail
+          if [ -z "$FLUTTER_ENV" ]; then
+            echo "::error::FLUTTER_ENV_PROD secret is empty"
+            exit 1
+          fi
+          printf '%s\n' "$FLUTTER_ENV" > .env
           python3 setup_env.py
 
       - name: Setup Android Keystore & Signing
@@ -97,6 +116,13 @@ jobs:
           status: completed
           whatsNewDirectory: app/flutter/distribution/whatsnew
 
+      - name: Send Slack notification
+        if: always()
+        uses: ./.github/actions/slack-notify
+        with:
+          status: ${{ job.status }}
+          slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}
+
   build-and-deploy-ios:
     name: Build & Deploy iOS (Prod)
     needs: verify
@@ -113,8 +139,15 @@ jobs:
 
       - name: Setup Flutter Environment & Secrets
         working-directory: app/flutter
+        env:
+          FLUTTER_ENV: ${{ secrets.FLUTTER_ENV_PROD }}
         run: |
-          echo "${{ secrets.FLUTTER_ENV_PROD }}" > .env
+          set -euo pipefail
+          if [ -z "$FLUTTER_ENV" ]; then
+            echo "::error::FLUTTER_ENV_PROD secret is empty"
+            exit 1
+          fi
+          printf '%s\n' "$FLUTTER_ENV" > .env
           python3 setup_env.py
 
       - name: Install Dependencies & Pods
@@ -130,10 +163,18 @@ jobs:
         id: ios_secrets
         env:
           APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
-          FIREBASE_IOS_APP_ID: ${{ secrets.FIREBASE_IOS_APP_ID }}
+          FIREBASE_IOS_PROD: ${{ secrets.FIREBASE_IOS_APP_ID_PROD }}
+          FIREBASE_IOS_SHARED: ${{ secrets.FIREBASE_IOS_APP_ID }}
         run: |
           echo "has_cert=$([ -n "$APPLE_CERT" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-          echo "has_firebase=$([ -n "$FIREBASE_IOS_APP_ID" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          if [ -n "$FIREBASE_IOS_PROD" ]; then
+            echo "has_firebase=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$FIREBASE_IOS_SHARED" ]; then
+            echo "::warning::FIREBASE_IOS_APP_ID_PROD is not set; falling back to shared FIREBASE_IOS_APP_ID."
+            echo "has_firebase=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_firebase=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup iOS Provisioning Profile & Certificate
         if: steps.ios_secrets.outputs.has_cert == 'true'
@@ -149,10 +190,11 @@ jobs:
           security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
 
-          # 2. 인증서(.p12) 등록
+          # 2. 인증서(.p12) 등록 및 비대화형 서명 권한 부여
           CERT_PATH=$RUNNER_TEMP/build_cert.p12
           echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o $CERT_PATH
           security import $CERT_PATH -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychain -d user -s $KEYCHAIN_PATH
 
           # 3. 프로비저닝 프로필 등록
@@ -173,8 +215,32 @@ jobs:
         if: steps.ios_secrets.outputs.has_cert == 'true' && steps.ios_secrets.outputs.has_firebase == 'true'
         uses: wzieba/Firebase-Distribution-Github-Action@v1
         with:
-          appId: ${{ secrets.FIREBASE_IOS_APP_ID }}
+          appId: ${{ secrets.FIREBASE_IOS_APP_ID_PROD || secrets.FIREBASE_IOS_APP_ID }}
           serviceCredentialsFileContent: ${{ secrets.FIREBASE_CREDENTIAL_JSON }}
           groups: testers
           releaseNotes: "${{ inputs.release_note != '' && inputs.release_note || format('Prod Release Build #{0} ({1})', github.run_number, github.sha) }}"
           file: app/flutter/build/ios/ipa/mobile_ibs.ipa
+
+      - name: Send Slack notification
+        if: always()
+        uses: ./.github/actions/slack-notify
+        with:
+          status: ${{ job.status }}
+          slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}
+
+  notify-verify-failure:
+    name: Notify Verify Failure
+    needs: [guard, verify]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out slack-notify action
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions/slack-notify
+
+      - name: Send Slack notification when verify failed
+        uses: ./.github/actions/slack-notify
+        with:
+          status: failure
+          slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}

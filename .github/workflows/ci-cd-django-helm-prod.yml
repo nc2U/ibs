@@ -95,24 +95,29 @@ jobs:
           echo "image_tag=${SHORT_SHA}" >> $GITHUB_OUTPUT
 
       - name: Build and push Docker image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: ${{ env.BUILD_CONTEXT }}
           file: ${{ env.DOCKERFILE_PATH }}
           push: true
-          no-cache: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           tags: |
             ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.image_tag }}
             ${{ env.IMAGE_NAME }}:latest
 
-  # 4. 배포: 검증 및 빌드가 통과했거나, Helm 만 변경되어 건너뛰어진 경우 실행
+  # 4. 배포: 검증 및 빌드가 통과했거나, Helm/Kubectl 변경만 있어 건너뛰어진 경우 실행
   deploy:
     name: Deploy to Kubernetes
     needs: [changes, verify, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    # 검증 실패/취소 시 차단하고, 빌드 성공 또는 헬름 전용 변경으로 건너뛰어진 경우에만 배포
-    if: always() && needs.changes.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    timeout-minutes: 35
+    if: >-
+      !cancelled() &&
+      needs.changes.result == 'success' &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      (needs.build.result == 'success' || needs.build.result == 'skipped') &&
+      (needs.build.result == 'success' || needs.changes.outputs.helm == 'true' || needs.changes.outputs.kubectl == 'true')
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -126,30 +131,12 @@ jobs:
       - name: Verify cluster connection
         run: kubectl get nodes
 
-      - name: Setup NFS Provisioner
-        run: |
-          if ! helm repo list | grep -q 'nfs-subdir-external-provisioner'; then
-            helm repo add nfs-subdir-external-provisioner https://kubernetes-sigs.github.io/nfs-subdir-external-provisioner
-          fi
-          helm repo update
-          if ! helm status nfs-subdir-external-provisioner -n kube-system >/dev/null 2>&1; then
-            helm upgrade --install nfs-subdir-external-provisioner \
-              nfs-subdir-external-provisioner/nfs-subdir-external-provisioner \
-              -n kube-system \
-              --set nfs.server=${{ secrets.NFS_SERVER }} \
-              --set nfs.path=/mnt/nfs-subdir-external-provisioner
-          fi
-
-      - name: Apply RBAC Roles
-        run: |
-          kubectl apply -f ./deploy/kubectl/class-roles
-
-      - name: Clean up pending Helm releases and orphaned resources
+      - name: Clean up pending Helm releases and adopt PVCs
         run: |
           kubectl delete secret -n ${KUBE_NAMESPACE} -l owner=helm,status=pending-upgrade --ignore-not-found=true
           kubectl delete secret -n ${KUBE_NAMESPACE} -l owner=helm,status=pending-install --ignore-not-found=true
           kubectl delete secret -n ${KUBE_NAMESPACE} -l owner=helm,status=pending-rollback --ignore-not-found=true
-          
+
           for pvc in ibs-nginx-prod-static-pvc ibs-nginx-prod-media-pvc ibs-web-prod-django-pvc; do
             if kubectl get pvc $pvc -n ${KUBE_NAMESPACE} >/dev/null 2>&1; then
               kubectl label pvc $pvc -n ${KUBE_NAMESPACE} app.kubernetes.io/managed-by=Helm --overwrite || true
@@ -157,23 +144,24 @@ jobs:
             fi
           done
 
-          if kubectl get cluster postgres -n ${KUBE_NAMESPACE} >/dev/null 2>&1; then
-            kubectl label cluster postgres -n ${KUBE_NAMESPACE} app.kubernetes.io/managed-by=Helm --overwrite || true
-            kubectl annotate cluster postgres -n ${KUBE_NAMESPACE} meta.helm.sh/release-name=${HELM_RELEASE_NAME} meta.helm.sh/release-namespace=${KUBE_NAMESPACE} --overwrite || true
-            kubectl get cluster postgres -n ${KUBE_NAMESPACE} -o json | kubectl apply --server-side --force-conflicts --field-manager=helm -f - || true
-          fi
-
       - name: Chart & Script Clean
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
-            cd ${{ secrets.CICD_PATH }}/prod/deploy && rm -rf helm kubectl
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/prod/deploy"
+            rm -rf helm kubectl
 
       - name: Copy helm to CI/CD server
-        uses: appleboy/scp-action@master
+        uses: appleboy/scp-action@v1
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
@@ -182,13 +170,19 @@ jobs:
           target: ${{ secrets.CICD_PATH }}/prod/
 
       - name: Deploy with Helm via prod-deploy.sh
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
-            cd ${{ secrets.CICD_PATH }}/prod/deploy
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/prod/deploy"
 
             # 1. 서버에 최신 values-prod-custom.yaml 이 있으면 이를 최우선 사용하고 .bak 갱신
             if [ -f "./values-prod-custom.yaml" ]; then
@@ -198,6 +192,7 @@ jobs:
             # 2. 최신 파일이 없고 .bak 파일만 있을 때만 백업에서 복원 (Fallback)
             elif [ -f "./values-prod-custom.yaml.bak" ]; then
               cp ./values-prod-custom.yaml.bak ./values-prod-custom.yaml
+              chmod 600 ./values-prod-custom.yaml
               echo "Fallback: Restored missing values-prod-custom.yaml from .bak backup"
             else
               echo "Notice: No values-prod-custom.yaml or .bak backup found on server"
@@ -212,20 +207,33 @@ jobs:
             cd helm
             echo "Running scripts/prod-deploy.sh..."
             IMAGE_TAG="${{ needs.build.outputs.image_tag }}" bash scripts/prod-deploy.sh
+
       - name: Wait for rollout completion
         run: |
-          kubectl rollout status deployment/web -n ${KUBE_NAMESPACE} --timeout=15m
-          kubectl rollout status deployment/web-celery -n ${KUBE_NAMESPACE} --timeout=15m
-          kubectl rollout status deployment/nginx -n ${KUBE_NAMESPACE} --timeout=15m
+          kubectl rollout status deployment/web -n ${KUBE_NAMESPACE} --timeout=5m
+          kubectl rollout status deployment/web-celery -n ${KUBE_NAMESPACE} --timeout=5m
+          kubectl rollout status deployment/nginx -n ${KUBE_NAMESPACE} --timeout=5m
 
       - name: Send Slack notification
         if: always()
-        env:
-          SLACK_INCOMING_URL: ${{ secrets.SLACK_INCOMING_URL }}
-        run: |
-          STATUS_TEXT="✅ Django Production Deployment Successful"
-          if [ "${{ job.status }}" != "success" ]; then STATUS_TEXT="❌ Django Production Deployment Failed"; fi
-          PAYLOAD=$(jq -n --arg text "$STATUS_TEXT" '{text: $text}')
-          curl -fsS -X POST "$SLACK_INCOMING_URL" \
-            -H 'Content-Type: application/json' \
-            -d "$PAYLOAD"
+        uses: ./.github/actions/slack-notify
+        with:
+          status: ${{ job.status }}
+          slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}
+
+  notify-failure:
+    name: Notify Verify/Build Failure
+    needs: [changes, verify, build]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out slack-notify action
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions/slack-notify
+
+      - name: Send Slack notification when verify or build failed
+        uses: ./.github/actions/slack-notify
+        with:
+          status: failure
+          slack_incoming_url: ${{ secrets.SLACK_INCOMING_URL }}

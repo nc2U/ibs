@@ -4,8 +4,9 @@ on:
   push:
     paths:
       - "app/vue/**"
+      - "!app/vue/docs/**"
     branches: [ "develop" ]
-  
+
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
@@ -14,9 +15,6 @@ concurrency:
   group: ibs-vue-dev-deployment
   cancel-in-progress: false
 
-# job은 사용자가 정한 플랫폼을 통해 steps 라는 일련의 과정을 실행.
-# 여러 개의 job 을 사용할 수 있으며, 여러 개의 job 을 사용할 때는 서로 정보도 교환 가능.
-# 각각 독립적으로도 실행 가능.
 jobs:
   verify:
     name: Verify Vue
@@ -30,18 +28,18 @@ jobs:
     name: Build
     needs: verify
     runs-on: ubuntu-latest
-    
+
     steps:
       # 레파지터리 체크 아웃 (verify job 과 동일한 커밋 보장)
       - name: Check out source code
         uses: actions/checkout@v4
-      
+
       # Node.js 사용
       - name: Use Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 24
-      
+
       # pnpm use
       - uses: pnpm/action-setup@v4
         name: Install pnpm
@@ -58,20 +56,16 @@ jobs:
         uses: actions/cache@v4
         id: cache_vue
         with:
-          path: ${{ env.STORE_PATH }}  # ✅ store 캐싱
+          path: ${{ env.STORE_PATH }}
           key: pnpm-store-${{ runner.os }}-${{ hashFiles('app/vue/pnpm-lock.yaml') }}
           restore-keys: |
             pnpm-store-${{ runner.os }}-
-      
-      # Disable pnpm minimumReleaseAge policy
-      - name: Disable pnpm minimumReleaseAge policy
-        run: cd app/vue && pnpm config set minimum-release-age 0
 
       # lockfile 기준 결정적 의존성 설치 (lint/type-check/vitest 는 verify job 에서 선행 검증)
       - name: Install Dependencies
         run: cd app/vue && pnpm install --frozen-lockfile
-      
-      # 검증(verify) 통과 후 프로덕션 정적 자산 빌드
+
+      # 검증(verify) 통과 후 프로덕션 정적 자산 빌드 (type-check 는 verify 에서 완료)
       - name: Build the Source Code
         env:
           NODE_ENV: production
@@ -81,7 +75,7 @@ jobs:
         run: |
           cd app/vue
           echo "Building to: $BUILD_DIR"
-          pnpm build
+          pnpm build-only
 
       # 배포 메타데이터 생성
       - name: Create deployment metadata
@@ -116,7 +110,7 @@ jobs:
           if ! grep -q '/static/dist/assets/' index.html; then
             echo "❌ ERROR: Build base path incorrect! Expected '/static/dist/assets/'"
             echo "Found paths:"
-            grep -o 'src="[^"]*"' index.html | head -5
+            grep -o 'src="[^"]*"' index.html | head -5 || true
             exit 1
           fi
 
@@ -140,7 +134,7 @@ jobs:
       - name: Upload new build to server
         env:
           BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
-        uses: appleboy/scp-action@master
+        uses: appleboy/scp-action@v1
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
@@ -152,29 +146,40 @@ jobs:
       - name: Debug uploaded location
         env:
           BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
             echo "🔍 Searching for uploaded build..."
-            find ${{ secrets.CICD_PATH }}/dev -name "dist_${{ github.run_number }}_*" -type d
+            find "${CICD_BASE}/dev" -name "dist_${{ github.run_number }}_*" -type d
             echo "---"
-            echo "Expected: ${{ secrets.CICD_PATH }}/dev/app/django/static/dist_${{ github.run_number }}_${{ github.sha }}"
+            echo "Expected: ${CICD_BASE}/dev/app/django/static/dist_${{ github.run_number }}_${{ github.sha }}"
 
       # SCP 후 파일 무결성 검증
       - name: Verify upload integrity
         env:
           BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
-            set -e
-            cd ${{ secrets.CICD_PATH }}/dev/app/django/static
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/dev/app/django/static"
             NEW_BUILD="dist_${{ github.run_number }}_${{ github.sha }}"
 
             echo "🔍 Verifying uploaded files for: $NEW_BUILD"
@@ -186,7 +191,7 @@ jobs:
             ASSET_COUNT=$(find "$NEW_BUILD/assets" -type f 2>/dev/null | wc -l)
             [ "$ASSET_COUNT" -ge 10 ] || { echo "❌ ERROR: Too few assets ($ASSET_COUNT)"; exit 1; }
 
-            MAIN_JS=$(grep -o 'assets/index-[^"]*\.js' "$NEW_BUILD/index.html" 2>/dev/null | head -1)
+            MAIN_JS=$(grep -o 'assets/index-[^"]*\.js' "$NEW_BUILD/index.html" 2>/dev/null | head -1 || true)
             if [ -n "$MAIN_JS" ]; then
               if [ ! -f "$NEW_BUILD/$MAIN_JS" ]; then
                 echo "❌ ERROR: Referenced main JS missing: $MAIN_JS"
@@ -211,13 +216,19 @@ jobs:
       - name: Atomic deployment with symlink swap
         env:
           BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
-            cd ${{ secrets.CICD_PATH }}/dev/app/django/static
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/dev/app/django/static"
 
             NEW_BUILD="dist_${{ github.run_number }}_${{ github.sha }}"
 
@@ -232,7 +243,7 @@ jobs:
             # 2. 이전 활성 빌드 기록 (안전 롤백용)
             PREVIOUS_BUILD=""
             if [ -L "dist" ]; then
-              PREVIOUS_BUILD=$(readlink dist)
+              PREVIOUS_BUILD=$(readlink dist || true)
               echo "Previous active build: $PREVIOUS_BUILD"
             fi
 
@@ -253,7 +264,6 @@ jobs:
             echo "✅ Symlink atomically updated & verified: dist -> $CURRENT_LINK"
             echo "✅ Deployment complete! (old build cleanup will run after pod rollout)"
 
-
       # NFS 동기화 대기
       - name: Wait for NFS sync
         run: |
@@ -263,13 +273,19 @@ jobs:
 
       # 배포 검증 (파일 무결성 확인)
       - name: Verify deployment integrity
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
-            cd ${{ secrets.CICD_PATH }}/dev/app/django/static
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/dev/app/django/static"
 
             echo "🔍 Verifying deployment integrity..."
 
@@ -283,7 +299,7 @@ jobs:
               exit 1
             fi
 
-            MAIN_JS=$(grep -o 'assets/index-[^"]*\.js' dist/index.html 2>/dev/null | head -1)
+            MAIN_JS=$(grep -o 'assets/index-[^"]*\.js' dist/index.html 2>/dev/null | head -1 || true)
             if [ -n "$MAIN_JS" ]; then
               if [ ! -f "dist/$MAIN_JS" ]; then
                 echo "❌ Deployment failed: Referenced main JS missing: $MAIN_JS"
@@ -346,23 +362,29 @@ jobs:
       # ⚠️ 반드시 pod rollout 이후에 실행해야 함:
       #   구 Pod의 subPath bind mount가 삭제된 디렉터리를 가리키면 NFS stale handle → 500 발생
       - name: Cleanup old builds (after pod rollout)
-        uses: garygrossgarten/github-action-ssh@release
+        uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           command: |
-            cd ${{ secrets.CICD_PATH }}/dev/app/django/static
+            set -euo pipefail
+            CICD_BASE="${{ secrets.CICD_PATH }}"
+            if [ -z "$CICD_BASE" ]; then
+              echo "❌ ERROR: CICD_PATH secret is empty"
+              exit 1
+            fi
+            cd "${CICD_BASE}/dev/app/django/static"
 
             CURRENT_LINK=$(readlink dist 2>/dev/null || true)
             echo "🧹 Cleaning old builds (keeping 3 most recent, active: $CURRENT_LINK)..."
 
             ALL_BUILDS=$(ls -dt dist_* 2>/dev/null || true)
-            BUILD_COUNT=$(echo "$ALL_BUILDS" | grep -v '^$' | wc -l)
+            BUILD_COUNT=$(echo "$ALL_BUILDS" | grep -v '^$' | wc -l || true)
 
             if [ "$BUILD_COUNT" -gt 3 ]; then
               echo "$ALL_BUILDS" | tail -n +4 | while read -r OLD_BUILD; do
-                if [ "$OLD_BUILD" != "$CURRENT_LINK" ]; then
+                if [ -n "$OLD_BUILD" ] && [ "$OLD_BUILD" != "$CURRENT_LINK" ]; then
                   echo "  Removing old build: $OLD_BUILD"
                   rm -rf "$OLD_BUILD"
                 else
