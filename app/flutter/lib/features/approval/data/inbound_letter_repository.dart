@@ -64,8 +64,10 @@ class InboundLetterRepository {
       throw Exception('첨부된 원본 스캔 파일이 없습니다.');
     }
 
-    final sanitizedNumber = (receiptNumber.isNotEmpty ? receiptNumber : '수신공문_$id')
-        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final rawNumber = receiptNumber.trim().isNotEmpty ? receiptNumber.trim() : '수신공문_$id';
+    final sanitizedNumber = rawNumber
+        .replaceAll('..', '_')
+        .replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
     final tempDir = await getTemporaryDirectory();
     final targetPath = '${tempDir.path}/${sanitizedNumber}_scan.pdf';
     final targetFile = File(targetPath);

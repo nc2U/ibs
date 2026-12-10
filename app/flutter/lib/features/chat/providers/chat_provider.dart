@@ -433,6 +433,20 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
     });
   }
 
+  /// 앱 포그라운드 복귀 또는 네트워크 복구 시 즉시 재연결/누락 동기화
+  void reconnectIfNeeded() {
+    if (_isDisposed || _isForbiddenRoom) return;
+    if (_isConnected) {
+      if (_atLatest) {
+        unawaited(_syncMissedMessages());
+      }
+      return;
+    }
+    _reconnectTimer?.cancel();
+    _reconnectAttempts = 0;
+    unawaited(_connectWebSocket());
+  }
+
   void _handleWsMessage(dynamic rawData) {
     if (_isDisposed) return;
     try {
@@ -461,16 +475,24 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
         final isMe = (newMsg.sender != null && _myUserId > 0 && newMsg.sender!.pk == _myUserId) ||
                      (newMsg.sender != null && _myUsername.isNotEmpty && newMsg.sender!.username == _myUsername);
 
-        // 상대방이 보낸 메시지인 경우에만 수신 즉시 읽음 처리 전송
+        // 상대방이 보낸 메시지인 경우에만 수신 즉시 읽음 처리 전송 (WS 우선, 미연결 시 REST 폴백)
         if (!isMe) {
-          unawaited(_markIncomingAsRead(newMsg.id));
+          bool sentReadViaWs = false;
           if (_channel != null && _isConnected) {
             try {
               _channel!.sink.add(jsonEncode({
                 'type': 'read',
                 'last_message_id': newMsg.id,
               }));
-            } catch (_) {}
+              sentReadViaWs = true;
+              _ref.invalidate(totalUnreadChatCountProvider);
+              _ref.invalidate(chatRoomsProvider);
+            } catch (_) {
+              sentReadViaWs = false;
+            }
+          }
+          if (!sentReadViaWs) {
+            unawaited(_markIncomingAsRead(newMsg.id));
           }
         } else {
           // 내가 보낸 메시지가 WebSocket 브로드캐스트로 수신된 경우 대화방 목록 갱신

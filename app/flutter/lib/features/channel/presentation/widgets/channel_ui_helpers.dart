@@ -1,6 +1,6 @@
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
 import '../../../../core/models/common_models.dart';
+import '../../../../core/utils/url_utils.dart';
 
 /// ISO 타임스탬프를 `YYYY-MM-DD HH:MM` 형식으로 안전하게 포맷
 String formatChannelDateTime(String? raw) {
@@ -24,9 +24,7 @@ Future<bool> launchChannelHtmlUrl(String url) async {
   if (trimmed.isEmpty) return true;
   final resolved = trimmed.startsWith('/') ? '$appBaseUrl$trimmed' : trimmed;
   final uri = Uri.tryParse(resolved);
-  if (uri != null && uri.hasScheme && await canLaunchUrl(uri)) {
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
-  }
+  await launchSafeExternalUri(uri);
   return true;
 }
 

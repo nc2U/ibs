@@ -12,12 +12,16 @@ class AppShareHelper {
     String? text,
     Rect? sharePositionOrigin,
   }) async {
+    final effectiveOrigin =
+        (sharePositionOrigin != null && !sharePositionOrigin.isEmpty)
+            ? sharePositionOrigin
+            : const Rect.fromLTWH(0, 0, 1, 1);
     return SharePlus.instance.share(
       ShareParams(
         files: files,
         subject: subject,
         text: text,
-        sharePositionOrigin: sharePositionOrigin,
+        sharePositionOrigin: effectiveOrigin,
       ),
     );
   }

@@ -25,6 +25,14 @@ class _ShareIntentListenerState extends ConsumerState<ShareIntentListener> {
   StreamSubscription<List<SharedMediaFile>>? _intentSub;
   Timer? _debounceTimer;
   SharePayload? _presentedPayload;
+  int _navRetryCount = 0;
+  static const int _maxNavRetries = 5;
+
+  void _log(String message) {
+    if (kDebugMode) {
+      debugPrint(message);
+    }
+  }
 
   @override
   void initState() {
@@ -61,49 +69,75 @@ class _ShareIntentListenerState extends ConsumerState<ShareIntentListener> {
     final List<PlatformFile> platformFiles = [];
     final List<String> links = [];
     String? defaultTitle;
+    final urlRegex = RegExp(r'https?://[^\s<>"\]\)]+');
 
-    debugPrint('📥 [ShareIntentListener] _handleSharedMedia with ${sharedList.length} items');
+    _log('📥 [ShareIntentListener] _handleSharedMedia with ${sharedList.length} items');
     for (final item in sharedList) {
-      var rawPath = item.path;
+      var rawPath = item.path.trim();
+      final isTextOrUrl = item.type == SharedMediaType.text ||
+          item.type == SharedMediaType.url ||
+          rawPath.startsWith('http://') ||
+          rawPath.startsWith('https://');
 
-      // 텍스트/URL 공유인 경우
-      if (rawPath.startsWith('http://') || rawPath.startsWith('https://')) {
-        links.add(rawPath);
-        defaultTitle ??= '웹 링크 공유 문서';
-      } else {
-        // 실제 파일인 경우 (file:// 접두사 및 URI 인코딩 해제)
-        if (rawPath.startsWith('file://')) {
-          rawPath = rawPath.substring(7);
+      if (isTextOrUrl) {
+        final matches = urlRegex.allMatches(rawPath);
+        if (matches.isNotEmpty) {
+          for (final m in matches) {
+            final url = m.group(0);
+            if (url != null && !links.contains(url)) {
+              links.add(url);
+            }
+          }
+          defaultTitle ??= '웹 링크 공유 문서';
         }
-        var cleanPath = rawPath;
+        continue;
+      }
+
+      // 실제 파일인 경우 (file:// 접두사 및 URI 인코딩 해제)
+      if (rawPath.startsWith('file://')) {
+        rawPath = rawPath.substring(7);
+      }
+      var cleanPath = rawPath;
+      try {
+        cleanPath = Uri.decodeFull(rawPath);
+      } catch (_) {
         try {
-          cleanPath = Uri.decodeFull(rawPath);
-        } catch (_) {
-          try {
-            cleanPath = Uri.decodeComponent(rawPath);
-          } catch (_) {}
+          cleanPath = Uri.decodeComponent(rawPath);
+        } catch (_) {}
+      }
+
+      try {
+        final file = File(cleanPath);
+        if (!file.existsSync()) {
+          final fallbackMatches = urlRegex.allMatches(rawPath);
+          if (fallbackMatches.isNotEmpty) {
+            for (final m in fallbackMatches) {
+              final url = m.group(0);
+              if (url != null && !links.contains(url)) {
+                links.add(url);
+              }
+            }
+            defaultTitle ??= '웹 링크 공유 문서';
+          }
+          continue;
         }
+        final fileName = cleanPath.split(Platform.pathSeparator).last;
+        final fileSize = file.lengthSync();
 
-        try {
-          final file = File(cleanPath);
-          final fileName = cleanPath.split(Platform.pathSeparator).last;
-          final fileSize = file.existsSync() ? file.lengthSync() : 0;
+        platformFiles.add(PlatformFile(
+          name: fileName,
+          path: cleanPath,
+          size: fileSize,
+        ));
 
-          platformFiles.add(PlatformFile(
-            name: fileName,
-            path: cleanPath,
-            size: fileSize,
-          ));
-
-          defaultTitle ??= fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
-        } catch (e) {
-          debugPrint('⚠️ [ShareIntentListener] Failed to parse shared file: $e');
-        }
+        defaultTitle ??= fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
+      } catch (e) {
+        _log('⚠️ [ShareIntentListener] Failed to parse shared file: $e');
       }
     }
 
     if (platformFiles.isNotEmpty || links.isNotEmpty) {
-      debugPrint('📥 [ShareIntentListener] Setting payload: ${platformFiles.length} files, ${links.length} links');
+      _log('📥 [ShareIntentListener] Setting payload: ${platformFiles.length} files, ${links.length} links');
       ref.read(pendingSharePayloadProvider.notifier).setPayload(
         SharePayload(
           files: platformFiles,
@@ -116,16 +150,21 @@ class _ShareIntentListenerState extends ConsumerState<ShareIntentListener> {
 
   /// GoRouter의 초기 리다이렉트 및 라우트 페이지 마운트가 완전히 완료된 후
   /// 안정된 상태에서 안전하게 바텀시트를 호출하는 타이머 가드
-  void _scheduleShowSheet(SharePayload? payload) {
+  void _scheduleShowSheet(SharePayload? payload, {bool isRetry = false}) {
     if (payload == null || payload.isEmpty) {
       _debounceTimer?.cancel();
       _presentedPayload = null;
+      _navRetryCount = 0;
       return;
     }
 
     if (identical(payload, _presentedPayload) ||
         ShareActionChoiceSheet.isAnyShareSheetOpen) {
       return;
+    }
+
+    if (!isRetry) {
+      _navRetryCount = 0;
     }
 
     _debounceTimer?.cancel();
@@ -143,15 +182,20 @@ class _ShareIntentListenerState extends ConsumerState<ShareIntentListener> {
       // 인증 검증: 비인가 상태이거나 토큰 로딩 중이면 라우터가 /login으로 가거나 리다이렉트 중이므로 대기
       final isAuth = ref.read(isAuthenticatedProvider);
       if (!isAuth) {
-        debugPrint('⏳ [ShareIntentListener] Waiting for authentication before displaying share sheet...');
+        _log('⏳ [ShareIntentListener] Waiting for authentication before displaying share sheet...');
         return;
       }
 
       final navContext = rootNavigatorKey.currentContext;
       if (navContext != null && navContext.mounted) {
+        _navRetryCount = 0;
         _presentedPayload = currentPayload;
-        debugPrint('🚀 [ShareIntentListener] Presenting ShareActionChoiceSheet on stable Navigator');
+        _log('🚀 [ShareIntentListener] Presenting ShareActionChoiceSheet on stable Navigator');
         ShareActionChoiceSheet.show(navContext, currentPayload);
+      } else if (_navRetryCount < _maxNavRetries) {
+        _navRetryCount++;
+        _log('⏳ [ShareIntentListener] Navigator not ready, retrying ($_navRetryCount/$_maxNavRetries)...');
+        _scheduleShowSheet(currentPayload, isRetry: true);
       }
     });
   }

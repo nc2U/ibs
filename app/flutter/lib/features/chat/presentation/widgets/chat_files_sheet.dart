@@ -2,9 +2,9 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/theme/app_colors_extension.dart';
+import '../../../../core/utils/url_utils.dart';
 import '../../../../core/widgets/error_view.dart';
 import '../../data/chat_repository.dart';
 import '../../data/models/chat_model.dart';
@@ -414,7 +414,7 @@ class _ChatFilesSheetState extends ConsumerState<ChatFilesSheet>
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '${msg.senderName} · $fileSizeStr · ${dateFormat.format(msg.created)}',
+                          '${msg.senderName} · $fileSizeStr · ${dateFormat.format(msg.created.toLocal())}',
                           style: AppTextStyles.caption.copyWith(color: context.colors.textMuted),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -430,9 +430,8 @@ class _ChatFilesSheetState extends ConsumerState<ChatFilesSheet>
                          final uri = Uri.tryParse(msg.fileUrl);
                          if (uri != null) {
                            try {
-                             if (await canLaunchUrl(uri)) {
-                               await launchUrl(uri, mode: LaunchMode.externalApplication);
-                             } else if (context.mounted) {
+                             final launched = await launchSafeExternalUri(uri);
+                             if (!launched && context.mounted) {
                                ScaffoldMessenger.of(context).showSnackBar(
                                  const SnackBar(
                                    content: Text('파일 URL을 열 수 없습니다.'),
@@ -535,7 +534,7 @@ class _ChatFilesSheetState extends ConsumerState<ChatFilesSheet>
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '${msg.senderName} · ${dateFormat.format(msg.created)}',
+                          '${msg.senderName} · ${dateFormat.format(msg.created.toLocal())}',
                           style: AppTextStyles.caption.copyWith(color: context.colors.textMuted),
                         ),
                       ],

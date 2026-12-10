@@ -199,7 +199,7 @@ final usersListProvider = FutureProvider<List<UserModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final dio = ref.watch(dioProvider);
-  final res = await dio.get('/api/v1/user/');
+  final res = await dio.get('/api/v1/user/', queryParameters: {'limit': 500});
   final list = (res.data is List)
       ? res.data as List
       : ((res.data as Map<String, dynamic>)['results'] as List? ?? []);

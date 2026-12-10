@@ -7,23 +7,26 @@ enum NetworkStatus { online, offline }
 
 /// connectivity_plus 스트림을 구독하여 온/오프라인 상태를 실시간으로 제공하는 Notifier
 class NetworkMonitor extends AsyncNotifier<NetworkStatus> {
-  late StreamSubscription<List<ConnectivityResult>> _subscription;
+  StreamSubscription<List<ConnectivityResult>>? _subscription;
 
   @override
   Future<NetworkStatus> build() async {
-    // 현재 연결 상태 즉시 조회
-    final initial = await Connectivity().checkConnectivity();
-    state = AsyncData(_resolve(initial));
-
-    // 이후 변경 사항 스트림 구독
-    _subscription = Connectivity().onConnectivityChanged.listen((results) {
-      state = AsyncData(_resolve(results));
+    NetworkStatus? streamStatus;
+    ref.onDispose(() {
+      _subscription?.cancel();
+      _subscription = null;
     });
 
-    // Provider가 dispose될 때 구독 해제
-    ref.onDispose(() => _subscription.cancel());
+    // 초기 조회 전 스트림을 먼저 구독하고 dispose 가능 상태를 유지해 레이스/초기화 예외 방지
+    _subscription = Connectivity().onConnectivityChanged.listen((results) {
+      final resolved = _resolve(results);
+      streamStatus = resolved;
+      state = AsyncData(resolved);
+    });
 
-    return _resolve(initial);
+    // 현재 연결 상태 즉시 조회
+    final initial = await Connectivity().checkConnectivity();
+    return streamStatus ?? _resolve(initial);
   }
 
   NetworkStatus _resolve(List<ConnectivityResult> results) {

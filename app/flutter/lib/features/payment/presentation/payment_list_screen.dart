@@ -3345,13 +3345,14 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
   }
 
   String _formatToBillion(int amount) {
-    if (amount <= 0) return '0원';
-    final double billion = amount / 100000000;
+    if (amount == 0) return '0원';
+    final sign = amount < 0 ? '-' : '';
+    final double billion = amount.abs() / 100000000;
     if (billion >= 10000) {
       final double trillion = billion / 10000;
-      return '${trillion.toStringAsFixed(1)}조원';
+      return '$sign${trillion.toStringAsFixed(1)}조원';
     }
-    return '${billion.toStringAsFixed(1)}억원';
+    return '$sign${billion.toStringAsFixed(1)}억원';
   }
 
   Widget _divider() {

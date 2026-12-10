@@ -20,7 +20,10 @@ final themeModeProvider =
 
 class ThemeNotifier extends StateNotifier<AppThemeMode> {
   static const _storageKey = 'APP_THEME_MODE';
-  final _storage = const FlutterSecureStorage();
+  final _storage = const FlutterSecureStorage(
+    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+  );
 
   ThemeNotifier() : super(AppThemeMode.dark) {
     _loadSavedTheme();
@@ -29,6 +32,7 @@ class ThemeNotifier extends StateNotifier<AppThemeMode> {
   Future<void> _loadSavedTheme() async {
     try {
       final saved = await _storage.read(key: _storageKey);
+      if (!mounted) return;
       if (saved != null) {
         state = AppThemeMode.values.firstWhere(
           (e) => e.name == saved,

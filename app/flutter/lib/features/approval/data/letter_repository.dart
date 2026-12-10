@@ -97,8 +97,10 @@ class LetterRepository {
     }
 
     final tempDir = await getTemporaryDirectory();
-    final sanitizedNumber = (documentNumber.isNotEmpty ? documentNumber : '공문_$id')
-        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final rawNumber = documentNumber.trim().isNotEmpty ? documentNumber.trim() : '공문_$id';
+    final sanitizedNumber = rawNumber
+        .replaceAll('..', '_')
+        .replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
     final filePath = '${tempDir.path}/$sanitizedNumber.pdf';
     final file = File(filePath);
     await file.writeAsBytes(res.data!);

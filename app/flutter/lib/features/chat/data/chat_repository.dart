@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../../../core/providers/dio_provider.dart';
@@ -128,7 +129,7 @@ class ChatRepository {
     return ChatMessageModel.fromJson(response.data as Map<String, dynamic>);
   }
 
-  /// 6-1. XFile 기반 사진/문서 첨부 전송 헬퍼
+  /// 6-1. XFile 기반 사진/문서 첨부 전송 헬퍼 (모바일/데스크톱은 디스크 스트리밍 업로드로 메모리 절감)
   Future<ChatMessageModel> sendXFileMessage({
     required int roomId,
     required XFile file,
@@ -136,6 +137,21 @@ class ChatRepository {
     String? content,
     int? replyToId,
   }) async {
+    if (!kIsWeb && file.path.isNotEmpty) {
+      final length = await file.length();
+      final formData = FormData.fromMap({
+        'room': roomId,
+        'message_type': messageType,
+        'content': content ?? '',
+        'file': await MultipartFile.fromFile(file.path, filename: file.name),
+        'file_name': file.name,
+        'file_size': length,
+        if (replyToId != null) 'reply_to': replyToId,
+      });
+      final response = await _dio.post('/api/v1/chat-message/', data: formData);
+      return ChatMessageModel.fromJson(response.data as Map<String, dynamic>);
+    }
+
     final bytes = await file.readAsBytes();
     final length = await file.length();
     return sendFileBytesMessage(
@@ -166,15 +182,35 @@ class ChatRepository {
         replyToId: replyToId,
       );
     }
-    // dart:io File 객체 처리
-    final bytes = await (file.readAsBytes() as Future<List<int>>);
+    String path = '';
     String fileName = 'file';
     try {
-      final path = (file as dynamic).path?.toString() ?? '';
+      path = (file as dynamic).path?.toString() ?? '';
       if (path.isNotEmpty) {
         fileName = path.split(RegExp(r'[/\\]')).last;
       }
     } catch (_) {}
+
+    if (!kIsWeb && path.isNotEmpty) {
+      int size = 0;
+      try {
+        size = await (file.length() as Future<int>);
+      } catch (_) {}
+      final formData = FormData.fromMap({
+        'room': roomId,
+        'message_type': messageType,
+        'content': content ?? '',
+        'file': await MultipartFile.fromFile(path, filename: fileName),
+        'file_name': fileName,
+        'file_size': size,
+        if (replyToId != null) 'reply_to': replyToId,
+      });
+      final response = await _dio.post('/api/v1/chat-message/', data: formData);
+      return ChatMessageModel.fromJson(response.data as Map<String, dynamic>);
+    }
+
+    // 웹 또는 path 미보유 객체 폴백
+    final bytes = await (file.readAsBytes() as Future<List<int>>);
     int? size;
     try {
       size = await (file.length() as Future<int>);

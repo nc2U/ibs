@@ -58,13 +58,14 @@ class _ApprovalDetailScreenState extends ConsumerState<ApprovalDetailScreen> {
     if (val == null) return '-';
     final numVal = num.tryParse(val.toString().replaceAll(',', ''));
     if (numVal == null) return val.toString();
-    final parts = numVal.toStringAsFixed(0).split('');
+    final isNegative = numVal < 0;
+    final parts = numVal.abs().toStringAsFixed(0).split('');
     final buffer = StringBuffer();
     for (int i = 0; i < parts.length; i++) {
       if (i > 0 && (parts.length - i) % 3 == 0) buffer.write(',');
       buffer.write(parts[i]);
     }
-    return '${buffer.toString()} 원';
+    return '${isNegative ? '-' : ''}${buffer.toString()} 원';
   }
 
   @override

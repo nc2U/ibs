@@ -774,6 +774,7 @@ class _SignPadBottomSheetState extends State<_SignPadBottomSheet> {
                   });
                 },
                 onPanEnd: (_) => setState(() => _points.add(null)),
+                onPanCancel: () => setState(() => _points.add(null)),
                 child: CustomPaint(
                   painter: _SignPainter(points: _points),
                   size: Size.infinite,

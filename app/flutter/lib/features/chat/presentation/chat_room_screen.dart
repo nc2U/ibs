@@ -7,11 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/providers/auth_provider.dart';
+import '../../../../core/services/network_monitor.dart';
 import '../../../../core/theme/app_colors_extension.dart';
+import '../../../../core/utils/url_utils.dart';
 import '../../../../core/widgets/error_view.dart';
 import '../../../../core/widgets/loading_shimmer.dart';
 import '../data/chat_repository.dart';
@@ -38,7 +39,8 @@ class ChatRoomScreen extends ConsumerStatefulWidget {
   ConsumerState<ChatRoomScreen> createState() => _ChatRoomScreenState();
 }
 
-class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
+class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen>
+    with WidgetsBindingObserver {
   final _textController = TextEditingController();
   final _scrollController = ScrollController();
   final _picker = ImagePicker();
@@ -68,6 +70,7 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _scrollController.addListener(_onScroll);
     _textController.addListener(_onInputTextChanged);
 
@@ -248,7 +251,15 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      ref.read(chatRoomNotifierProvider(widget.roomId).notifier).reconnectIfNeeded();
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _typingTimer?.cancel();
     _highlightTimer?.cancel();
     _searchDebounce?.cancel();
@@ -262,6 +273,14 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<bool>(isOfflineProvider, (prev, isOffline) {
+      if (prev == true && !isOffline) {
+        ref
+            .read(chatRoomNotifierProvider(widget.roomId).notifier)
+            .reconnectIfNeeded();
+      }
+    });
+
     final messagesAsync = ref.watch(chatRoomNotifierProvider(widget.roomId));
     final currentUser = ref.watch(currentUserProvider).valueOrNull;
     final currentUserId = currentUser?.pk ?? 0;
@@ -458,13 +477,20 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
                   ),
                   data: (messages) {
                     if (messages.length != _lastMessageCount) {
+                      final isInitialLoad = _lastMessageCount == 0 && messages.isNotEmpty;
                       final isNew = messages.length > _lastMessageCount;
                       _lastMessageCount = messages.length;
                       // 점프 중이거나 과거 구간을 보는 중에는 자동 하단 이동 금지
                       final notifier =
                           ref.read(chatRoomNotifierProvider(widget.roomId).notifier);
-                      if (isNew && !_isJumping && notifier.atLatest) {
-                        _scrollToBottom(force: false);
+                      if (isNew &&
+                          !_isJumping &&
+                          notifier.atLatest &&
+                          !(isInitialLoad && widget.initialMessageId != null)) {
+                        _scrollToBottom(
+                          force: isInitialLoad,
+                          instant: isInitialLoad,
+                        );
                       }
                     }
                     // 더 이상 목록에 없는 메시지의 GlobalKey 정리
@@ -594,7 +620,7 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
     );
   }
 
-  void _scrollToBottom({bool force = false}) {
+  void _scrollToBottom({bool force = false, bool instant = false}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_scrollController.hasClients) return;
       final maxScroll = _scrollController.position.maxScrollExtent;
@@ -602,31 +628,55 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
       final isNearBottom = currentScroll >= maxScroll - 150;
 
       if (force || isNearBottom) {
-        _scrollController.animateTo(
-          maxScroll,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
-        );
+        if (instant) {
+          _scrollController.jumpTo(maxScroll);
+        } else {
+          _scrollController.animateTo(
+            maxScroll,
+            duration: const Duration(milliseconds: 200),
+            curve: Curves.easeOut,
+          );
+        }
       }
     });
   }
 
-  void _onSend() {
+  Future<void> _onSend() async {
     final text = _textController.text.trim();
     if (text.isEmpty) return;
 
+    final replyTarget = _replyTarget;
     _typingTimer?.cancel();
-    ref.read(chatRoomNotifierProvider(widget.roomId).notifier).sendTyping(false);
-
-    ref.read(chatRoomNotifierProvider(widget.roomId).notifier).sendMessage(
-      content: text,
-      type: ChatMessageType.text,
-      replyToId: _replyTarget?.id,
-    );
+    final notifier = ref.read(chatRoomNotifierProvider(widget.roomId).notifier);
+    notifier.sendTyping(false);
 
     _textController.clear();
     setState(() => _replyTarget = null);
     _scrollToBottom(force: true);
+
+    try {
+      await notifier.sendMessage(
+        content: text,
+        type: ChatMessageType.text,
+        replyToId: replyTarget?.id,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      if (_textController.text.isEmpty) {
+        _textController.text = text;
+        _textController.selection =
+            TextSelection.collapsed(offset: text.length);
+      }
+      if (_replyTarget == null && replyTarget != null) {
+        setState(() => _replyTarget = replyTarget);
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('메시지 전송 실패: ${getDioErrorMessage(e)}'),
+          backgroundColor: context.colors.error,
+        ),
+      );
+    }
   }
 
   // 📷 카메라 / 갤러리 사진 전송 (Web & 모바일 100% 호환)
@@ -1524,16 +1574,16 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen> {
         onTap: () async {
           if (resolvedFileUrl.isEmpty) return;
           final uri = Uri.tryParse(resolvedFileUrl);
-          if (uri == null || !uri.hasScheme) {
+          if (!isAllowedExternalUri(uri)) {
             if (mounted) {
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('올바른 첨부파일 URL이 아닙니다.')),
+                const SnackBar(content: Text('허용되지 않은 첨부파일 URL 형식입니다.')),
               );
             }
             return;
           }
           try {
-            await launchUrl(uri, mode: LaunchMode.externalApplication);
+            await launchSafeExternalUri(uri);
           } catch (_) {}
         },
         onLongPress: () => _showMessageActionMenu(msg),
