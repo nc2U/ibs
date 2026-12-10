@@ -13,6 +13,7 @@ spec:
   revisionHistoryLimit: 3
   strategy:
     type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       {{- include "redis.selectorLabels" . | nindent 6 }}

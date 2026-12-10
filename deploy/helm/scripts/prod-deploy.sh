@@ -65,6 +65,21 @@ if [ -f "$SCRIPT_DIR/.env" ]; then
       echo "Recreating deployment/web-celery to migrate immutable selector labels..."
       kubectl delete deployment web-celery -n ibs-prod --ignore-not-found=true || true
     fi
+    # Redis strategy 전환(RollingUpdate -> Recreate) 시 Helm SSA rollingUpdate 필드 충돌 방지
+    REDIS_STRATEGY=$(kubectl get deployment redis -n ibs-prod -o jsonpath='{.spec.strategy.type}' 2>/dev/null || true)
+    if [ "$REDIS_STRATEGY" = "RollingUpdate" ]; then
+      echo "Patching deployment/redis strategy from RollingUpdate -> Recreate..."
+      kubectl patch deployment redis -n ibs-prod --type=merge -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}' || true
+    fi
+    # Nginx service 전환(LoadBalancer -> ClusterIP) 시 Helm SSA nodePort 필드 충돌 방지
+    NGINX_SVC_TYPE=$(kubectl get service nginx -n ibs-prod -o jsonpath='{.spec.type}' 2>/dev/null || true)
+    if [ "$NGINX_SVC_TYPE" = "LoadBalancer" ]; then
+      NGINX_SVC_PORT=$(kubectl get service nginx -n ibs-prod -o jsonpath='{.spec.ports[0].port}' 2>/dev/null || true)
+      echo "Migrating service/nginx type from LoadBalancer -> ClusterIP (port ${NGINX_SVC_PORT})..."
+      kubectl patch service nginx -n ibs-prod --type=strategic \
+        -p "{\"spec\":{\"type\":\"ClusterIP\",\"allocateLoadBalancerNodePorts\":null,\"externalTrafficPolicy\":null,\"ports\":[{\"port\":${NGINX_SVC_PORT},\"protocol\":\"TCP\",\"nodePort\":null}]}}" \
+        || kubectl delete service nginx -n ibs-prod --ignore-not-found=true || true
+    fi
     kubectl apply -f "$CURR_DIR/../kubectl/class-roles"
     cd "$CURR_DIR"
     # IMAGE_TAG가 미지정된 경우(예: Helm 전용 변경) 기존 실행 중인 web 태그를 유지하여 의도치 않은 :latest 롤백을 방지합니다.
