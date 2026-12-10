@@ -383,9 +383,9 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
     final currentUserId = ref.read(currentUserIdProvider);
     final isOwner = currentUserId != null && currentUserId == widget.doc?.creator?.pk;
     final canPerform = isEdit
-        ? (ref.can(Perm.docsUpdate, projectSlug: targetSlug) ||
-            (isOwner && ref.can(Perm.docsOwnUpdate, projectSlug: targetSlug)))
-        : ref.can(Perm.docsCreate, projectSlug: targetSlug);
+        ? (ref.canOnce(Perm.docsUpdate, projectSlug: targetSlug) ||
+            (isOwner && ref.canOnce(Perm.docsOwnUpdate, projectSlug: targetSlug)))
+        : ref.canOnce(Perm.docsCreate, projectSlug: targetSlug);
     if (!canPerform) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(

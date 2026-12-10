@@ -56,7 +56,7 @@ class FcmService {
   static final FirebaseMessaging _messaging = FirebaseMessaging.instance;
   static const _storage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
-    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
   );
   static const _pushEnabledKey = 'PUSH_NOTIFICATION_ENABLED';
   static const _pushPromptShownKey = 'PUSH_NOTIFICATION_PROMPT_SHOWN';
@@ -121,17 +121,16 @@ class FcmService {
   }
 
   /// OS 기기 설정 화면으로 바로 이동 (알림 권한 거부 상태 시 사용)
-  static Future<void> openNotificationSettings() async {
+  static Future<bool> openNotificationSettings() async {
     try {
       if (!kIsWeb && Platform.isIOS) {
         final uri = Uri.parse('app-settings:');
-        if (await canLaunchUrl(uri)) {
-          await launchUrl(uri);
-        }
+        return await launchUrl(uri);
       }
     } catch (e) {
       _log('⚠️ [FCM] 앱 설정 열기 실패: $e');
     }
+    return false;
   }
 
   /// 푸시 알림 활성화 여부 확인 (기본값: false - 최초 권한 유도 전까지 꺼짐 상태 유지)
@@ -227,7 +226,7 @@ class FcmService {
       }
     } catch (e) {
       _log('❌ [FCM setPushEnabled] 오류 발생: $e');
-      return true; // 사용자 UI 스위치는 켜진 상태 유지
+      return false;
     }
   }
 
@@ -345,8 +344,8 @@ class FcmService {
             final notification = message.notification;
             final android = message.notification?.android;
 
-            // 포그라운드에서도 상단 헤드업 팝업 및 상태바 알림 생성 (OS 뱃지 자동 연동)
-            if (notification != null && !kIsWeb) {
+            // Android 포그라운드에서만 로컬 알림으로 상단 헤드업 표출 (iOS는 AppDelegate.willPresent가 담당)
+            if (notification != null && !kIsWeb && !Platform.isIOS) {
               kLocalNotificationsPlugin.show(
                 notification.hashCode,
                 notification.title,

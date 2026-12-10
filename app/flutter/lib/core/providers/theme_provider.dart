@@ -22,7 +22,7 @@ class ThemeNotifier extends StateNotifier<AppThemeMode> {
   static const _storageKey = 'APP_THEME_MODE';
   final _storage = const FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
-    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
   );
 
   ThemeNotifier() : super(AppThemeMode.dark) {

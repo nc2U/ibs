@@ -11,6 +11,7 @@ class TodoRepository {
   Future<List<TodoItem>> getTodos({int? userId}) async {
     final queryParams = <String, dynamic>{
       'soft_deleted': false,
+      'limit': 200,
     };
     if (userId != null) {
       queryParams['user'] = userId;

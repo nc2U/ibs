@@ -427,16 +427,18 @@ final contractorReleaseListProvider =
 
 /// 계약자별 민원 및 상담 이력 목록 프로바이더 (Family)
 final contractorConsultationLogsProvider =
-    FutureProvider.family<List<ContractorConsultationLogModel>, int>((ref, contractorId) async {
+    FutureProvider.autoDispose.family<List<ContractorConsultationLogModel>, int>((ref, contractorId) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repository = ref.watch(contractRepositoryProvider);
   return repository.fetchConsultationLogs(contractorId: contractorId);
 });
 
 /// 계약자별 주소 변경 이력 목록 프로바이더 (Family)
 final contractorAddressHistoryProvider =
-    FutureProvider.family<List<ContractorAddressModel>, int>((ref, contractorId) async {
+    FutureProvider.autoDispose.family<List<ContractorAddressModel>, int>((ref, contractorId) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repository = ref.watch(contractRepositoryProvider);
   return repository.fetchAddressHistory(contractorId: contractorId);
 });

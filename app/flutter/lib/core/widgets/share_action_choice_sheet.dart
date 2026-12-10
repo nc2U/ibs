@@ -300,10 +300,9 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                 bgColor: context.colors.bgPrimary,
                 onTap: () {
                   final navContext = rootNavigatorKey.currentContext ?? context;
-                  Navigator.pop(context, 'handover');
-
-                  // 문서 등록 권한 검증
-                  if (!ref.can(Perm.docsCreate)) {
+                  // 문서 등록 권한 검증 (pop 이전에 ref 사용)
+                  if (!ref.canOnce(Perm.docsCreate)) {
+                    Navigator.pop(context, 'handover');
                     ScaffoldMessenger.of(navContext).showSnackBar(
                       const SnackBar(
                         content: Text('문서 등록 권한(docs.create)이 없어 공유된 문서를 등록할 수 없습니다.'),
@@ -314,19 +313,23 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                     return;
                   }
 
-                  // DocumentFormSheet 팝업 (안정적인 최상단 navContext 사용)
-                  showModalBottomSheet(
-                    context: navContext,
-                    isScrollControlled: true,
-                    useRootNavigator: true,
-                    backgroundColor: Colors.transparent,
-                    builder: (ctx) => DocumentFormSheet(
-                      initialFiles: payload.files,
-                      initialLinks: payload.links,
-                      initialTitle: payload.defaultTitle,
+                  // DocumentFormSheet 팝업 (타겟 시트 플래그 보호 적용)
+                  ShareActionChoiceSheet._isTargetShowing = true;
+                  Navigator.pop(context, 'handover');
+                  ShareActionChoiceSheet._launchTargetSheet(
+                    navContext,
+                    () => showModalBottomSheet(
+                      context: navContext,
+                      isScrollControlled: true,
+                      useRootNavigator: true,
+                      backgroundColor: Colors.transparent,
+                      builder: (ctx) => DocumentFormSheet(
+                        initialFiles: payload.files,
+                        initialLinks: payload.links,
+                        initialTitle: payload.defaultTitle,
+                      ),
                     ),
                   );
-                  ref.read(pendingSharePayloadProvider.notifier).clear();
                 },
               ),
               const SizedBox(height: 10),
@@ -346,10 +349,9 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                 enabled: hasFiles,
                 onTap: () {
                   final navContext = rootNavigatorKey.currentContext ?? context;
-                  Navigator.pop(context, 'handover');
-
                   // 회의 파일 첨부(create) 권한 검증 (MeetingFileViewSet.create는 meeting.update 필수)
-                  if (!ref.can(Perm.meetingUpdate)) {
+                  if (!ref.canOnce(Perm.meetingUpdate)) {
+                    Navigator.pop(context, 'handover');
                     ScaffoldMessenger.of(navContext).showSnackBar(
                       const SnackBar(
                         content: Text('회의록 파일 첨부 권한(meeting.update)이 없어 파일을 첨부할 수 없습니다.'),
@@ -361,6 +363,7 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                   }
 
                   ShareActionChoiceSheet._isTargetShowing = true;
+                  Navigator.pop(context, 'handover');
                   ShareActionChoiceSheet._launchTargetSheet(
                     navContext,
                     () => MeetingShareTargetSheet.show(navContext, payload),
@@ -384,10 +387,9 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                 enabled: hasFiles,
                 onTap: () {
                   final navContext = rootNavigatorKey.currentContext ?? context;
-                  Navigator.pop(context, 'handover');
-
                   // 업무 파일 첨부(create) 권한 검증 (IssueFileViewSet.create는 issue.update 필수)
-                  if (!ref.can(Perm.issueUpdate)) {
+                  if (!ref.canOnce(Perm.issueUpdate)) {
+                    Navigator.pop(context, 'handover');
                     ScaffoldMessenger.of(navContext).showSnackBar(
                       const SnackBar(
                         content: Text('업무 파일 첨부 권한(issue.update)이 없어 파일을 첨부할 수 없습니다.'),
@@ -399,6 +401,7 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                   }
 
                   ShareActionChoiceSheet._isTargetShowing = true;
+                  Navigator.pop(context, 'handover');
                   ShareActionChoiceSheet._launchTargetSheet(
                     navContext,
                     () => IssueShareTargetSheet.show(navContext, payload),

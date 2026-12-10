@@ -1,8 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_widget_from_html/flutter_widget_from_html.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
+import '../../../../core/utils/url_utils.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/constants/permissions.dart';
 import '../../../../core/models/common_models.dart';
@@ -67,28 +67,31 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
     );
 
     if (confirm == true && context.mounted) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      final accentWork = context.colors.accentWork;
+      final errorColor = context.colors.error;
       try {
         final repo = ref.read(docsRepositoryProvider);
         await repo.deleteDocument(doc.pk);
         if (mounted) {
-        ref.read(docsListProvider.notifier).refresh();
-      }
+          ref.read(docsListProvider.notifier).refresh();
+        }
         if (context.mounted) {
           Navigator.pop(context);
-          ScaffoldMessenger.of(context).showSnackBar(
+          messenger?.showSnackBar(
             SnackBar(
               content: Text('\'${doc.title}\' 문서가 삭제되었습니다.'),
-              backgroundColor: context.colors.accentWork,
+              backgroundColor: accentWork,
               duration: const Duration(seconds: 2),
             ),
           );
         }
       } catch (e) {
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
+          messenger?.showSnackBar(
             SnackBar(
               content: Text('삭제 실패: $e'),
-              backgroundColor: context.colors.error,
+              backgroundColor: errorColor,
             ),
           );
         }
@@ -153,7 +156,7 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
     }
     try {
       final uri = Uri.tryParse(fullUrl);
-      if (uri == null || (!uri.hasScheme)) {
+      if (!isAllowedExternalUri(uri)) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('올바른 파일 URL이 아닙니다.')),
@@ -161,8 +164,7 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
         }
         return;
       }
-      final launched =
-          await launchUrl(uri, mode: LaunchMode.externalApplication);
+      final launched = await launchSafeExternalUri(uri);
       if (!launched && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('파일을 열 수 없습니다.')),
@@ -185,7 +187,7 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
     }
     try {
       final uri = Uri.tryParse(fullUrl);
-      if (uri == null || (!uri.hasScheme)) {
+      if (!isAllowedExternalUri(uri)) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('올바른 파일 URL이 아닙니다.')),
@@ -193,8 +195,7 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
         }
         return;
       }
-      final launched =
-          await launchUrl(uri, mode: LaunchMode.externalApplication);
+      final launched = await launchSafeExternalUri(uri);
       if (!launched && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('링크를 열 수 없습니다.')),
@@ -353,9 +354,10 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
                             icon: const Icon(Icons.edit_outlined, size: 20),
                             color: context.colors.textSecond,
                             onPressed: () {
+                              final hostContext = Navigator.of(context).context;
                               Navigator.pop(context);
                               showModalBottomSheet(
-                                context: context,
+                                context: hostContext,
                                 isScrollControlled: true,
                                 backgroundColor: Colors.transparent,
                                 builder: (ctx) => DocumentFormSheet(doc: doc),
@@ -435,6 +437,23 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
             child: doc.description.isNotEmpty
                 ? HtmlWidget(
                     doc.description,
+                    onTapUrl: (url) async {
+                      final trimmed = url.trim();
+                      if (trimmed.isEmpty) return true;
+                      final base = appBaseUrl.endsWith('/')
+                          ? appBaseUrl.substring(0, appBaseUrl.length - 1)
+                          : appBaseUrl;
+                      final resolved =
+                          trimmed.startsWith('/') ? '$base$trimmed' : trimmed;
+                      final uri = Uri.tryParse(resolved);
+                      final launched = await launchSafeExternalUri(uri);
+                      if (!launched && context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('링크를 열 수 없습니다.')),
+                        );
+                      }
+                      return true;
+                    },
                     textStyle: AppTextStyles.bodyMd.copyWith(
                       color: context.colors.textPrimary,
                       height: 1.5,

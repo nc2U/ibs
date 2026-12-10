@@ -114,6 +114,13 @@ void main() {
       );
       expect(isExternalApiUrl('http://ibs.dyibs.com/media/docs/file.pdf', base), isTrue);
     });
+
+    test('handles uppercase HTTPS/HTTP schemes case-insensitively', () {
+      const base = 'https://ibs.dyibs.com';
+      expect(isExternalApiUrl('HTTPS://ibs.dyibs.com/media/docs/file.pdf', base), isFalse);
+      expect(isExternalApiUrl('HTTPS://s3.amazonaws.com/bucket/doc.pdf', base), isTrue);
+      expect(isExternalApiUrl('HTTP://ibs.dyibs.com/media/docs/file.pdf', base), isTrue);
+    });
   });
 
   group('RetryInterceptor', () {
@@ -280,6 +287,110 @@ void main() {
         throwsA(isA<DioException>()),
       );
       expect(expiredCount, 2);
+    });
+
+    test('preserves tokens and does not fire onSessionExpired when refresh hits transient error', () async {
+      final storage = _FakeTokenStorage()
+        ..accessToken = 'old-access'
+        ..refreshToken = 'valid-refresh';
+      var expiredCount = 0;
+
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        if (options.path.contains(ApiEndpoints.jwtRefresh)) {
+          return ResponseBody.fromString(
+            '<html>503 Service Unavailable</html>',
+            503,
+            headers: {
+              Headers.contentTypeHeader: ['text/html'],
+            },
+          );
+        }
+        return ResponseBody.fromString(
+          jsonEncode({'detail': 'Token expired'}),
+          401,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        );
+      });
+
+      dio.interceptors.add(
+        AuthInterceptor(
+          dio: dio,
+          tokenStorage: storage,
+          onSessionExpired: () => expiredCount++,
+        ),
+      );
+
+      await expectLater(
+        dio.get<dynamic>('/api/v1/user/1/'),
+        throwsA(isA<DioException>()),
+      );
+      expect(expiredCount, 0);
+      expect(storage.accessToken, 'old-access');
+      expect(storage.refreshToken, 'valid-refresh');
+    });
+
+    test('clones finalized FormData on 401 retry after successful token refresh', () async {
+      final storage = _FakeTokenStorage()
+        ..accessToken = 'expired-access'
+        ..refreshToken = 'valid-refresh';
+      var uploadCalls = 0;
+
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        if (options.path.contains(ApiEndpoints.jwtRefresh)) {
+          return ResponseBody.fromString(
+            jsonEncode({'access': 'fresh-access', 'refresh': 'fresh-refresh'}),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        }
+        if (options.path == '/api/v1/upload/') {
+          uploadCalls++;
+          if (uploadCalls == 1) {
+            return ResponseBody.fromString(
+              jsonEncode({'detail': 'Token expired'}),
+              401,
+              headers: {
+                Headers.contentTypeHeader: ['application/json'],
+              },
+            );
+          }
+          expect(options.headers['Authorization'], 'Bearer fresh-access');
+          return ResponseBody.fromString(
+            jsonEncode({'uploaded': true}),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        }
+        return ResponseBody.fromString('{}', 404);
+      });
+
+      dio.interceptors.add(
+        AuthInterceptor(
+          dio: dio,
+          tokenStorage: storage,
+        ),
+      );
+
+      final formData = FormData.fromMap({
+        'name': 'report',
+        'file': MultipartFile.fromBytes([1, 2, 3], filename: 'test.txt'),
+      });
+
+      final res = await dio.post<Map<String, dynamic>>(
+        '/api/v1/upload/',
+        data: formData,
+      );
+      expect(formData.isFinalized, isTrue);
+      expect(uploadCalls, 2);
+      expect(res.data?['uploaded'], isTrue);
     });
   });
 

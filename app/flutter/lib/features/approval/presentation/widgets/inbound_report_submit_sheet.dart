@@ -50,13 +50,18 @@ class _InboundReportSubmitBottomSheetState
 
   Future<void> _pickReplyPlannedDate() async {
     final now = DateTime.now();
+    final firstDate = now.subtract(const Duration(days: 30));
+    final lastDate = now.add(const Duration(days: 365));
+    var initialDate = _replyPlannedDate ?? now;
+    if (initialDate.isBefore(firstDate)) initialDate = firstDate;
+    if (initialDate.isAfter(lastDate)) initialDate = lastDate;
     final picked = await showDatePicker(
       context: context,
-      initialDate: _replyPlannedDate ?? now,
-      firstDate: now.subtract(const Duration(days: 30)),
-      lastDate: now.add(const Duration(days: 365)),
+      initialDate: initialDate,
+      firstDate: firstDate,
+      lastDate: lastDate,
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() => _replyPlannedDate = picked);
     }
   }

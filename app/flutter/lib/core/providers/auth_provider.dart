@@ -121,19 +121,13 @@ final currentUserProvider = FutureProvider<UserModel?>((ref) async {
   if (token == null || token.isEmpty) return null;
 
   final tokenStorage = ref.read(tokenStorageProvider);
+  final dio = ref.watch(dioProvider);
+  final sessionVersion = ref.watch(authSessionVersionProvider);
+  var disposed = false;
+  ref.onDispose(() => disposed = true);
 
   try {
-    // 1. 로컬 캐시된 프로필이 있다면 캐시 데이터 로드 준비
-    UserModel? cachedUser;
-    final cachedJsonStr = await tokenStorage.getUserData();
-    if (cachedJsonStr != null && cachedJsonStr.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(cachedJsonStr) as Map<String, dynamic>;
-        cachedUser = UserModel.fromJson(decoded);
-      } catch (_) {}
-    }
-
-    // 2. JWT base64 payload 디코딩 (user_id 추출)
+    // 1. JWT base64 payload 디코딩 (user_id 추출)
     final parts = token.split('.');
     if (parts.length >= 2) {
       final normalized = base64Url.normalize(parts[1]);
@@ -141,15 +135,36 @@ final currentUserProvider = FutureProvider<UserModel?>((ref) async {
       final payload = jsonDecode(payloadString) as Map<String, dynamic>;
       final userId = payload['user_id'];
 
+      // 2. 로컬 캐시된 프로필이 현재 토큰 user_id 와 일치할 때만 로드
+      UserModel? cachedUser;
+      final cachedJsonStr = await tokenStorage.getUserData();
+      if (disposed || ref.read(authSessionVersionProvider) != sessionVersion) {
+        return null;
+      }
+      if (cachedJsonStr != null && cachedJsonStr.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(cachedJsonStr) as Map<String, dynamic>;
+          final parsed = UserModel.fromJson(decoded);
+          if (userId == null || parsed.pk.toString() == userId.toString()) {
+            cachedUser = parsed;
+          }
+        } catch (_) {}
+      }
+
       if (userId != null) {
-        final dio = ref.watch(dioProvider);
         try {
           final res = await dio.get('/api/v1/user/$userId/');
+          if (disposed || ref.read(authSessionVersionProvider) != sessionVersion) {
+            return null;
+          }
           final user = UserModel.fromJson(res.data as Map<String, dynamic>);
-          // 최신 사용자 정보 캐싱
+          // 최신 사용자 정보 캐싱 (세션 변경 이후 이전 계정의 PII 재저장 방지)
           await tokenStorage.saveUserData(jsonEncode(user.toJson()));
           return user;
         } catch (_) {
+          if (disposed || ref.read(authSessionVersionProvider) != sessionVersion) {
+            return null;
+          }
           // 네트워크 실패/오프라인 시 캐시된 정보 반환
           if (cachedUser != null) return cachedUser;
           // 캐시도 없으면 JWT 페이로드 기반 최소 UserModel 생성
@@ -162,8 +177,8 @@ final currentUserProvider = FutureProvider<UserModel?>((ref) async {
           }
         }
       }
+      return cachedUser;
     }
-    return cachedUser;
   } catch (_) {}
   return null;
 });

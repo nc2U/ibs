@@ -141,36 +141,36 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
 
     // 2. 생체 인증 확인
+    final selectedIds = List<int>.from(_selectedDocIds);
     final bioResult = await BiometricService.authenticate(
       reason: '$selectedCount건의 결재 문서를 일괄 승인하기 위해 본인 인증을 진행합니다.',
     );
+    if (!mounted) return;
     if (bioResult != BiometricAuthResult.success) {
-      if (mounted) {
-        String errMsg;
-        switch (bioResult) {
-          case BiometricAuthResult.canceled:
-            errMsg = '생체 인증이 취소되어 일괄 승인을 진행할 수 없습니다.';
-            break;
-          case BiometricAuthResult.lockedOut:
-            errMsg = '생체 인증 시도 횟수를 초과했습니다. 잠시 후 다시 시도해 주세요.';
-            break;
-          case BiometricAuthResult.notAvailable:
-            errMsg = '기기에서 생체 인증을 사용할 수 없어 일괄 승인을 진행할 수 없습니다.';
-            break;
-          default:
-            errMsg = '본인 인증(생체 인증)에 실패했습니다.';
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(errMsg),
-            backgroundColor: context.colors.error,
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
+      String errMsg;
+      switch (bioResult) {
+        case BiometricAuthResult.canceled:
+          errMsg = '생체 인증이 취소되어 일괄 승인을 진행할 수 없습니다.';
+          break;
+        case BiometricAuthResult.lockedOut:
+          errMsg = '생체 인증 시도 횟수를 초과했습니다. 잠시 후 다시 시도해 주세요.';
+          break;
+        case BiometricAuthResult.notAvailable:
+          errMsg = '기기에서 생체 인증을 사용할 수 없어 일괄 승인을 진행할 수 없습니다.';
+          break;
+        default:
+          errMsg = '본인 인증(생체 인증)에 실패했습니다.';
       }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(errMsg),
+          backgroundColor: context.colors.error,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
       return;
     }
 
@@ -181,7 +181,7 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
     int failCount = 0;
     final repo = ref.read(approvalRepositoryProvider);
 
-    for (final docId in _selectedDocIds) {
+    for (final docId in selectedIds) {
       try {
         await repo.actDocument(docId, action: 'approved');
         successCount++;

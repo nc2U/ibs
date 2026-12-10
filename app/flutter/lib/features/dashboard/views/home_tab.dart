@@ -16,14 +16,25 @@ import '../../todo/presentation/providers/todo_provider.dart';
 class HomeTab extends ConsumerWidget {
   const HomeTab({super.key});
 
-  Future<void> _handleRefresh(WidgetRef ref) async {
-    ref.invalidate(totalUnreadChatCountProvider);
-    ref.invalidate(chatRoomsProvider);
-    await Future.wait([
-      ref.refresh(pendingApprovalsProvider.future),
-      ref.read(notificationListProvider.notifier).fetchNotifications(),
-      ref.read(todoListProvider.notifier).refresh(),
-    ]);
+  Future<void> _handleRefresh(BuildContext context, WidgetRef ref) async {
+    try {
+      ref.invalidate(totalUnreadChatCountProvider);
+      ref.invalidate(chatRoomsProvider);
+      await Future.wait([
+        ref.refresh(pendingApprovalsProvider.future),
+        ref.read(notificationListProvider.notifier).fetchNotifications(),
+        ref.read(todoListProvider.notifier).refresh(),
+      ]);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('새로고침 중 오류가 발생했습니다: $e'),
+            backgroundColor: context.colors.error,
+          ),
+        );
+      }
+    }
   }
 
   @override
@@ -95,7 +106,7 @@ class HomeTab extends ConsumerWidget {
         // ── 스크롤 가능한 본문 영역 (당겨서 새로고침 지원) ────────────────────
         Expanded(
           child: RefreshIndicator(
-            onRefresh: () => _handleRefresh(ref),
+            onRefresh: () => _handleRefresh(context, ref),
             color: context.colors.accentWork,
             backgroundColor: context.colors.bgCard,
             child: SingleChildScrollView(

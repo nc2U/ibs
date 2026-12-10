@@ -49,6 +49,14 @@ class MeetingListNotifier extends AsyncNotifier<MeetingListState> {
   @override
   Future<MeetingListState> build() async {
     ref.watch(authSessionVersionProvider);
+    if (!ref.watch(isAuthenticatedProvider)) {
+      return const MeetingListState(
+        items: [],
+        totalCount: 0,
+        currentPage: 1,
+        hasMore: false,
+      );
+    }
     final filter = ref.watch(meetingFilterProvider);
     final resp = await ref.read(meetingRepositoryProvider).fetchMeetings(
           filter.copyWith(page: 1),
@@ -155,10 +163,14 @@ final meetingDetailProvider = AsyncNotifierProvider.autoDispose
 
 final meetingCategoriesProvider =
     FutureProvider.autoDispose.family<List<MeetingCategoryModel>, int?>((ref, projectPk) async {
+  ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   return ref.read(meetingRepositoryProvider).fetchCategories(projectPk: projectPk);
 });
 
 final meetingMembersProvider =
     FutureProvider.autoDispose.family<List<SimpleUserModel>, int?>((ref, projectPk) async {
+  ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   return ref.read(meetingRepositoryProvider).fetchMembers(projectPk: projectPk);
 });

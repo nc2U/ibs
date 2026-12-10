@@ -282,10 +282,13 @@ class ForumRepository {
           'page': page,
         },
       );
-      final list = (response.data['results'] ?? response.data) as List<dynamic>;
+      final raw = response.data;
+      final List<dynamic> list = raw is List
+          ? raw
+          : (raw is Map && raw['results'] is List ? raw['results'] as List : const []);
       return list
-          .whereType<Map<String, dynamic>>()
-          .map((e) => PostCommentModel.fromJson(e))
+          .whereType<Map>()
+          .map((e) => PostCommentModel.fromJson(Map<String, dynamic>.from(e)))
           .toList();
     } on DioException catch (e) {
       throw Exception(_extractError(e, '댓글 목록을 불러오지 못했습니다.'));

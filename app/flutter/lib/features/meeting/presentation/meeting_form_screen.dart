@@ -103,6 +103,17 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
   @override
   void dispose() {
     _recordingTimer?.cancel();
+    if (_isRecording) {
+      unawaited(_audioRecorder.stop().catchError((_) => null));
+    }
+    if (!kIsWeb && _currentRecordingPath != null) {
+      final path = _currentRecordingPath!;
+      try {
+        final f = File(path);
+        if (f.existsSync()) f.deleteSync();
+      } catch (_) {}
+      _currentRecordingPath = null;
+    }
     _audioRecorder.dispose();
     _titleController.dispose();
     _meetingDateController.dispose();
@@ -134,14 +145,30 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
       return;
     }
     try {
-      if (await _audioRecorder.hasPermission()) {
+      final hasPerm = await _audioRecorder.hasPermission();
+      if (!mounted) return;
+      if (hasPerm) {
         final tempDir = await getTemporaryDirectory();
+        if (!mounted) return;
         final path = '${tempDir.path}/meeting_record_${DateTime.now().millisecondsSinceEpoch}.m4a';
 
         await _audioRecorder.start(
           const RecordConfig(encoder: AudioEncoder.aacLc),
           path: path,
         );
+
+        if (!mounted) {
+          try {
+            await _audioRecorder.stop();
+          } catch (_) {}
+          if (!kIsWeb) {
+            try {
+              final f = File(path);
+              if (f.existsSync()) await f.delete();
+            } catch (_) {}
+          }
+          return;
+        }
 
         _currentRecordingPath = path;
         _recordingSeconds = 0;
@@ -154,7 +181,6 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
           }
         });
 
-        if (!mounted) return;
         setState(() {});
       } else {
         if (mounted) {
@@ -502,8 +528,8 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
             .firstOrNull
             ?.slug;
     final canConfirm = formSlug != null
-        ? ref.can(Perm.meetingConfirm, projectSlug: formSlug)
-        : ref.can(Perm.meetingConfirm);
+        ? ref.canOnce(Perm.meetingConfirm, projectSlug: formSlug)
+        : ref.canOnce(Perm.meetingConfirm);
     // 서버 제약: 종료 상태('2')가 아니면 확정 불가
     final effectiveConfirmed = (_status == '2') ? _isConfirmed : false;
 

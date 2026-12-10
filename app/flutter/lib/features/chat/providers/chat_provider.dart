@@ -82,8 +82,13 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
 
   late final Future<void> _initFuture;
 
-  ChatRoomNotifier(this.roomId, this._repo, this._ref) : super(const AsyncValue.loading()) {
-    _initFuture = _init();
+  ChatRoomNotifier(
+    this.roomId,
+    this._repo,
+    this._ref, {
+    bool autoInit = true,
+  }) : super(autoInit ? const AsyncValue.loading() : const AsyncValue.data([])) {
+    _initFuture = autoInit ? _init() : Future.value();
   }
 
   bool get isConnected => _isConnected;
@@ -700,6 +705,7 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
 /// 4. 대화방별 실시간 StateNotifierProvider
 final chatRoomNotifierProvider = StateNotifierProvider.autoDispose.family<ChatRoomNotifier, AsyncValue<List<ChatMessageModel>>, int>((ref, roomId) {
   ref.watch(authSessionVersionProvider);
+  final isAuthenticated = ref.watch(isAuthenticatedProvider);
   final repo = ref.watch(chatRepositoryProvider);
-  return ChatRoomNotifier(roomId, repo, ref);
+  return ChatRoomNotifier(roomId, repo, ref, autoInit: isAuthenticated);
 });

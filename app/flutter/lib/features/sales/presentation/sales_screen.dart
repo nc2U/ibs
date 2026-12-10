@@ -119,8 +119,9 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
   }
 
   /// 현재 선택된 탭의 데이터 새로고침
-  Future<void> _refreshCurrentTab() async {
-    switch (_currentTab) {
+  Future<void> _refreshCurrentTab([SalesSubTab? targetTab]) async {
+    final tab = targetTab ?? _currentTab;
+    switch (tab) {
       case SalesSubTab.performance:
         await Future.wait([
           ref.refresh(simpleContractsProvider.future),
@@ -204,6 +205,10 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
     if (canPayout) availableTabs.add(SalesSubTab.payout);
     if (canPolicy) availableTabs.add(SalesSubTab.policy);
     if (canOrganization) availableTabs.add(SalesSubTab.organization);
+
+    final effectiveTab = availableTabs.isEmpty
+        ? _currentTab
+        : (availableTabs.contains(_currentTab) ? _currentTab : availableTabs.first);
 
     if (availableTabs.isNotEmpty && !availableTabs.contains(_currentTab)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -305,7 +310,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
                   ),
                 ),
                 IconButton(
-                  onPressed: _refreshCurrentTab,
+                  onPressed: () => _refreshCurrentTab(effectiveTab),
                   icon: const Icon(Icons.refresh_rounded, size: 18),
                   tooltip: '새로고침',
                   padding: EdgeInsets.zero,
@@ -349,6 +354,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
                               if (canPerformance) ...[
                                 _buildSubTabButton(
                                   tab: SalesSubTab.performance,
+                                  currentTab: effectiveTab,
                                   label: '계약 실적',
                                   icon: Icons.assignment_turned_in_outlined,
                                 ),
@@ -357,6 +363,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
                               if (canSettlement) ...[
                                 _buildSubTabButton(
                                   tab: SalesSubTab.settlement,
+                                  currentTab: effectiveTab,
                                   label: '수수료 정산',
                                   icon: Icons.calculate_outlined,
                                 ),
@@ -365,6 +372,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
                               if (canPayout) ...[
                                 _buildSubTabButton(
                                   tab: SalesSubTab.payout,
+                                  currentTab: effectiveTab,
                                   label: '수수료 지급',
                                   icon: Icons.account_balance_outlined,
                                 ),
@@ -373,6 +381,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
                               if (canPolicy) ...[
                                 _buildSubTabButton(
                                   tab: SalesSubTab.policy,
+                                  currentTab: effectiveTab,
                                   label: '수수료 정책',
                                   icon: Icons.rule_folder_outlined,
                                 ),
@@ -381,6 +390,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
                               if (canOrganization) ...[
                                 _buildSubTabButton(
                                   tab: SalesSubTab.organization,
+                                  currentTab: effectiveTab,
                                   label: '영업 조직',
                                   icon: Icons.groups_outlined,
                                 ),
@@ -448,7 +458,7 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
                           ],
                         ),
                       )
-                    : _buildTabContent(selectedProject),
+                    : _buildTabContent(selectedProject, effectiveTab),
           ),
         ],
       ),
@@ -457,10 +467,11 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
 
   Widget _buildSubTabButton({
     required SalesSubTab tab,
+    required SalesSubTab currentTab,
     required String label,
     required IconData icon,
   }) {
-    final isSelected = _currentTab == tab;
+    final isSelected = currentTab == tab;
     const primaryColor = Color(0xFF8B5CF6); // Violet
 
     return Material(
@@ -501,8 +512,8 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
     );
   }
 
-  Widget _buildTabContent(SelectedProject project) {
-    switch (_currentTab) {
+  Widget _buildTabContent(SelectedProject project, SalesSubTab currentTab) {
+    switch (currentTab) {
       case SalesSubTab.performance:
         return SalesPerformanceTabView(project: project);
       case SalesSubTab.settlement:

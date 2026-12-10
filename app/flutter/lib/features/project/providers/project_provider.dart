@@ -154,8 +154,11 @@ final newsFormProjectsProvider = FutureProvider<List<ProjectModel>>((ref) async 
 
 // ── 프로젝트 상세 프로바이더 (members, versions, categories 포함) ─────────────────
 final projectDetailProvider =
-    FutureProvider.family<ProjectModel, String>((ref, slug) async {
+    FutureProvider.autoDispose.family<ProjectModel, String>((ref, slug) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    throw StateError('로그인이 필요합니다.');
+  }
   return ref.watch(projectRepositoryProvider).fetchProjectDetail(slug);
 });
 

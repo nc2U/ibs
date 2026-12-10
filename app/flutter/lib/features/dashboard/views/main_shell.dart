@@ -96,13 +96,17 @@ class _MainShellState extends ConsumerState<MainShell> {
 
       if (accepted == true && mounted) {
         // 사용자가 '알림 받기'를 선택한 경우 권한 요청 및 서버 등록 진행
-        await FcmService.setPushEnabled(dio, true);
+        final enabled = await FcmService.setPushEnabled(dio, true);
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('푸시 알림이 활성화되었습니다.'),
+            SnackBar(
+              content: Text(
+                enabled
+                    ? '푸시 알림이 활성화되었습니다.'
+                    : '푸시 알림 권한이 허용되지 않았습니다. 기기 설정에서 변경할 수 있습니다.',
+              ),
               behavior: SnackBarBehavior.floating,
-              duration: Duration(seconds: 2),
+              duration: const Duration(seconds: 3),
             ),
           );
         }

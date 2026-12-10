@@ -17,6 +17,14 @@ class IssueListNotifier extends AsyncNotifier<IssueListState> {
   @override
   Future<IssueListState> build() async {
     ref.watch(authSessionVersionProvider);
+    if (!ref.watch(isAuthenticatedProvider)) {
+      return const IssueListState(
+        items: [],
+        totalCount: 0,
+        currentPage: 1,
+        hasMore: false,
+      );
+    }
     final filter = ref.watch(issueFilterProvider);
     // 필터가 바뀌면 1페이지부터 다시 로드
     final resp = await ref.read(issueRepositoryProvider).fetchIssues(
@@ -313,19 +321,22 @@ final issueLogProvider = AsyncNotifierProvider.autoDispose
 final issueStatusListProvider =
     FutureProvider<List<IssueStatusModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   return ref.watch(issueRepositoryProvider).fetchStatuses();
 });
 
 final issuePriorityListProvider =
     FutureProvider<List<IssuePriorityModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   return ref.watch(issueRepositoryProvider).fetchPriorities();
 });
 
 /// 특정 프로젝트의 상위 업무 후보 목록 조회 (필터 무관 전체 목록)
 final projectIssuesProvider =
-    FutureProvider.family<List<IssueModel>, String>((ref, projectSlug) async {
+    FutureProvider.autoDispose.family<List<IssueModel>, String>((ref, projectSlug) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   if (projectSlug.isEmpty) return const [];
   final repo = ref.watch(issueRepositoryProvider);
   final res = await repo.fetchIssues(

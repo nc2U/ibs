@@ -71,13 +71,12 @@ class IssueRepository {
       queryParameters: {'issue': issueId, 'ordering': 'created'},
     );
     final data = response.data;
-    if (data is Map && data.containsKey('results')) {
-      return (data['results'] as List)
-          .map((e) => IssueCommentModel.fromJson(e as Map<String, dynamic>))
-          .toList();
-    }
-    return (data as List)
-        .map((e) => IssueCommentModel.fromJson(e as Map<String, dynamic>))
+    final list = data is Map && data['results'] is List
+        ? data['results'] as List
+        : (data is List ? data : const []);
+    return list
+        .whereType<Map>()
+        .map((e) => IssueCommentModel.fromJson(Map<String, dynamic>.from(e)))
         .toList();
   }
 
@@ -85,16 +84,19 @@ class IssueRepository {
   Future<List<IssueLogEntryModel>> fetchIssueLogs(int issueId) async {
     final response = await _dio.get(
       ApiEndpoints.issueLogs,
-      queryParameters: {'issue': issueId, 'ordering': 'timestamp'},
+      queryParameters: {
+        'issue': issueId,
+        'ordering': 'timestamp',
+        'limit': 200,
+      },
     );
     final data = response.data;
-    if (data is Map && data.containsKey('results')) {
-      return (data['results'] as List)
-          .map((e) => IssueLogEntryModel.fromJson(e as Map<String, dynamic>))
-          .toList();
-    }
-    return (data as List)
-        .map((e) => IssueLogEntryModel.fromJson(e as Map<String, dynamic>))
+    final list = data is Map && data['results'] is List
+        ? data['results'] as List
+        : (data is List ? data : const []);
+    return list
+        .whereType<Map>()
+        .map((e) => IssueLogEntryModel.fromJson(Map<String, dynamic>.from(e)))
         .toList();
   }
 
@@ -176,13 +178,12 @@ class IssueRepository {
   Future<List<IssueStatusModel>> fetchStatuses() async {
     final response = await _dio.get(ApiEndpoints.issueStatuses);
     final data = response.data;
-    if (data is Map && data.containsKey('results')) {
-      return (data['results'] as List)
-          .map((e) => IssueStatusModel.fromJson(e as Map<String, dynamic>))
-          .toList();
-    }
-    return (data as List)
-        .map((e) => IssueStatusModel.fromJson(e as Map<String, dynamic>))
+    final list = data is Map && data['results'] is List
+        ? data['results'] as List
+        : (data is List ? data : const []);
+    return list
+        .whereType<Map>()
+        .map((e) => IssueStatusModel.fromJson(Map<String, dynamic>.from(e)))
         .toList();
   }
 
@@ -190,13 +191,12 @@ class IssueRepository {
   Future<List<IssuePriorityModel>> fetchPriorities() async {
     final response = await _dio.get(ApiEndpoints.codePriorities);
     final data = response.data;
-    if (data is Map && data.containsKey('results')) {
-      return (data['results'] as List)
-          .map((e) => IssuePriorityModel.fromJson(e as Map<String, dynamic>))
-          .toList();
-    }
-    return (data as List)
-        .map((e) => IssuePriorityModel.fromJson(e as Map<String, dynamic>))
+    final list = data is Map && data['results'] is List
+        ? data['results'] as List
+        : (data is List ? data : const []);
+    return list
+        .whereType<Map>()
+        .map((e) => IssuePriorityModel.fromJson(Map<String, dynamic>.from(e)))
         .toList();
   }
 }

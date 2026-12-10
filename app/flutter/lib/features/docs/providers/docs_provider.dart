@@ -5,22 +5,25 @@ import '../data/docs_repository.dart';
 import '../data/models/docs_model.dart';
 
 /// 카테고리 목록 프로바이더 (현재 선택된 docType에 맞춰 자동 연동)
-final docCategoriesProvider = FutureProvider<List<DocCategoryModel>>((ref) async {
+final docCategoriesProvider = FutureProvider.autoDispose<List<DocCategoryModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final docType = ref.watch(docTypeFilterProvider);
   return ref.watch(docCategoriesByTypeProvider(docType).future);
 });
 
 /// 문서 구분별 카테고리 목록 프로바이더 (폼 내부에서 docType 전환 시 즉시 연동)
-final docCategoriesByTypeProvider = FutureProvider.family<List<DocCategoryModel>, String?>((ref, docType) async {
+final docCategoriesByTypeProvider = FutureProvider.autoDispose.family<List<DocCategoryModel>, String?>((ref, docType) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repo = ref.watch(docsRepositoryProvider);
   return repo.fetchCategories(docType: docType);
 });
 
 /// 소송 사건 목록 옵션 프로바이더 (프로젝트 ID별)
-final suitCaseOptionsProvider = FutureProvider.family<List<SuitCaseOptionModel>, int?>((ref, issueProject) async {
+final suitCaseOptionsProvider = FutureProvider.autoDispose.family<List<SuitCaseOptionModel>, int?>((ref, issueProject) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repo = ref.watch(docsRepositoryProvider);
   return repo.fetchSuitCases(issueProject: issueProject);
 });
@@ -67,14 +70,17 @@ class DocsListNotifier extends AsyncNotifier<DocumentListResponseModel> {
   @override
   Future<DocumentListResponseModel> build() async {
     ref.watch(authSessionVersionProvider);
+    _currentPage = 1;
+    _isLoadingMore = false;
+    if (!ref.watch(isAuthenticatedProvider)) {
+      return const DocumentListResponseModel(count: 0, results: []);
+    }
     final ctx = ref.watch(docsContextProvider);
     final search = ref.watch(docsSearchProvider);
     final docType = ref.watch(docTypeFilterProvider);
     final category = ref.watch(docCategoryFilterProvider);
     final repo = ref.watch(docsRepositoryProvider);
 
-    _currentPage = 1;
-    _isLoadingMore = false;
     Future.microtask(() {
       ref.read(docsLoadMoreFailedProvider.notifier).state = false;
     });

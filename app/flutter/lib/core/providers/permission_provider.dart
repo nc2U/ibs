@@ -38,8 +38,9 @@ bool _evaluatePermission({
   String? projectSlug,
   bool global = false,
 }) {
-  final isAdmin =
-      currentUser != null && (currentUser.isSuperuser || currentUser.workManager);
+  final isHqPerm = code.startsWith('hq.');
+  final isAdmin = currentUser != null &&
+      (currentUser.isSuperuser || (!isHqPerm && currentUser.workManager));
 
   // 1. 특정 프로젝트(projectSlug)가 명시된 경우 -> 해당 프로젝트 기준 엄격히 검사
   if (projectSlug != null) {
@@ -63,8 +64,8 @@ bool _evaluatePermission({
     if (target == null) {
       return false;
     }
-    // 공개 워크스페이스 읽기 요청 허용
-    if (target.isPublic && _isReadOnlyPerm(code)) {
+    // 공개 워크스페이스 읽기 요청 허용 (HQ 권한 제외)
+    if (!isHqPerm && target.isPublic && _isReadOnlyPerm(code)) {
       return true;
     }
     return target.myPerms.contains(code);
@@ -81,7 +82,7 @@ bool _evaluatePermission({
     if (isAdmin) {
       return true;
     }
-    if (selectedWorkspace.isPublic && _isReadOnlyPerm(code)) {
+    if (!isHqPerm && selectedWorkspace.isPublic && _isReadOnlyPerm(code)) {
       return true;
     }
     return selectedWorkspace.myPerms.contains(code);

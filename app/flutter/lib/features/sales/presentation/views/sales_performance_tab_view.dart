@@ -67,20 +67,29 @@ class _SalesPerformanceTabViewState extends ConsumerState<SalesPerformanceTabVie
       }
     });
 
+    final canManage = ref.can(Perm.salesManage, projectSlug: widget.project.slug);
     final summary = ref.watch(salesPerformanceSummaryProvider);
     final combinedAsync = ref.watch(combinedContractPerformanceProvider);
     final filteredItems = ref.watch(filteredContractPerformanceProvider);
-    final persons = ref.watch(salesPersonsProvider).valueOrNull ?? [];
+    final persons = canManage
+        ? (ref.watch(salesPersonsProvider).valueOrNull ?? const <SalesPersonModel>[])
+        : const <SalesPersonModel>[];
 
     return RefreshIndicator(
       color: const Color(0xFF8B5CF6),
       onRefresh: () async {
+        final canManageNow = ref.canOnce(Perm.salesManage, projectSlug: widget.project.slug);
+        final canPolicyNow = ref.canOnce(Perm.salesPolicy, projectSlug: widget.project.slug);
+        final canTeamFilterNow = ref.canAnyOnce(
+          [Perm.salesManage, Perm.salesSettle, Perm.salesPayout],
+          projectSlug: widget.project.slug,
+        );
         await Future.wait([
           ref.refresh(simpleContractsProvider.future),
           ref.refresh(rawContractSalesAgentsProvider.future),
-          ref.refresh(salesTeamsProvider.future),
-          ref.refresh(salesPersonsProvider.future),
-          ref.refresh(salesPoliciesProvider.future),
+          if (canTeamFilterNow) ref.refresh(salesTeamsProvider.future),
+          if (canManageNow) ref.refresh(salesPersonsProvider.future),
+          if (canPolicyNow) ref.refresh(salesPoliciesProvider.future),
         ]);
       },
       child: ListView(
@@ -226,8 +235,14 @@ class _SalesPerformanceTabViewState extends ConsumerState<SalesPerformanceTabVie
   /// 검색창 & 필터 칩스 & 배정 버튼 바
   Widget _buildFilterAndSearchBar(SelectedProject project, SalesPerformanceSummary summary) {
     final canManage = ref.can(Perm.salesManage, projectSlug: project.slug);
+    final canTeamFilter = ref.canAny(
+      [Perm.salesManage, Perm.salesSettle, Perm.salesPayout],
+      projectSlug: project.slug,
+    );
     final statusFilter = ref.watch(salesMappingStatusFilterProvider);
-    final teams = ref.watch(salesTeamsProvider).valueOrNull ?? [];
+    final teams = canTeamFilter
+        ? (ref.watch(salesTeamsProvider).valueOrNull ?? const <SalesTeamModel>[])
+        : const <SalesTeamModel>[];
     final selectedTeamId = ref.watch(salesTeamFilterProvider);
 
     return Column(
@@ -439,6 +454,10 @@ class _SalesPerformanceTabViewState extends ConsumerState<SalesPerformanceTabVie
     List<SalesPersonModel> persons,
   ) {
     final canManage = ref.can(Perm.salesManage, projectSlug: project.slug);
+    final canApproveSettlement = ref.canAny(
+      [Perm.salesManage, Perm.salesSettle],
+      projectSlug: project.slug,
+    );
     final isMapped = item.isMapped;
     SalesPersonModel? matchedPerson;
     if (isMapped && item.mapping?.salesPerson != null) {
@@ -516,9 +535,9 @@ class _SalesPerformanceTabViewState extends ConsumerState<SalesPerformanceTabVie
                     const SizedBox(width: 4),
                   ],
 
-                  // 정산 승인 / 보류 뱃지 (관리 권한 시 클릭 토글 가능)
+                  // 정산 승인 / 보류 뱃지 (관리/정산 권한 시 클릭 토글 가능)
                   InkWell(
-                    onTap: canManage ? () => _showSettlementApprovalDialog(item) : null,
+                    onTap: canApproveSettlement ? () => _showSettlementApprovalDialog(item) : null,
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                       decoration: BoxDecoration(

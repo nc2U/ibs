@@ -122,8 +122,8 @@ class _IssueListScreenState extends ConsumerState<IssueListScreen>
     final currentUser = ref.read(currentUserProvider).valueOrNull;
     final isCreator = currentUser != null && currentUser.pk == issue.creator?.pk;
     final isAssignee = currentUser != null && currentUser.pk == issue.assignedTo?.pk;
-    final canUpdate = ref.can(Perm.issueUpdate, projectSlug: issue.project.slug) ||
-        (ref.can(Perm.issueOwnUpdate, projectSlug: issue.project.slug) && (isCreator || isAssignee));
+    final canUpdate = ref.canOnce(Perm.issueUpdate, projectSlug: issue.project.slug) ||
+        (ref.canOnce(Perm.issueOwnUpdate, projectSlug: issue.project.slug) && (isCreator || isAssignee));
 
     if (!canUpdate) {
       ScaffoldMessenger.of(context).showSnackBar(

@@ -239,13 +239,6 @@ class _ApprovalActionBottomSheetState extends State<ApprovalActionBottomSheet> {
                 ),
               ),
             ),
-            if (_errorText != null) ...[
-              const SizedBox(height: 6),
-              Text(
-                _errorText!,
-                style: TextStyle(fontSize: 11.5, color: context.colors.error),
-              ),
-            ],
             const SizedBox(height: 16),
           ] else ...[
             // 상신 / 회수 확인 메시지
@@ -268,6 +261,14 @@ class _ApprovalActionBottomSheetState extends State<ApprovalActionBottomSheet> {
               ),
             ),
             const SizedBox(height: 16),
+          ],
+
+          if (_errorText != null) ...[
+            Text(
+              _errorText!,
+              style: TextStyle(fontSize: 11.5, color: context.colors.error),
+            ),
+            const SizedBox(height: 12),
           ],
 
           // ── 하단 버튼 (취소 / 실행) ───────────────────────────────────

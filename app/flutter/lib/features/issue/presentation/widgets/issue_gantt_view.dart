@@ -31,12 +31,13 @@ class _IssueGanttViewState extends State<IssueGanttView> {
   bool _isSyncingVertical = false;
 
   late DateTime _rangeStart;
-  late DateTime _rangeEnd;
   late int _totalDays;
 
   static const double _colWidth = 36.0;
   static const double _rowHeight = 54.0;
   static const double _titleWidth = 140.0;
+  static const int _maxGanttDays = 365;
+  static final DateFormat _weekdayFormat = DateFormat('E', 'ko_KR');
 
   @override
   void initState() {
@@ -108,8 +109,9 @@ class _IssueGanttViewState extends State<IssueGanttView> {
     }
 
     _rangeStart = DateTime(minDate.year, minDate.month, minDate.day);
-    _rangeEnd = DateTime(maxDate.year, maxDate.month, maxDate.day).add(const Duration(days: 5));
-    _totalDays = _rangeEnd.difference(_rangeStart).inDays + 1;
+    final rawRangeEnd = DateTime(maxDate.year, maxDate.month, maxDate.day).add(const Duration(days: 5));
+    final rawTotalDays = rawRangeEnd.difference(_rangeStart).inDays + 1;
+    _totalDays = rawTotalDays.clamp(1, _maxGanttDays);
   }
 
   void _scrollToCurrentDay() {
@@ -396,7 +398,7 @@ class _IssueGanttViewState extends State<IssueGanttView> {
                                         ),
                                       ),
                                       Text(
-                                        DateFormat('E', 'ko_KR').format(date),
+                                        _weekdayFormat.format(date),
                                         style: TextStyle(
                                           fontSize: 9,
                                           color: isToday

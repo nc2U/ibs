@@ -106,9 +106,10 @@ class MeetingRepository {
     final data = response.data;
     final list = data is List
         ? data
-        : (data['results'] as List? ?? []);
+        : (data is Map && data['results'] is List ? data['results'] as List : const []);
     return list
-        .map((json) => MeetingCategoryModel.fromJson(json as Map<String, dynamic>))
+        .whereType<Map>()
+        .map((json) => MeetingCategoryModel.fromJson(Map<String, dynamic>.from(json)))
         .toList();
   }
 
@@ -134,7 +135,7 @@ class MeetingRepository {
     final data = response.data;
     final list = data is List
         ? data
-        : (data['results'] as List? ?? []);
+        : (data is Map && data['results'] is List ? data['results'] as List : const []);
 
     final Map<int, SimpleUserModel> uniqueUsers = {};
     for (final json in list) {

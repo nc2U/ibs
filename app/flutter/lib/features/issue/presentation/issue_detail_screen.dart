@@ -1,13 +1,12 @@
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../core/constants/app_text_styles.dart';
+import '../../../core/utils/url_utils.dart';
 import '../../../core/constants/permissions.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/permission_provider.dart';
@@ -939,9 +938,8 @@ class _FileRow extends StatelessWidget {
             }
             return;
           }
-          if (kIsWeb || await canLaunchUrl(uri)) {
-            await launchUrl(uri, mode: LaunchMode.externalApplication);
-          } else if (context.mounted) {
+          final launched = await launchSafeExternalUri(uri);
+          if (!launched && context.mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(content: Text('첨부 파일을 열 수 있는 앱을 찾을 수 없습니다.')),
             );

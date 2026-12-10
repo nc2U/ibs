@@ -62,38 +62,48 @@ class LetterRepository {
     }
   }
 
+  bool _isValidPdfResponse(Response<List<int>> res) {
+    final data = res.data;
+    if (data == null || data.isEmpty) return false;
+    final contentType = (res.headers.value('content-type') ?? '').toLowerCase();
+    if (contentType.contains('text/html') || contentType.contains('application/json')) {
+      return false;
+    }
+    return true;
+  }
+
   /// 공문 PDF 다운로드 (임시 파일로 저장 후 파일 경로 반환)
   Future<String> downloadLetterPdf(int id, String documentNumber, {String? pdfUrl}) async {
     final apiDownloadUrl = ApiEndpoints.resolve(ApiEndpoints.officialLetterDownloadPdf, {'id': id});
 
-    Response<List<int>> res;
+    Response<List<int>>? res;
     if (pdfUrl != null && pdfUrl.isNotEmpty) {
       try {
-        res = await _dio.get<List<int>>(
+        final candidate = await _dio.get<List<int>>(
           pdfUrl,
           options: Options(
             responseType: ResponseType.bytes,
             headers: {'Accept': 'application/pdf, */*'},
           ),
         );
-      } catch (e) {
-        // S3 Presigned URL 만료 또는 파일 부재 시 백엔드 download_pdf 엔드포인트로 폴백
-        res = await _dio.get<List<int>>(
-          apiDownloadUrl,
-          options: Options(
-            responseType: ResponseType.bytes,
-            headers: {'Accept': 'application/pdf, */*'},
-          ),
-        );
+        if (_isValidPdfResponse(candidate)) {
+          res = candidate;
+        }
+      } catch (_) {
+        // S3 Presigned URL 만료 또는 파일 부재 시 백엔드 엔드포인트로 폴백
       }
-    } else {
-      res = await _dio.get<List<int>>(
-        apiDownloadUrl,
-        options: Options(
-          responseType: ResponseType.bytes,
-          headers: {'Accept': 'application/pdf, */*'},
-        ),
-      );
+    }
+
+    res ??= await _dio.get<List<int>>(
+      apiDownloadUrl,
+      options: Options(
+        responseType: ResponseType.bytes,
+        headers: {'Accept': 'application/pdf, */*'},
+      ),
+    );
+
+    if (!_isValidPdfResponse(res)) {
+      throw Exception('유효한 공문 PDF 파일을 다운로드하지 못했습니다.');
     }
 
     final tempDir = await getTemporaryDirectory();

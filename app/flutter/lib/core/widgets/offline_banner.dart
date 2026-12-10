@@ -17,28 +17,34 @@ class OfflineBanner extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final isOffline = ref.watch(isOfflineProvider);
+    final topInset = MediaQuery.paddingOf(context).top;
 
     return Column(
       children: [
-        AnimatedContainer(
-          duration: const Duration(milliseconds: 300),
-          height: isOffline ? 36 : 0,
+        Material(
           color: const Color(0xFFD32F2F), // Material Red 700
-          child: isOffline
-              ? Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    const Icon(Icons.wifi_off_rounded,
-                        color: Colors.white, size: 16),
-                    const SizedBox(width: 8),
-                    Text(
-                      '네트워크 연결이 끊겼습니다.',
-                      style: AppTextStyles.bodySm
-                          .copyWith(color: Colors.white, height: 1),
-                    ),
-                  ],
-                )
-              : const SizedBox.shrink(),
+          child: ClipRect(
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 300),
+              height: isOffline ? (36 + topInset) : 0,
+              padding: EdgeInsets.only(top: isOffline ? topInset : 0),
+              child: isOffline
+                  ? Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.wifi_off_rounded,
+                            color: Colors.white, size: 16),
+                        const SizedBox(width: 8),
+                        Text(
+                          '네트워크 연결이 끊겼습니다.',
+                          style: AppTextStyles.bodySm
+                              .copyWith(color: Colors.white, height: 1),
+                        ),
+                      ],
+                    )
+                  : const SizedBox.shrink(),
+            ),
+          ),
         ),
         Expanded(child: child),
       ],

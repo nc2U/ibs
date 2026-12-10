@@ -46,10 +46,12 @@ class _AgencyTeamManageSheetState
     final phoneController = TextEditingController(text: agency?.phone ?? '');
     final bizController = TextEditingController(text: agency?.businessNumber ?? '');
     bool isDirect = agency?.isDirectManaged ?? true;
+    bool isSaving = false;
 
     try {
       final saved = await showDialog<bool>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlgState) => AlertDialog(
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -218,7 +220,7 @@ class _AgencyTeamManageSheetState
         ),
         actions: [
             TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
+              onPressed: isSaving ? null : () => Navigator.of(ctx).pop(false),
               child: const Text('취소'),
             ),
             FilledButton(
@@ -227,45 +229,57 @@ class _AgencyTeamManageSheetState
                 foregroundColor: Colors.white,
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
               ),
-              onPressed: () async {
-                if (nameController.text.trim().isEmpty) return;
-                try {
-                  final repository = ref.read(salesRepositoryProvider);
-                  final payload = {
-                    'project': widget.projectId,
-                    'name': nameController.text.trim(),
-                    'is_direct_managed': isDirect,
-                    'ceo_name': isDirect ? '' : ceoController.text.trim(),
-                    'phone': isDirect ? '' : phoneController.text.trim(),
-                    'business_number': isDirect ? '' : bizController.text.trim(),
-                  };
-                  if (agency != null) {
-                    await repository.updateSalesAgency(agency.id, payload);
-                  } else {
-                    await repository.createSalesAgency(payload);
-                  }
-                  if (ctx.mounted) {
-                    Navigator.of(ctx).pop(true);
-                  }
-                } catch (e) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('대행사 저장 실패: $e'),
-                        backgroundColor: context.colors.error,
-                      ),
-                    );
-                  }
-                }
-              },
-              child: const Text('저장'),
+              onPressed: isSaving
+                  ? null
+                  : () async {
+                      if (nameController.text.trim().isEmpty) return;
+                      setDlgState(() => isSaving = true);
+                      try {
+                        final repository = ref.read(salesRepositoryProvider);
+                        final payload = {
+                          'project': widget.projectId,
+                          'name': nameController.text.trim(),
+                          'is_direct_managed': isDirect,
+                          'ceo_name': isDirect ? '' : ceoController.text.trim(),
+                          'phone': isDirect ? '' : phoneController.text.trim(),
+                          'business_number': isDirect ? '' : bizController.text.trim(),
+                        };
+                        if (agency != null) {
+                          await repository.updateSalesAgency(agency.id, payload);
+                        } else {
+                          await repository.createSalesAgency(payload);
+                        }
+                        if (ctx.mounted) {
+                          Navigator.of(ctx).pop(true);
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setDlgState(() => isSaving = false);
+                        }
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text('대행사 저장 실패: $e'),
+                              backgroundColor: context.colors.error,
+                            ),
+                          );
+                        }
+                      }
+                    },
+              child: isSaving
+                  ? const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                    )
+                  : const Text('저장'),
             ),
           ],
         ),
       ),
     );
 
-    if (saved == true) {
+    if (saved == true && mounted) {
       ref.invalidate(salesAgenciesProvider);
       ref.invalidate(salesTeamsProvider);
     }
@@ -279,11 +293,14 @@ class _AgencyTeamManageSheetState
 
   Future<void> _openTeamDialog({required int agencyId, SalesTeamModel? team}) async {
     final nameController = TextEditingController(text: team?.name ?? '');
+    bool isSaving = false;
 
     try {
       final saved = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         title: Text(
           team == null ? '영업 팀 신설' : '팀 명칭 수정',
@@ -308,7 +325,7 @@ class _AgencyTeamManageSheetState
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
+            onPressed: isSaving ? null : () => Navigator.of(ctx).pop(false),
             child: const Text('취소'),
           ),
           FilledButton(
@@ -317,40 +334,53 @@ class _AgencyTeamManageSheetState
               foregroundColor: Colors.white,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
             ),
-            onPressed: () async {
-              if (nameController.text.trim().isEmpty) return;
-              try {
-                final repository = ref.read(salesRepositoryProvider);
-                final payload = {
-                  'agency': agencyId,
-                  'name': nameController.text.trim(),
-                };
-                if (team != null) {
-                  await repository.updateSalesTeam(team.id, payload);
-                } else {
-                  await repository.createSalesTeam(payload);
-                }
-                if (ctx.mounted) {
-                  Navigator.of(ctx).pop(true);
-                }
-              } catch (e) {
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text('영업 팀 저장 실패: $e'),
-                      backgroundColor: context.colors.error,
-                    ),
-                  );
-                }
-              }
-            },
-            child: const Text('저장'),
+            onPressed: isSaving
+                ? null
+                : () async {
+                    if (nameController.text.trim().isEmpty) return;
+                    setDlgState(() => isSaving = true);
+                    try {
+                      final repository = ref.read(salesRepositoryProvider);
+                      final payload = {
+                        'agency': agencyId,
+                        'name': nameController.text.trim(),
+                      };
+                      if (team != null) {
+                        await repository.updateSalesTeam(team.id, payload);
+                      } else {
+                        await repository.createSalesTeam(payload);
+                      }
+                      if (ctx.mounted) {
+                        Navigator.of(ctx).pop(true);
+                      }
+                    } catch (e) {
+                      if (ctx.mounted) {
+                        setDlgState(() => isSaving = false);
+                      }
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('영업 팀 저장 실패: $e'),
+                            backgroundColor: context.colors.error,
+                          ),
+                        );
+                      }
+                    }
+                  },
+            child: isSaving
+                ? const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                  )
+                : const Text('저장'),
           ),
         ],
       ),
+      ),
     );
 
-    if (saved == true) {
+    if (saved == true && mounted) {
       ref.invalidate(salesTeamsProvider);
       ref.invalidate(salesAgenciesProvider);
     }
@@ -384,6 +414,7 @@ class _AgencyTeamManageSheetState
       try {
         final repository = ref.read(salesRepositoryProvider);
         await repository.deleteSalesAgency(agency.id);
+        if (!mounted) return;
         ref.invalidate(salesAgenciesProvider);
         ref.invalidate(salesTeamsProvider);
       } catch (e) {
@@ -424,6 +455,7 @@ class _AgencyTeamManageSheetState
       try {
         final repository = ref.read(salesRepositoryProvider);
         await repository.deleteSalesTeam(team.id);
+        if (!mounted) return;
         ref.invalidate(salesTeamsProvider);
         ref.invalidate(salesAgenciesProvider);
       } catch (e) {

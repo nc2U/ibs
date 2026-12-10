@@ -21,6 +21,11 @@ Future<bool> launchSafeExternalUri(
   if (!isAllowedExternalUri(uri, allowedSchemes: allowedSchemes)) {
     return false;
   }
-  if (!await canLaunchUrl(uri!)) return false;
-  return launchUrl(uri, mode: mode);
+  try {
+    // iOS LSApplicationQueriesSchemes 미등록 등으로 canLaunchUrl이 false를 반환하는 경우를
+    // 피하기 위해 허용 스킴 검증 후 직접 launchUrl 실행
+    return await launchUrl(uri!, mode: mode);
+  } catch (_) {
+    return false;
+  }
 }

@@ -35,7 +35,8 @@ class SharePayloadNotifier extends StateNotifier<SharePayload?> {
   }
 
   void setFromPath(String rawPath) {
-    var cleanPath = rawPath;
+    var cleanPath = rawPath.trim();
+    if (cleanPath.isEmpty) return;
     if (cleanPath.startsWith('file://')) {
       cleanPath = cleanPath.substring(7);
     }
@@ -47,6 +48,8 @@ class SharePayloadNotifier extends StateNotifier<SharePayload?> {
       } catch (_) {}
     }
 
+    cleanPath = cleanPath.trim();
+    if (cleanPath.isEmpty || cleanPath == '/') return;
     _log('📥 [SharePayloadProvider] setFromPath: raw=$rawPath, clean=$cleanPath');
 
     if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://')) {
@@ -59,12 +62,16 @@ class SharePayloadNotifier extends StateNotifier<SharePayload?> {
 
     try {
       final file = File(cleanPath);
+      if (!file.existsSync()) {
+        _log('⚠️ [SharePayloadProvider] Ignored missing file path: $cleanPath');
+        return;
+      }
       final fileName = cleanPath.split(Platform.pathSeparator).last;
-      final exists = file.existsSync();
-      final fileSize = exists ? file.lengthSync() : 0;
+      if (fileName.isEmpty) return;
+      final fileSize = file.lengthSync();
       final title = fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
 
-      _log('📥 [SharePayloadProvider] file: $fileName, size: $fileSize, exists: $exists');
+      _log('📥 [SharePayloadProvider] file: $fileName, size: $fileSize, exists: true');
 
       state = SharePayload(
         files: [

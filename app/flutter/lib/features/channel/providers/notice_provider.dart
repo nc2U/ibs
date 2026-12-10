@@ -21,13 +21,15 @@ class NoticeListNotifier extends AsyncNotifier<NoticeListResponse> {
   @override
   Future<NoticeListResponse> build() async {
     ref.watch(authSessionVersionProvider);
-    final selectedWorkspace = ref.watch(selectedWorkspaceProvider);
-    final search = ref.watch(noticeSearchProvider);
-    final repo = ref.watch(noticeRepositoryProvider);
-
     _currentPage = 1;
     _generation++;
     _isLoadingMore = false;
+    if (!ref.watch(isAuthenticatedProvider)) {
+      return const NoticeListResponse(count: 0, results: []);
+    }
+    final selectedWorkspace = ref.watch(selectedWorkspaceProvider);
+    final search = ref.watch(noticeSearchProvider);
+    final repo = ref.watch(noticeRepositoryProvider);
 
     return repo.fetchNotices(
       project: selectedWorkspace?.pk,
@@ -88,8 +90,11 @@ class NoticeListNotifier extends AsyncNotifier<NoticeListResponse> {
 
 /// 공지사항 단건 상세 FutureProvider
 final noticeDetailProvider =
-    FutureProvider.family<NoticeModel, int>((ref, id) async {
+    FutureProvider.autoDispose.family<NoticeModel, int>((ref, id) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    throw StateError('로그인이 필요합니다.');
+  }
   final repo = ref.watch(noticeRepositoryProvider);
   return repo.fetchNoticeDetail(id);
 });

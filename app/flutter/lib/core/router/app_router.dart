@@ -94,26 +94,34 @@ final appRouterProvider = Provider<GoRouter>((ref) {
 
       // 외부 앱(시놀로지 드라이브, 카카오톡, 시스템 공유 등)에서 파일 공유 시 들어오는 file:/// 또는 /private/... 딥링크 가로채기
       final rawUriString = uri.toString();
+      final isShareMediaScheme = uri.scheme.startsWith('sharemedia');
       final isExternalShareDeepLink = path.startsWith('/private') ||
           path.startsWith('/var') ||
           uri.scheme == 'file' ||
-          uri.scheme.startsWith('sharemedia') ||
+          isShareMediaScheme ||
           rawUriString.contains('/Documents/Inbox/');
 
       if (isExternalShareDeepLink) {
-        String filePath = '';
-        try {
-          if (uri.isScheme('file')) {
-            filePath = uri.toFilePath(windows: false);
+        // sharemedia* 스킴은 실제 파일/텍스트를 ReceiveSharingIntent 스트림이 전달하므로 빈 path 등록을 건너뛴다
+        if (!isShareMediaScheme) {
+          String filePath = '';
+          try {
+            if (uri.isScheme('file')) {
+              filePath = uri.toFilePath(windows: false);
+            }
+          } catch (_) {}
+          if (filePath.isEmpty) {
+            filePath = path;
           }
-        } catch (_) {}
-        if (filePath.isEmpty) {
-          filePath = path;
+          if (filePath.trim().isNotEmpty && filePath != '/') {
+            if (kDebugMode) {
+              debugPrint('📥 [AppRouter] External share deep link intercepted: $filePath (uri=$uri)');
+            }
+            Future.microtask(() {
+              ref.read(pendingSharePayloadProvider.notifier).setFromPath(filePath);
+            });
+          }
         }
-        if (kDebugMode) {
-          debugPrint('📥 [AppRouter] External share deep link intercepted: $filePath (uri=$uri)');
-        }
-        ref.read(pendingSharePayloadProvider.notifier).setFromPath(filePath);
         if (isLoading) {
           return state.matchedLocation == AppRoutes.splash ? null : AppRoutes.splash;
         }

@@ -77,7 +77,17 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
             action: SnackBarAction(
               label: '설정 열기',
               textColor: Colors.white,
-              onPressed: () => FcmService.openNotificationSettings(),
+              onPressed: () async {
+                final opened = await FcmService.openNotificationSettings();
+                if (!opened && mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('기기 설정 > 앱 > IBS 웍스 > 알림에서 허용해 주세요.'),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                }
+              },
             ),
           ),
         );

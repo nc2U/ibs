@@ -40,17 +40,18 @@ class _UserSelectSheetState extends ConsumerState<UserSelectSheet> {
   }
 
   Future<void> _startDm(UserModel targetUser) async {
+    if (_isCreating) return;
     setState(() => _isCreating = true);
     try {
       final repo = ref.read(chatRepositoryProvider);
       final room = await repo.getOrCreateDm(targetUser.pk);
 
       if (mounted) {
-        final nav = Navigator.of(context);
-        nav.pop(); // 시트 닫기
         ref.invalidate(chatRoomsProvider);
         ref.invalidate(totalUnreadChatCountProvider);
-        nav.context.push('/chat/${room.id}', extra: room);
+        final router = GoRouter.of(context);
+        Navigator.of(context).pop(); // 시트 닫기
+        router.push('/chat/${room.id}', extra: room);
       }
     } catch (e) {
       if (mounted) {
@@ -67,17 +68,18 @@ class _UserSelectSheetState extends ConsumerState<UserSelectSheet> {
   }
 
   Future<void> _startSelfChat() async {
+    if (_isCreating) return;
     setState(() => _isCreating = true);
     try {
       final repo = ref.read(chatRepositoryProvider);
       final room = await repo.getOrCreateSelf();
 
       if (mounted) {
-        final nav = Navigator.of(context);
-        nav.pop(); // 시트 닫기
         ref.invalidate(chatRoomsProvider);
         ref.invalidate(totalUnreadChatCountProvider);
-        nav.context.push('/chat/${room.id}', extra: room);
+        final router = GoRouter.of(context);
+        Navigator.of(context).pop(); // 시트 닫기
+        router.push('/chat/${room.id}', extra: room);
       }
     } catch (e) {
       if (mounted) {
@@ -146,7 +148,7 @@ class _UserSelectSheetState extends ConsumerState<UserSelectSheet> {
             child: SizedBox(
               width: double.infinity,
               child: OutlinedButton.icon(
-                onPressed: _startSelfChat,
+                onPressed: _isCreating ? null : _startSelfChat,
                 icon: const Icon(Icons.bookmark_added_rounded, size: 18, color: Colors.blueAccent),
                 label: const Text(
                   '나와의 채팅 바로가기 (내게 쓰기)',
@@ -247,7 +249,7 @@ class _UserSelectSheetState extends ConsumerState<UserSelectSheet> {
                               size: 20,
                               color: context.colors.accentWork,
                             ),
-                            onTap: () => _startDm(user),
+                            onTap: _isCreating ? null : () => _startDm(user),
                           );
                         },
                       );

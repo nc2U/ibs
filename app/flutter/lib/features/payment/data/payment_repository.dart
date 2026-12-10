@@ -157,10 +157,13 @@ class PaymentRepository {
         queryParameters: {'project': projectId},
       );
 
-      if (response.data is Map && response.data.containsKey('pay_orders')) {
-        final List<dynamic> list = response.data['pay_orders'];
+      if (response.data is Map && response.data['pay_orders'] is List) {
+        final list = response.data['pay_orders'] as List;
         return list
-            .map((json) => InstallmentStatusItemModel.fromJson(json))
+            .whereType<Map>()
+            .map((json) => InstallmentStatusItemModel.fromJson(
+                  Map<String, dynamic>.from(json),
+                ))
             .toList();
       }
       return [];

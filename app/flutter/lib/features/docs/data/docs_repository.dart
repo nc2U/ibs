@@ -79,13 +79,25 @@ class DocsRepository {
     }
     try {
       final response = await _dio.get('/api/v1/all-suitcase/', queryParameters: queryParams);
-      final list = (response.data is List) ? (response.data as List) : (response.data['results'] as List? ?? []);
-      return list.map((e) => SuitCaseOptionModel.fromJson(e as Map<String, dynamic>)).toList();
+      final raw = response.data;
+      final list = raw is List
+          ? raw
+          : (raw is Map && raw['results'] is List ? raw['results'] as List : const []);
+      return list
+          .whereType<Map>()
+          .map((e) => SuitCaseOptionModel.fromJson(Map<String, dynamic>.from(e)))
+          .toList();
     } on DioException {
       try {
         final response = await _dio.get('/api/v1/suitcase/', queryParameters: queryParams);
-        final list = (response.data is List) ? (response.data as List) : (response.data['results'] as List? ?? []);
-        return list.map((e) => SuitCaseOptionModel.fromJson(e as Map<String, dynamic>)).toList();
+        final raw = response.data;
+        final list = raw is List
+            ? raw
+            : (raw is Map && raw['results'] is List ? raw['results'] as List : const []);
+        return list
+            .whereType<Map>()
+            .map((e) => SuitCaseOptionModel.fromJson(Map<String, dynamic>.from(e)))
+            .toList();
       } catch (_) {
         return [];
       }

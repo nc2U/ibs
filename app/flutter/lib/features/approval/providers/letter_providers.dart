@@ -20,6 +20,10 @@ final officialLetterPageProvider = StateProvider.autoDispose<int>((ref) => 1);
 
 /// 공문 목록 프로바이더
 final officialLettersProvider = FutureProvider.autoDispose<OfficialLetterListResponseModel>((ref) async {
+  ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    return const OfficialLetterListResponseModel(count: 0, results: []);
+  }
   final repo = ref.watch(letterRepositoryProvider);
   final status = ref.watch(letterFilterStatusProvider);
   final search = ref.watch(letterSearchQueryProvider);
@@ -34,6 +38,10 @@ final officialLettersProvider = FutureProvider.autoDispose<OfficialLetterListRes
 
 /// 공문 상세 프로바이더
 final officialLetterDetailProvider = FutureProvider.autoDispose.family<OfficialLetterModel, int>((ref, id) async {
+  ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    throw StateError('로그인이 필요합니다.');
+  }
   final repo = ref.watch(letterRepositoryProvider);
   return repo.fetchLetterDetail(id);
 });

@@ -128,14 +128,16 @@ class _IssueShareTargetSheetState extends ConsumerState<IssueShareTargetSheet> {
     }
   }
 
-  bool _canAttach(IssueModel issue) {
+  bool _canAttach(IssueModel issue, {bool once = false}) {
     if (issue.status.closed) return false;
     // Django IssueFileViewSet.create는 issue.update 권한 필수
-    return ref.can(Perm.issueUpdate, projectSlug: issue.project.slug);
+    return once
+        ? ref.canOnce(Perm.issueUpdate, projectSlug: issue.project.slug)
+        : ref.can(Perm.issueUpdate, projectSlug: issue.project.slug);
   }
 
   Future<void> _handleIssueTap(IssueModel issue) async {
-    if (!_canAttach(issue)) {
+    if (!_canAttach(issue, once: true)) {
       final msg = issue.status.closed
           ? '완료(종결)된 업무에는 파일을 첨부할 수 없습니다.'
           : '해당 업무에 파일을 첨부할 권한(issue.update)이 없습니다.';

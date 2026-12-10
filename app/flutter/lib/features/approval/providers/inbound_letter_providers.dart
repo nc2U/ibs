@@ -20,6 +20,10 @@ final inboundLetterPageProvider = StateProvider.autoDispose<int>((ref) => 1);
 
 /// 수신 공문 목록 프로바이더
 final inboundLettersProvider = FutureProvider.autoDispose<InboundLetterListResponseModel>((ref) async {
+  ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    return const InboundLetterListResponseModel(count: 0, results: []);
+  }
   final repo = ref.watch(inboundLetterRepositoryProvider);
   final status = ref.watch(inboundLetterFilterStatusProvider);
   final search = ref.watch(inboundLetterSearchQueryProvider);
@@ -35,6 +39,10 @@ final inboundLettersProvider = FutureProvider.autoDispose<InboundLetterListRespo
 /// 수신 공문 상세 프로바이더
 final inboundLetterDetailProvider =
     FutureProvider.autoDispose.family<InboundLetterModel, int>((ref, id) async {
+  ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    throw StateError('로그인이 필요합니다.');
+  }
   final repo = ref.watch(inboundLetterRepositoryProvider);
   return repo.fetchInboundLetterDetail(id);
 });

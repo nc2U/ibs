@@ -6,7 +6,7 @@ class BiometricService {
   static final LocalAuthentication _auth = LocalAuthentication();
   static const _storage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),
-    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
+    iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock_this_device),
   );
   static const _biometricEnabledKey = 'BIOMETRIC_AUTH_ENABLED';
 

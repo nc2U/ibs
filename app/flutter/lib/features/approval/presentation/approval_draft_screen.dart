@@ -584,7 +584,9 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
       if (!mounted) return;
       setState(() => _isPreviewLoading = true);
       try {
-        final amount = num.tryParse(_amountController.text.replaceAll(',', '').trim());
+        final contentMap = _buildContentMap();
+        final amount = contentMap['amount'] as num? ??
+            num.tryParse(_amountController.text.replaceAll(',', '').trim());
         final repo = ref.read(approvalRepositoryProvider);
         final steps = await repo.fetchRoutePreview(
           docTypeId: selectedType.id,
@@ -2137,13 +2139,18 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               child: InkWell(
                 onTap: () async {
                   final now = DateTime.now();
+                  final firstDate = now.subtract(const Duration(days: 365));
+                  final lastDate = now.add(const Duration(days: 365));
+                  var initialDate = _inboundReceivedDate ?? now;
+                  if (initialDate.isBefore(firstDate)) initialDate = firstDate;
+                  if (initialDate.isAfter(lastDate)) initialDate = lastDate;
                   final d = await showDatePicker(
                     context: context,
-                    initialDate: _inboundReceivedDate ?? now,
-                    firstDate: now.subtract(const Duration(days: 365)),
-                    lastDate: now.add(const Duration(days: 365)),
+                    initialDate: initialDate,
+                    firstDate: firstDate,
+                    lastDate: lastDate,
                   );
-                  if (d != null) setState(() => _inboundReceivedDate = d);
+                  if (d != null && mounted) setState(() => _inboundReceivedDate = d);
                 },
                 child: InputDecorator(
                   decoration: _inputDecoration(context, '접수일자'),
@@ -2165,13 +2172,18 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               child: InkWell(
                 onTap: () async {
                   final now = DateTime.now();
+                  final firstDate = now.subtract(const Duration(days: 365));
+                  final lastDate = now.add(const Duration(days: 365));
+                  var initialDate = _inboundReplyDueDate ?? now;
+                  if (initialDate.isBefore(firstDate)) initialDate = firstDate;
+                  if (initialDate.isAfter(lastDate)) initialDate = lastDate;
                   final d = await showDatePicker(
                     context: context,
-                    initialDate: _inboundReplyDueDate ?? now,
-                    firstDate: now.subtract(const Duration(days: 365)),
-                    lastDate: now.add(const Duration(days: 365)),
+                    initialDate: initialDate,
+                    firstDate: firstDate,
+                    lastDate: lastDate,
                   );
-                  if (d != null) setState(() => _inboundReplyDueDate = d);
+                  if (d != null && mounted) setState(() => _inboundReplyDueDate = d);
                 },
                 child: InputDecorator(
                   decoration: _inputDecoration(context, '회신 마감기한'),
@@ -2229,13 +2241,18 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               child: InkWell(
                 onTap: () async {
                   final now = DateTime.now();
+                  final firstDate = now.subtract(const Duration(days: 30));
+                  final lastDate = now.add(const Duration(days: 365));
+                  var initialDate = _inboundReplyPlannedDate ?? now;
+                  if (initialDate.isBefore(firstDate)) initialDate = firstDate;
+                  if (initialDate.isAfter(lastDate)) initialDate = lastDate;
                   final d = await showDatePicker(
                     context: context,
-                    initialDate: _inboundReplyPlannedDate ?? now,
-                    firstDate: now.subtract(const Duration(days: 30)),
-                    lastDate: now.add(const Duration(days: 365)),
+                    initialDate: initialDate,
+                    firstDate: firstDate,
+                    lastDate: lastDate,
                   );
-                  if (d != null) setState(() => _inboundReplyPlannedDate = d);
+                  if (d != null && mounted) setState(() => _inboundReplyPlannedDate = d);
                 },
                 child: InputDecorator(
                   decoration: _inputDecoration(context, '회신 예정일'),

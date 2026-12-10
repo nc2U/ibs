@@ -42,37 +42,48 @@ class _NotificationSheetState extends ConsumerState<NotificationSheet> {
       ref.read(notificationListProvider.notifier).markAsRead(n.pk);
     }
 
-    // 2. 바텀 시트 닫기
+    // 2. 라우터 및 상세 무효화는 pop 이전에 캡처/처리 (pop 완료 후 context.mounted=false로 이동 누락 방지)
+    final router = GoRouter.of(context);
+    int? approvalDocId;
+    if (n.category == 'approval' ||
+        n.targetType == 'approval_document' ||
+        n.targetType == 'approval_doc' ||
+        n.targetType == 'approval') {
+      final parsed = int.tryParse(n.targetId) ?? 0;
+      if (parsed > 0) {
+        approvalDocId = parsed;
+        ref.invalidate(approvalDetailProvider(parsed));
+      }
+    }
+
+    // 3. 바텀 시트 닫기
     Navigator.of(context).pop();
 
-    // 3. 딥링크 라우팅
+    // 4. 딥링크 라우팅
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!context.mounted) return;
       if (n.category == 'chat' || n.targetType == 'chat_room') {
         final roomId = int.tryParse(n.targetId) ?? 0;
         if (roomId > 0) {
-          context.push('/chat/$roomId');
+          router.push('/chat/$roomId');
         } else {
-          context.go('/chat');
+          router.go('/chat');
         }
       } else if (n.targetType == 'issue' && n.targetId.isNotEmpty) {
-        context.push('/work/issues/${n.targetId}');
+        router.push('/work/issues/${n.targetId}');
       } else if (n.targetType == 'meeting' && n.targetId.isNotEmpty) {
-        context.push('/work/meetings/${n.targetId}');
+        router.push('/work/meetings/${n.targetId}');
       } else if (n.category == 'notice' || n.targetType == 'news') {
-        context.go('/channel?section=0&tab=0');
+        router.go('/channel?section=0&tab=0');
       } else if (n.category == 'docs' || n.targetType == 'doc') {
-        context.go('/docs');
+        router.go('/docs');
       } else if (n.category == 'approval' ||
           n.targetType == 'approval_document' ||
           n.targetType == 'approval_doc' ||
           n.targetType == 'approval') {
-        final docId = int.tryParse(n.targetId) ?? 0;
-        if (docId > 0) {
-          ref.invalidate(approvalDetailProvider(docId));
-          context.push('/approval/$docId');
+        if (approvalDocId != null && approvalDocId > 0) {
+          router.push('/approval/$approvalDocId');
         } else {
-          context.go('/approval');
+          router.go('/approval');
         }
       }
     });

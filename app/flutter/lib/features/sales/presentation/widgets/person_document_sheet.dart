@@ -160,13 +160,13 @@ class _PersonDocumentSheetState extends ConsumerState<PersonDocumentSheet> {
     final cleanFileName = fileName.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
     final savePath = '${tempDir.path}/doc_${doc.id}_$cleanFileName';
 
-    // 서버에서 다운로드
+    // 서버에서 다운로드 (임시 파일 경로를 먼저 등록해 중단/오류 시에도 dispose 에서 정리)
     var fileUrl = doc.file!;
     if (fileUrl.startsWith('/')) {
       fileUrl = '$appBaseUrl$fileUrl';
     }
-    await dio.download(fileUrl, savePath);
     _downloadedTempPaths.add(savePath);
+    await dio.download(fileUrl, savePath);
     return savePath;
   }
 
@@ -292,6 +292,7 @@ class _PersonDocumentSheetState extends ConsumerState<PersonDocumentSheet> {
       await repository.verifySalesPersonDocument(doc.id, isVerified: newStatus);
 
       // 프로바이더 캐시 무효화
+      if (!mounted) return;
       ref.invalidate(salesPersonDocumentsProvider(widget.person.id));
       ref.invalidate(salesPersonsProvider);
 

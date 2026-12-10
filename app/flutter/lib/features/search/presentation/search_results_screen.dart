@@ -868,7 +868,7 @@ class _SearchResultsScreenState extends ConsumerState<SearchResultsScreen> {
     if (raw == null || raw.trim().isEmpty) return '';
     final parsed = DateTime.tryParse(raw.trim());
     if (parsed != null) {
-      return DateFormat('yyyy-MM-dd').format(parsed);
+      return DateFormat('yyyy-MM-dd').format(parsed.toLocal());
     }
     return raw.split('T').first;
   }

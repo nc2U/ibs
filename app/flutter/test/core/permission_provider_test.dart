@@ -48,22 +48,30 @@ void main() {
     workManager: false,
   );
 
+  const workManagerUser = UserModel(
+    pk: 2,
+    username: 'work_mgr',
+    isSuperuser: false,
+    workManager: true,
+  );
+
   Future<WidgetRef> pumpProbe(
     WidgetTester tester, {
     required UserModel user,
     SelectedProject? selectedWorkspace,
+    List<ProjectModel> myProjects = const [
+      activeProject,
+      closedProject,
+      archivedProject,
+    ],
   }) async {
     late WidgetRef capturedRef;
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
           currentUserProvider.overrideWith((ref) async => user),
-          myProjectsProvider.overrideWith(
-            (ref) async => const [activeProject, closedProject, archivedProject],
-          ),
-          projectListProvider.overrideWith(
-            (ref) async => const [activeProject, closedProject, archivedProject],
-          ),
+          myProjectsProvider.overrideWith((ref) async => myProjects),
+          projectListProvider.overrideWith((ref) async => myProjects),
           selectedWorkspaceProvider.overrideWith((ref) => selectedWorkspace),
         ],
         child: MaterialApp(
@@ -121,6 +129,36 @@ void main() {
       expect(ref.canOnce(Perm.issueDelete, projectSlug: 'active'), isTrue);
       expect(ref.canOnce(Perm.issueRead, projectSlug: 'archived'), isFalse);
       expect(ref.canOnce(Perm.projectUpdate, projectSlug: 'archived'), isTrue);
+      expect(ref.canOnce(Perm.hqLedgerRead, global: true), isTrue);
+      expect(ref.canOnce(Perm.hqHrWorkRead, projectSlug: 'active'), isTrue);
+    });
+
+    testWidgets('workManager bypasses workspace perms but is blocked from hq.* unless granted', (
+      WidgetTester tester,
+    ) async {
+      final ref = await pumpProbe(
+        tester,
+        user: workManagerUser,
+        myProjects: const [
+          ProjectModel(
+            pk: 1,
+            name: 'Active',
+            slug: 'active',
+            status: '1',
+            isPublic: true,
+            myPerms: [Perm.issueRead, Perm.hqLedgerRead],
+          ),
+        ],
+      );
+
+      // workManager has implicit workspace permissions (e.g. issue.delete)
+      expect(ref.canOnce(Perm.issueDelete, projectSlug: 'active'), isTrue);
+      // hq.* is NOT implicitly bypassed by workManager or public workspace
+      expect(ref.canOnce(Perm.hqHrWorkRead, global: true), isFalse);
+      expect(ref.canOnce(Perm.hqHrWorkRead, projectSlug: 'active'), isFalse);
+      // Explicit grant in myPerms is still honored
+      expect(ref.canOnce(Perm.hqLedgerRead, projectSlug: 'active'), isTrue);
+      expect(ref.canOnce(Perm.hqLedgerRead, global: true), isTrue);
     });
   });
 }

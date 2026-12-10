@@ -4,8 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_widget_from_html/flutter_widget_from_html.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
+import '../../../../core/utils/url_utils.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/constants/permissions.dart';
 import '../../../../core/providers/auth_provider.dart';
@@ -223,9 +223,8 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
       final uri = Uri.tryParse(url);
       if (uri != null) {
         try {
-          if (await canLaunchUrl(uri)) {
-            await launchUrl(uri, mode: LaunchMode.externalApplication);
-          } else if (mounted) {
+          final launched = await launchSafeExternalUri(uri);
+          if (!launched && mounted) {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
                 content: Text('파일 URL을 열 수 없습니다.'),

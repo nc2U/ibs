@@ -58,6 +58,7 @@ class _ShareIntentListenerState extends ConsumerState<ShareIntentListener> {
 
     // 2. 앱이 꺼져있는 상태에서 외부 공유로 앱이 켜진 경우 감지
     ReceiveSharingIntent.instance.getInitialMedia().then((files) {
+      if (!mounted) return;
       if (files.isNotEmpty) {
         _handleSharedMedia(files);
         ReceiveSharingIntent.instance.reset();
@@ -191,7 +192,17 @@ class _ShareIntentListenerState extends ConsumerState<ShareIntentListener> {
         _navRetryCount = 0;
         _presentedPayload = currentPayload;
         _log('🚀 [ShareIntentListener] Presenting ShareActionChoiceSheet on stable Navigator');
-        ShareActionChoiceSheet.show(navContext, currentPayload);
+        ShareActionChoiceSheet.show(navContext, currentPayload).then((_) {
+          if (!mounted || ShareActionChoiceSheet.isAnyShareSheetOpen) return;
+          final stillPending = ref.read(pendingSharePayloadProvider);
+          if (identical(stillPending, currentPayload) &&
+              _navRetryCount < _maxNavRetries) {
+            _presentedPayload = null;
+            _navRetryCount++;
+            _log('🔄 [ShareIntentListener] Retrying preserved payload ($_navRetryCount/$_maxNavRetries)...');
+            _scheduleShowSheet(currentPayload, isRetry: true);
+          }
+        });
       } else if (_navRetryCount < _maxNavRetries) {
         _navRetryCount++;
         _log('⏳ [ShareIntentListener] Navigator not ready, retrying ($_navRetryCount/$_maxNavRetries)...');

@@ -420,9 +420,14 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
       }
 
       final nowStr = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final rawContractor = contractorName
+          .replaceAll('..', '_')
+          .replaceAll(RegExp(r'[^a-zA-Z0-9가-힣._-]'), '_')
+          .trim();
+      final cleanContractor = rawContractor.isEmpty ? '계약자' : rawContractor;
       final cleanUnitStr = unitStr.replaceAll(RegExp(r'[^a-zA-Z0-9가-힣]'), '_');
       final fileName =
-          '${filePrefix}_${contractorName}_${cleanUnitStr}_$nowStr.pdf';
+          '${filePrefix}_${cleanContractor}_${cleanUnitStr}_$nowStr.pdf';
 
       final XFile xFile;
       String? localPath;

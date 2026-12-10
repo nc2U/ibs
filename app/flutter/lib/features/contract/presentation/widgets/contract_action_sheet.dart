@@ -274,8 +274,13 @@ class ContractActionSheet extends ConsumerWidget {
       if (!context.mounted) return;
 
       final nowStr = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
+      final rawContractor = contractorName
+          .replaceAll('..', '_')
+          .replaceAll(RegExp(r'[^a-zA-Z0-9가-힣._-]'), '_')
+          .trim();
+      final cleanContractor = rawContractor.isEmpty ? '계약자' : rawContractor;
       final cleanUnitStr = unitStr.replaceAll(RegExp(r'[^a-zA-Z0-9가-힣]'), '_');
-      final fileName = '납부확인서_${contractorName}_${cleanUnitStr}_$nowStr.pdf';
+      final fileName = '납부확인서_${cleanContractor}_${cleanUnitStr}_$nowStr.pdf';
 
       if (kIsWeb) {
         final xfile = XFile.fromData(

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -713,15 +714,17 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen>
   // 📎 일반 문서 / 도면 / PDF 파일 전송 (Web & 모바일 100% 호환)
   Future<void> _pickDocument() async {
     try {
-      final result = await FilePicker.platform.pickFiles(withData: true);
+      final result = await FilePicker.platform.pickFiles(withData: kIsWeb);
       if (!mounted || result == null || result.files.isEmpty) return;
 
       final pickedFile = result.files.single;
       XFile xFile;
-      if (pickedFile.bytes != null) {
+      if (!kIsWeb && pickedFile.path != null) {
+        xFile = XFile(pickedFile.path!, name: pickedFile.name);
+      } else if (pickedFile.bytes != null) {
         xFile = XFile.fromData(pickedFile.bytes!, name: pickedFile.name);
       } else if (pickedFile.path != null) {
-        xFile = XFile(pickedFile.path!);
+        xFile = XFile(pickedFile.path!, name: pickedFile.name);
       } else {
         return;
       }

@@ -87,22 +87,26 @@ class _LoginPageState extends ConsumerState<LoginPage> {
       _errorMessage = null;
     });
 
-    final authService = ref.read(authServiceProvider);
-    final result = await authService.login(
-      email: _emailController.text.trim(),
-      password: _passwordController.text,
-      rememberEmail: _rememberEmail,
-    );
+    try {
+      final authService = ref.read(authServiceProvider);
+      final result = await authService.login(
+        email: _emailController.text.trim(),
+        password: _passwordController.text,
+        rememberEmail: _rememberEmail,
+      );
 
-    if (!mounted) return;
-    setState(() => _isLoading = false);
-
-    if (result['success'] == true) {
-      // 새 인증 토큰 반영 및 세션 종속 상태 초기화 (setAuthenticated에서 처리)
-      ref.read(authProvider.notifier).setAuthenticated(result['access'] as String);
-      if (mounted) context.go(AppRoutes.home);
-    } else {
-      setState(() => _errorMessage = result['message'] ?? '로그인에 실패했습니다.');
+      if (!mounted) return;
+      if (result['success'] == true) {
+        // 새 인증 토큰 반영 및 세션 종속 상태 초기화 (setAuthenticated에서 처리)
+        ref.read(authProvider.notifier).setAuthenticated(result['access'] as String);
+        if (mounted) context.go(AppRoutes.home);
+      } else {
+        setState(() => _errorMessage = result['message'] ?? '로그인에 실패했습니다.');
+      }
+    } finally {
+      if (mounted && _isLoading) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 
@@ -113,27 +117,32 @@ class _LoginPageState extends ConsumerState<LoginPage> {
       _errorMessage = null;
     });
 
-    final authService = ref.read(authServiceProvider);
-    final result = await authService.loginWithBiometrics();
+    try {
+      final authService = ref.read(authServiceProvider);
+      final result = await authService.loginWithBiometrics();
 
-    if (!mounted) return;
-    final canBio = await authService.canBiometricLogin();
-    if (!mounted) return;
+      if (!mounted) return;
+      final canBio = await authService.canBiometricLogin();
+      if (!mounted) return;
 
-    setState(() {
-      _isLoading = false;
-      _canUseBiometrics = canBio;
-    });
+      setState(() {
+        _canUseBiometrics = canBio;
+      });
 
-    if (result['success'] == true) {
-      // 새 인증 토큰 반영 및 세션 종속 상태 초기화 (setAuthenticated에서 처리)
-      ref.read(authProvider.notifier).setAuthenticated(result['access'] as String);
-      if (mounted) context.go(AppRoutes.home);
-    } else if (result['canceled'] == true) {
-      // 사용자가 생체 인증 팝업을 직접 취소한 경우 에러 배너 미표출
-      return;
-    } else {
-      setState(() => _errorMessage = result['message'] ?? '$_biometricLabel 로그인 실패');
+      if (result['success'] == true) {
+        // 새 인증 토큰 반영 및 세션 종속 상태 초기화 (setAuthenticated에서 처리)
+        ref.read(authProvider.notifier).setAuthenticated(result['access'] as String);
+        if (mounted) context.go(AppRoutes.home);
+      } else if (result['canceled'] == true) {
+        // 사용자가 생체 인증 팝업을 직접 취소한 경우 에러 배너 미표출
+        return;
+      } else {
+        setState(() => _errorMessage = result['message'] ?? '$_biometricLabel 로그인 실패');
+      }
+    } finally {
+      if (mounted && _isLoading) {
+        setState(() => _isLoading = false);
+      }
     }
   }
 

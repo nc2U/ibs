@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
 import 'dart:io';
@@ -18,7 +19,8 @@ const _retryableMethods = {'GET', 'HEAD', 'OPTIONS'};
 
 /// 요청 경로가 API 베이스 URL 과 다른 외부 스토리지(S3/MinIO Presigned URL 등)인지 판별
 bool isExternalApiUrl(String path, String baseUrl) {
-  if (!path.startsWith('http://') && !path.startsWith('https://')) {
+  final lower = path.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
     return false;
   }
   final reqUri = Uri.tryParse(path);
@@ -143,18 +145,20 @@ class RetryInterceptor extends Interceptor {
   }
 }
 
+enum _RefreshResult { refreshed, authExpired, transientError }
+
 /// JWT 토큰 자동 갱신 인터셉터
 /// - 모든 요청에 Authorization 헤더 자동 삽입
 /// - 401 응답 시 동시 다발적 refresh 요청을 방지(Completer 락)하고 단 1회만 안전하게 갱신
 /// - 큐 내부 데드락(Deadlock) 방지를 위해 독립 retry Dio 인스턴스로 원요청 재시도
-/// - 갱신 실패 시(Refresh 토큰 만료)에만 토큰 삭제 및 세션 만료 알림(로그인 화면 이동)
+/// - 갱신 실패 시(Refresh 토큰 만료 401/403)에만 토큰 삭제 및 세션 만료 알림(일시 네트워크 장애는 유지)
 class AuthInterceptor extends QueuedInterceptorsWrapper {
   final Dio dio;
   final TokenStorage tokenStorage;
   final void Function()? onSessionExpired;
 
   // 동시 401 발생 시 중복 리프레시 요청 방지 (Lock)
-  Completer<bool>? _refreshCompleter;
+  Completer<_RefreshResult>? _refreshCompleter;
   bool _isNotifyingSessionExpired = false;
 
   // QueuedInterceptorsWrapper 내부 데드락 방지를 위한 인터셉터 없는 독립 retry 전용 Dio
@@ -204,9 +208,25 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
       final token = await tokenStorage.getAccessToken();
       if (token != null && token.isNotEmpty) {
         options.headers['Authorization'] = 'Bearer $token';
+      } else {
+        options.headers.remove('Authorization');
       }
     }
     handler.next(options);
+  }
+
+  String? _extractJwtUserId(String? token) {
+    if (token == null || token.isEmpty) return null;
+    try {
+      final parts = token.split('.');
+      if (parts.length < 2) return null;
+      final normalized = base64Url.normalize(parts[1]);
+      final payload =
+          jsonDecode(utf8.decode(base64Url.decode(normalized))) as Map<String, dynamic>;
+      return payload['user_id']?.toString();
+    } catch (_) {
+      return null;
+    }
   }
 
   void _notifySessionExpired() {
@@ -241,25 +261,37 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
         return handler.next(err);
       }
 
-      bool refreshed = false;
-      // 다른 동시 요청이나 로그인으로 인해 이미 최신 토큰으로 갱신된 상태라면 재갱신 불필요
+      late final _RefreshResult refreshResult;
+      // 다른 동시 요청이나 로그인으로 인해 이미 최신 토큰으로 갱신된 상태 확인
       if (currentToken != null &&
           currentToken.isNotEmpty &&
           sentToken != currentToken) {
-        refreshed = true;
+        final sentUserId = _extractJwtUserId(sentToken);
+        final currentUserId = _extractJwtUserId(currentToken);
+        // 계정 전환 이후 뒤늦게 도착한 이전 사용자 요청을 새 사용자 토큰으로 재전송 금지
+        if (sentUserId != null &&
+            currentUserId != null &&
+            sentUserId != currentUserId) {
+          return handler.next(err);
+        }
+        refreshResult = _RefreshResult.refreshed;
       } else {
         // 현재 유효했던 토큰이 만료된 것이므로 1회만 안전하게 토큰 갱신
-        refreshed = await _synchronizedRefresh();
+        refreshResult = await _synchronizedRefresh();
       }
 
-      if (refreshed) {
+      if (refreshResult == _RefreshResult.refreshed) {
         // 새 access_token으로 원 요청 재시도
         final newToken = await tokenStorage.getAccessToken();
         if (newToken != null && newToken.isNotEmpty) {
           final retryOptions = err.requestOptions;
           retryOptions.headers['Authorization'] = 'Bearer $newToken';
+          if (retryOptions.data is FormData) {
+            retryOptions.data = (retryOptions.data as FormData).clone();
+          }
           try {
             // 데드락 방지를 위해 인터셉터 없는 _retryDio로 재시도
+            _retryDio.httpClientAdapter = dio.httpClientAdapter;
             final retryResponse = await _retryDio.fetch<dynamic>(retryOptions);
             return handler.resolve(retryResponse);
           } on DioException catch (retryErr) {
@@ -281,39 +313,45 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
         }
       }
 
-      // 리프레시 토큰까지 만료되어 갱신에 최종 실패한 경우에만 토큰 정리 및 세션 만료
-      await tokenStorage.clearTokens();
-      _notifySessionExpired();
+      // 리프레시 토큰 자체가 만료/폐기(401/403 등)된 경우에만 토큰 삭제 및 세션 만료 처리
+      // 일시적 네트워크 오류/5xx에서는 유효한 refresh 토큰을 보존한다.
+      if (refreshResult == _RefreshResult.authExpired) {
+        await tokenStorage.clearTokens();
+        _notifySessionExpired();
+      }
       return handler.next(err);
     }
 
     handler.next(err);
   }
 
-  Future<bool> refreshSessionToken() => _synchronizedRefresh();
+  Future<bool> refreshSessionToken() async =>
+      await _synchronizedRefresh() == _RefreshResult.refreshed;
 
-  Future<bool> _synchronizedRefresh() async {
+  Future<_RefreshResult> _synchronizedRefresh() async {
     if (_refreshCompleter != null) {
       return _refreshCompleter!.future;
     }
 
-    final completer = Completer<bool>();
+    final completer = Completer<_RefreshResult>();
     _refreshCompleter = completer;
     try {
-      final success = await _tryRefresh();
-      completer.complete(success);
-      return success;
-    } catch (e) {
-      completer.complete(false);
-      return false;
+      final result = await _tryRefresh();
+      completer.complete(result);
+      return result;
+    } catch (_) {
+      completer.complete(_RefreshResult.transientError);
+      return _RefreshResult.transientError;
     } finally {
       _refreshCompleter = null;
     }
   }
 
-  Future<bool> _tryRefresh() async {
+  Future<_RefreshResult> _tryRefresh() async {
     final refreshToken = await tokenStorage.getRefreshToken();
-    if (refreshToken == null || refreshToken.isEmpty) return false;
+    if (refreshToken == null || refreshToken.isEmpty) {
+      return _RefreshResult.authExpired;
+    }
 
     try {
       // 인터셉터 없는 별도 Dio 인스턴스로 refresh 요청 (무한루프 방지 및 타임아웃 10초 설정)
@@ -326,27 +364,39 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
           receiveTimeout: const Duration(seconds: 10),
         ),
       );
+      refreshDio.httpClientAdapter = dio.httpClientAdapter;
       final response = await refreshDio.post(
         ApiEndpoints.jwtRefresh,
         data: {'refresh': refreshToken},
       );
-      final newAccess = response.data['access'] as String?;
+      final data = response.data;
+      final newAccess = data is Map ? data['access'] as String? : null;
       if (newAccess != null && newAccess.isNotEmpty) {
         _isNotifyingSessionExpired = false;
         await tokenStorage.saveAccessToken(newAccess);
 
         // 토큰 로테이션이 켜져 있는 경우 새로 발급된 refresh 토큰도 저장
-        final newRefresh = response.data['refresh'] as String?;
+        final newRefresh = data is Map ? data['refresh'] as String? : null;
         if (newRefresh != null && newRefresh.isNotEmpty) {
           await tokenStorage.saveRefreshToken(newRefresh);
-          if (await BiometricService.isBiometricEnabled()) {
-            await tokenStorage.saveBiometricRefreshToken(newRefresh);
-          }
+          try {
+            if (await BiometricService.isBiometricEnabled()) {
+              await tokenStorage.saveBiometricRefreshToken(newRefresh);
+            }
+          } catch (_) {}
         }
-        return true;
+        return _RefreshResult.refreshed;
       }
-    } catch (_) {}
-    return false;
+      return _RefreshResult.authExpired;
+    } on DioException catch (e) {
+      final code = e.response?.statusCode;
+      if (code == 401 || code == 403) {
+        return _RefreshResult.authExpired;
+      }
+      return _RefreshResult.transientError;
+    } catch (_) {
+      return _RefreshResult.transientError;
+    }
   }
 }
 

@@ -7,6 +7,7 @@ import '../data/forum_repository.dart';
 /// 전체 접근 가능 게시판 목록 프로바이더 (상세/검색 시 게시판 소속 워크스페이스 역추적용)
 final allForumsProvider = FutureProvider<List<ForumModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repo = ref.watch(forumRepositoryProvider);
   return repo.fetchForums();
 });
@@ -14,6 +15,7 @@ final allForumsProvider = FutureProvider<List<ForumModel>>((ref) async {
 /// 현재 워크스페이스의 게시판 목록 프로바이더
 final forumListProvider = FutureProvider<List<ForumModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final selectedWorkspace = ref.watch(selectedWorkspaceProvider);
   final repo = ref.watch(forumRepositoryProvider);
   return repo.fetchForums(
@@ -28,6 +30,7 @@ final selectedForumIdProvider = StateProvider<int?>((ref) => null);
 /// 현재 선택된 게시판의 카테고리 목록 프로바이더
 final categoryListProvider = FutureProvider<List<PostCategoryModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final forumId = ref.watch(selectedForumIdProvider);
   if (forumId == null) return [];
   final repo = ref.watch(forumRepositoryProvider);
@@ -54,15 +57,17 @@ class PostListNotifier extends AsyncNotifier<PostListResponse> {
   @override
   Future<PostListResponse> build() async {
     ref.watch(authSessionVersionProvider);
+    _currentPage = 1;
+    _generation++;
+    _isLoadingMore = false;
+    if (!ref.watch(isAuthenticatedProvider)) {
+      return const PostListResponse(count: 0, results: []);
+    }
     final selectedWorkspace = ref.watch(selectedWorkspaceProvider);
     final selectedForumId = ref.watch(selectedForumIdProvider);
     final selectedCategoryId = ref.watch(selectedCategoryIdProvider);
     final search = ref.watch(postSearchProvider);
     final repo = ref.watch(forumRepositoryProvider);
-
-    _currentPage = 1;
-    _generation++;
-    _isLoadingMore = false;
 
     return repo.fetchPosts(
       forumId: selectedForumId,
@@ -133,16 +138,20 @@ class PostListNotifier extends AsyncNotifier<PostListResponse> {
 
 /// 게시글 상세 프로바이더
 final postDetailProvider =
-    FutureProvider.family<PostModel, int>((ref, postId) async {
+    FutureProvider.autoDispose.family<PostModel, int>((ref, postId) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    throw StateError('로그인이 필요합니다.');
+  }
   final repo = ref.watch(forumRepositoryProvider);
   return repo.fetchPostDetail(postId);
 });
 
 /// 특정 게시글의 댓글 목록 프로바이더
 final postCommentsProvider =
-    FutureProvider.family<List<PostCommentModel>, int>((ref, postId) async {
+    FutureProvider.autoDispose.family<List<PostCommentModel>, int>((ref, postId) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repo = ref.watch(forumRepositoryProvider);
   return repo.fetchComments(postId: postId);
 });
@@ -153,6 +162,7 @@ const int kTechSupportForumId = 1;
 /// FAQ 1번 포럼의 카테고리 목록
 final faqCategoriesProvider = FutureProvider<List<PostCategoryModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repo = ref.watch(forumRepositoryProvider);
   return repo.fetchCategories(kTechSupportForumId);
 });
@@ -160,6 +170,7 @@ final faqCategoriesProvider = FutureProvider<List<PostCategoryModel>>((ref) asyn
 /// FAQ 1번 포럼의 is_faq=true 게시글 전체 목록
 final faqPostsProvider = FutureProvider<List<PostModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repo = ref.watch(forumRepositoryProvider);
   final response = await repo.fetchPosts(
     forumId: kTechSupportForumId,
@@ -172,6 +183,7 @@ final faqPostsProvider = FutureProvider<List<PostModel>>((ref) async {
 /// FAQ 1번 포럼의 공지글 (이용 안내 등) 목록
 final faqNoticesProvider = FutureProvider<List<PostModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return const [];
   final repo = ref.watch(forumRepositoryProvider);
   final response = await repo.fetchPosts(
     forumId: kTechSupportForumId,

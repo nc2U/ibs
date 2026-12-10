@@ -38,10 +38,10 @@ class ContractorConsultationBottomSheet extends ConsumerWidget {
     if (contractor == null) return;
 
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (!ref.canOnce(Perm.contractUpdate, projectSlug: selectedProject?.slug)) {
+    if (!ref.canOnce(Perm.contractCreate, projectSlug: selectedProject?.slug)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
-          content: Text('상담을 등록할 권한(contract.update)이 없습니다.'),
+          content: Text('상담을 등록할 권한(contract.create)이 없습니다.'),
           behavior: SnackBarBehavior.floating,
         ),
       );
@@ -73,7 +73,7 @@ class ContractorConsultationBottomSheet extends ConsumerWidget {
     }
 
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-    final canUpdate = ref.can(Perm.contractUpdate, projectSlug: selectedProject?.slug);
+    final canUpdate = ref.can(Perm.contractCreate, projectSlug: selectedProject?.slug);
     final logsAsync = ref.watch(contractorConsultationLogsProvider(contractor.pk));
 
     return SafeArea(

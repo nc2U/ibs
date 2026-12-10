@@ -229,8 +229,8 @@ class _IssueFormScreenState extends ConsumerState<IssueFormScreen> {
     final isEdit = widget.initialIssue != null;
     final currentUser = ref.read(currentUserProvider).valueOrNull;
     final isOwner = !isEdit || currentUser?.pk == widget.initialIssue?.creator?.pk;
-    final canSetPrivate = ref.can(Perm.issuePrivate, projectSlug: _selectedProjectSlug) ||
-        (isOwner && ref.can(Perm.issueOwnPrivate, projectSlug: _selectedProjectSlug));
+    final canSetPrivate = ref.canOnce(Perm.issuePrivate, projectSlug: _selectedProjectSlug) ||
+        (isOwner && ref.canOnce(Perm.issueOwnPrivate, projectSlug: _selectedProjectSlug));
 
     final payload = <String, dynamic>{
       'subject': _subjectController.text.trim(),

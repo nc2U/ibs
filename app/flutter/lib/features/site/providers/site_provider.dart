@@ -75,6 +75,7 @@ class SitePaginationState<T> {
   final bool isLoading;
   final bool isFetchingNextPage;
   final bool hasMore;
+  final bool loadMoreFailed;
   final String? error;
 
   const SitePaginationState({
@@ -83,6 +84,7 @@ class SitePaginationState<T> {
     this.isLoading = false,
     this.isFetchingNextPage = false,
     this.hasMore = true,
+    this.loadMoreFailed = false,
     this.error,
   });
 
@@ -92,6 +94,7 @@ class SitePaginationState<T> {
     bool? isLoading,
     bool? isFetchingNextPage,
     bool? hasMore,
+    bool? loadMoreFailed,
     String? error,
   }) {
     return SitePaginationState<T>(
@@ -100,6 +103,7 @@ class SitePaginationState<T> {
       isLoading: isLoading ?? this.isLoading,
       isFetchingNextPage: isFetchingNextPage ?? this.isFetchingNextPage,
       hasMore: hasMore ?? this.hasMore,
+      loadMoreFailed: loadMoreFailed ?? this.loadMoreFailed,
       error: error,
     );
   }
@@ -129,7 +133,13 @@ class SiteListNotifier extends StateNotifier<SitePaginationState<SiteItemModel>>
     }
 
     final gen = ++_generation;
-    state = state.copyWith(isLoading: true, isFetchingNextPage: false, page: 1, error: null);
+    state = state.copyWith(
+      isLoading: true,
+      isFetchingNextPage: false,
+      loadMoreFailed: false,
+      page: 1,
+      error: null,
+    );
 
     try {
       final repository = ref.read(siteRepositoryProvider);
@@ -145,6 +155,7 @@ class SiteListNotifier extends StateNotifier<SitePaginationState<SiteItemModel>>
         page: 1,
         isLoading: false,
         hasMore: result.hasMore,
+        loadMoreFailed: false,
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
@@ -153,11 +164,16 @@ class SiteListNotifier extends StateNotifier<SitePaginationState<SiteItemModel>>
   }
 
   Future<void> fetchNextPage() async {
-    if (state.isLoading || state.isFetchingNextPage || !state.hasMore) return;
+    if (state.isLoading ||
+        state.isFetchingNextPage ||
+        !state.hasMore ||
+        state.loadMoreFailed) {
+      return;
+    }
     if (projectId == null) return;
 
     final gen = _generation;
-    state = state.copyWith(isFetchingNextPage: true);
+    state = state.copyWith(isFetchingNextPage: true, loadMoreFailed: false);
     final nextPage = state.page + 1;
 
     try {
@@ -174,10 +190,11 @@ class SiteListNotifier extends StateNotifier<SitePaginationState<SiteItemModel>>
         page: nextPage,
         isFetchingNextPage: false,
         hasMore: result.hasMore,
+        loadMoreFailed: false,
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
-      state = state.copyWith(isFetchingNextPage: false, hasMore: true);
+      state = state.copyWith(isFetchingNextPage: false, loadMoreFailed: true);
     }
   }
 }
@@ -222,7 +239,13 @@ class SiteOwnerListNotifier extends StateNotifier<SitePaginationState<SiteOwnerI
     }
 
     final gen = ++_generation;
-    state = state.copyWith(isLoading: true, isFetchingNextPage: false, page: 1, error: null);
+    state = state.copyWith(
+      isLoading: true,
+      isFetchingNextPage: false,
+      loadMoreFailed: false,
+      page: 1,
+      error: null,
+    );
 
     try {
       final repository = ref.read(siteRepositoryProvider);
@@ -240,6 +263,7 @@ class SiteOwnerListNotifier extends StateNotifier<SitePaginationState<SiteOwnerI
         page: 1,
         isLoading: false,
         hasMore: result.hasMore,
+        loadMoreFailed: false,
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
@@ -248,11 +272,16 @@ class SiteOwnerListNotifier extends StateNotifier<SitePaginationState<SiteOwnerI
   }
 
   Future<void> fetchNextPage() async {
-    if (state.isLoading || state.isFetchingNextPage || !state.hasMore) return;
+    if (state.isLoading ||
+        state.isFetchingNextPage ||
+        !state.hasMore ||
+        state.loadMoreFailed) {
+      return;
+    }
     if (projectId == null) return;
 
     final gen = _generation;
-    state = state.copyWith(isFetchingNextPage: true);
+    state = state.copyWith(isFetchingNextPage: true, loadMoreFailed: false);
     final nextPage = state.page + 1;
 
     try {
@@ -271,10 +300,11 @@ class SiteOwnerListNotifier extends StateNotifier<SitePaginationState<SiteOwnerI
         page: nextPage,
         isFetchingNextPage: false,
         hasMore: result.hasMore,
+        loadMoreFailed: false,
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
-      state = state.copyWith(isFetchingNextPage: false, hasMore: true);
+      state = state.copyWith(isFetchingNextPage: false, loadMoreFailed: true);
     }
   }
 }
@@ -321,7 +351,13 @@ class SiteContractListNotifier extends StateNotifier<SitePaginationState<SiteCon
     }
 
     final gen = ++_generation;
-    state = state.copyWith(isLoading: true, isFetchingNextPage: false, page: 1, error: null);
+    state = state.copyWith(
+      isLoading: true,
+      isFetchingNextPage: false,
+      loadMoreFailed: false,
+      page: 1,
+      error: null,
+    );
 
     try {
       final repository = ref.read(siteRepositoryProvider);
@@ -338,6 +374,7 @@ class SiteContractListNotifier extends StateNotifier<SitePaginationState<SiteCon
         page: 1,
         isLoading: false,
         hasMore: result.hasMore,
+        loadMoreFailed: false,
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
@@ -346,11 +383,16 @@ class SiteContractListNotifier extends StateNotifier<SitePaginationState<SiteCon
   }
 
   Future<void> fetchNextPage() async {
-    if (state.isLoading || state.isFetchingNextPage || !state.hasMore) return;
+    if (state.isLoading ||
+        state.isFetchingNextPage ||
+        !state.hasMore ||
+        state.loadMoreFailed) {
+      return;
+    }
     if (projectId == null) return;
 
     final gen = _generation;
-    state = state.copyWith(isFetchingNextPage: true);
+    state = state.copyWith(isFetchingNextPage: true, loadMoreFailed: false);
     final nextPage = state.page + 1;
 
     try {
@@ -368,10 +410,11 @@ class SiteContractListNotifier extends StateNotifier<SitePaginationState<SiteCon
         page: nextPage,
         isFetchingNextPage: false,
         hasMore: result.hasMore,
+        loadMoreFailed: false,
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
-      state = state.copyWith(isFetchingNextPage: false, hasMore: true);
+      state = state.copyWith(isFetchingNextPage: false, loadMoreFailed: true);
     }
   }
 }
