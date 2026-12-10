@@ -14,6 +14,7 @@ import '../data/models/chat_model.dart';
 /// 1. 대화방 목록 프로바이더
 final chatRoomsProvider = FutureProvider.autoDispose<List<ChatRoomModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return [];
   final repo = ref.watch(chatRepositoryProvider);
   return repo.fetchChatRooms();
 });
@@ -21,6 +22,7 @@ final chatRoomsProvider = FutureProvider.autoDispose<List<ChatRoomModel>>((ref) 
 /// 2. 전체 미확인 메시지 총합 프로바이더 (상단 앱바 💬 배지용)
 final totalUnreadChatCountProvider = FutureProvider.autoDispose<int>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return 0;
   final repo = ref.watch(chatRepositoryProvider);
   return repo.fetchTotalUnread();
 });
@@ -28,6 +30,7 @@ final totalUnreadChatCountProvider = FutureProvider.autoDispose<int>((ref) async
 /// 2-1. 1:1 DM 가능 대상자 목록 프로바이더 (본사 재직 스태프 + 활성 워크스페이스 멤버 전체)
 final allMembersProvider = FutureProvider.autoDispose<List<UserModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return [];
   final dio = ref.watch(dioProvider);
   final res = await dio.get('/api/v1/chat-room/available-users/');
   final dynamic data = res.data;
@@ -61,6 +64,8 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
   bool _isDisposed = false;
   bool _hasConnectedOnce = false;
   bool _needsTokenRefreshOnReconnect = false;
+  bool _hasAttemptedHandshakeRefresh = false;
+  bool _isForbiddenRoom = false;
   final Map<int, int> _lastReadByUser = {};
 
   // 📜 커서 페이지네이션 상태
@@ -272,11 +277,54 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
     } catch (_) {}
   }
 
+  bool _isJwtExpiredOrExpiring(
+    String token, {
+    Duration skew = const Duration(seconds: 30),
+  }) {
+    try {
+      final parts = token.split('.');
+      if (parts.length < 2) return false;
+      final normalized = base64Url.normalize(parts[1]);
+      final payload =
+          jsonDecode(utf8.decode(base64Url.decode(normalized))) as Map<String, dynamic>;
+      final exp = payload['exp'];
+      int? expSeconds;
+      if (exp is int) {
+        expSeconds = exp;
+      } else if (exp is num) {
+        expSeconds = exp.toInt();
+      } else if (exp is String) {
+        expSeconds = int.tryParse(exp);
+      }
+      if (expSeconds == null) return false;
+      final expiry = DateTime.fromMillisecondsSinceEpoch(expSeconds * 1000, isUtc: true);
+      return DateTime.now().toUtc().add(skew).isAfter(expiry);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  bool _isHandshakeAuthOrForbiddenError(Object err) {
+    final msg = err.toString().toLowerCase();
+    final inner = err is WebSocketChannelException ? err.inner?.toString().toLowerCase() ?? '' : '';
+    final combined = '$msg $inner';
+    return combined.contains('403') ||
+        combined.contains('401') ||
+        combined.contains('not upgraded to websocket');
+  }
+
   Future<void> _connectWebSocket() async {
-    if (_isDisposed || _isConnected) return;
+    if (_isDisposed || _isConnected || _isForbiddenRoom) return;
 
     final tokenStorage = _ref.read(tokenStorageProvider);
-    if (_needsTokenRefreshOnReconnect) {
+    var token = await tokenStorage.getAccessToken();
+    if (_isDisposed) return;
+
+    final shouldRefresh = _needsTokenRefreshOnReconnect ||
+        token == null ||
+        token.isEmpty ||
+        _isJwtExpiredOrExpiring(token);
+    if (shouldRefresh) {
       _needsTokenRefreshOnReconnect = false;
       final authInterceptors =
           _ref.read(dioProvider).interceptors.whereType<AuthInterceptor>();
@@ -289,9 +337,9 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
         _ref.read(authProvider.notifier).logout(isSessionExpired: true);
         return;
       }
+      token = await tokenStorage.getAccessToken();
     }
 
-    final token = await tokenStorage.getAccessToken();
     if (_isDisposed || token == null || token.isEmpty) return;
 
     // WebSocket URL 생성 (JWT는 URL 쿼리가 아닌 Sec-WebSocket-Protocol 헤더로 전달)
@@ -327,6 +375,7 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
           final closeCode = channel.closeCode;
           if (closeCode == 4003) {
             // 방 접근 권한이 없는 경우 재연결 중단
+            _isForbiddenRoom = true;
             return;
           }
           if (closeCode == 4001) {
@@ -343,19 +392,33 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
       if (_isDisposed || !identical(_channel, channel)) return;
       _isConnected = true;
       _reconnectAttempts = 0;
+      _hasAttemptedHandshakeRefresh = false;
 
       if (_hasConnectedOnce) {
         unawaited(_syncMissedMessages());
       }
       _hasConnectedOnce = true;
-    } catch (_) {
+    } catch (e) {
       _isConnected = false;
+      if (_isDisposed) return;
+      if (_isHandshakeAuthOrForbiddenError(e)) {
+        // Channels가 accept() 전 거부(4001/4003 -> HTTP 403)하는 경우: 1회 토큰 갱신 후 재시도하고,
+        // 갱신된 토큰으로도 거부되면 방 권한 없음으로 간주해 무한 재연결 중단
+        if (!_hasAttemptedHandshakeRefresh) {
+          _hasAttemptedHandshakeRefresh = true;
+          _needsTokenRefreshOnReconnect = true;
+          _scheduleReconnect();
+        } else {
+          _isForbiddenRoom = true;
+        }
+        return;
+      }
       _scheduleReconnect();
     }
   }
 
   void _scheduleReconnect() {
-    if (_isDisposed || _isConnected) return;
+    if (_isDisposed || _isConnected || _isForbiddenRoom) return;
     // 이미 재연결이 예약되어 있으면 중복 예약(백오프 이중 증가) 방지
     if (_reconnectTimer?.isActive ?? false) return;
 
@@ -371,6 +434,7 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
   }
 
   void _handleWsMessage(dynamic rawData) {
+    if (_isDisposed) return;
     try {
       final json = jsonDecode(rawData as String) as Map<String, dynamic>;
       final type = json['type'] as String?;
@@ -533,6 +597,7 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
           refSub: refSub,
           replyToId: replyToId,
         );
+        if (_isDisposed) return;
         state = state.whenData((msgs) {
           if (msgs.any((m) => m.id == newMsg.id)) return msgs;
           return [...msgs, newMsg];
@@ -560,6 +625,7 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
         content: content,
         replyToId: replyToId,
       );
+      if (_isDisposed) return;
       state = state.whenData((msgs) {
         if (msgs.any((m) => m.id == newMsg.id)) return msgs;
         return [...msgs, newMsg];
@@ -585,6 +651,7 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
   Future<void> deleteMessage(int messageId) async {
     try {
       await _repo.deleteMessage(messageId, roomId: roomId);
+      if (_isDisposed) return;
       _ref.invalidate(chatRoomsProvider);
       _ref.invalidate(totalUnreadChatCountProvider);
       // WebSocket 이 끊겨 있으면 delete_message 이벤트를 받지 못하므로

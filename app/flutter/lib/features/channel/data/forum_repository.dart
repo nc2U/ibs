@@ -25,7 +25,12 @@ class ForumRepository {
         queryParams['project__slug'] = projectSlug;
       }
       final response = await _dio.get('/api/v1/forum/', queryParameters: queryParams);
-      final list = (response.data['results'] ?? response.data) as List<dynamic>;
+      final data = response.data;
+      final list = data is List
+          ? data
+          : (data is Map && data['results'] is List
+              ? data['results'] as List
+              : const <dynamic>[]);
       return list.map((e) => ForumModel.fromJson(e as Map<String, dynamic>)).toList();
     } on DioException catch (e) {
       throw Exception(_extractError(e, '게시판 목록을 불러오지 못했습니다.'));
@@ -41,7 +46,12 @@ class ForumRepository {
   Future<List<PostCategoryModel>> fetchCategories(int forumId) async {
     try {
       final response = await _dio.get('/api/v1/post-category/', queryParameters: {'forum': forumId});
-      final list = (response.data['results'] ?? response.data) as List<dynamic>;
+      final data = response.data;
+      final list = data is List
+          ? data
+          : (data is Map && data['results'] is List
+              ? data['results'] as List
+              : const <dynamic>[]);
       return list.map((e) => PostCategoryModel.fromJson(e as Map<String, dynamic>)).toList();
     } on DioException catch (e) {
       throw Exception(_extractError(e, '카테고리 목록을 불러오지 못했습니다.'));

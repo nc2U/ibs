@@ -81,7 +81,7 @@ class _ContractListScreenState extends ConsumerState<ContractListScreen> {
 
   void _refreshAllData() {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    final canRead = ref.can(Perm.contractRead, projectSlug: selectedProject?.slug);
+    final canRead = ref.canOnce(Perm.contractRead, projectSlug: selectedProject?.slug);
     if (!canRead) return;
 
     ref.invalidate(contractAggregateProvider);

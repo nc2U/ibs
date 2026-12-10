@@ -157,9 +157,19 @@ extension WidgetRefPermissionX on WidgetRef {
     return codes.any((code) => can(code, projectSlug: projectSlug, global: global));
   }
 
+  /// 콜백(`onTap`, `_submit` 등) 내부에서 1회성 OR 권한 확인 (`ref.read` 기반)
+  bool canAnyOnce(List<String> codes, {String? projectSlug, bool global = false}) {
+    return codes.any((code) => canOnce(code, projectSlug: projectSlug, global: global));
+  }
+
   /// 여러 권한을 모두 만족하는지 확인
   bool canAll(List<String> codes, {String? projectSlug, bool global = false}) {
     return codes.every((code) => can(code, projectSlug: projectSlug, global: global));
+  }
+
+  /// 콜백(`onTap`, `_submit` 등) 내부에서 1회성 AND 권한 확인 (`ref.read` 기반)
+  bool canAllOnce(List<String> codes, {String? projectSlug, bool global = false}) {
+    return codes.every((code) => canOnce(code, projectSlug: projectSlug, global: global));
   }
 }
 

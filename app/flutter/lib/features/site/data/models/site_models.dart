@@ -71,6 +71,31 @@ class SiteAggregateModel {
     return diff < 0 ? 0.0 : diff;
   }
 
+  SiteAggregateModel copyWith({
+    int? totalSitesCount,
+    double? totalOfficialArea,
+    double? totalReturnedArea,
+    double? totalIncorporatedArea,
+    bool? isReturnedArea,
+    int? totalOwnersCount,
+    int? totalContractsCount,
+    double? totalContractedArea,
+    int? totalPrice,
+  }) {
+    return SiteAggregateModel(
+      totalSitesCount: totalSitesCount ?? this.totalSitesCount,
+      totalOfficialArea: totalOfficialArea ?? this.totalOfficialArea,
+      totalReturnedArea: totalReturnedArea ?? this.totalReturnedArea,
+      totalIncorporatedArea:
+          totalIncorporatedArea ?? this.totalIncorporatedArea,
+      isReturnedArea: isReturnedArea ?? this.isReturnedArea,
+      totalOwnersCount: totalOwnersCount ?? this.totalOwnersCount,
+      totalContractsCount: totalContractsCount ?? this.totalContractsCount,
+      totalContractedArea: totalContractedArea ?? this.totalContractedArea,
+      totalPrice: totalPrice ?? this.totalPrice,
+    );
+  }
+
   /// 면적 확보율 / 계약율 (%) - 최대 100%
   double get securedAreaRate {
     if (targetTotalArea <= 0) return 0.0;

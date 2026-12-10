@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
+import '../../../core/api/api_client.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/providers/dio_provider.dart';
 import 'models/inbound_letter_model.dart';
@@ -42,7 +43,7 @@ class InboundLetterRepository {
       );
       return InboundLetterListResponseModel.fromJson(res.data as Map<String, dynamic>);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '수신 공문 목록을 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '수신 공문 목록을 불러오지 못했습니다.'));
     }
   }
 
@@ -53,7 +54,7 @@ class InboundLetterRepository {
       final res = await _dio.get(url);
       return InboundLetterModel.fromJson(res.data as Map<String, dynamic>);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '수신 공문 상세 정보를 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '수신 공문 상세 정보를 불러오지 못했습니다.'));
     }
   }
 
@@ -87,7 +88,9 @@ class InboundLetterRepository {
       await targetFile.writeAsBytes(bytes, flush: true);
       return targetPath;
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '스캔본 PDF 다운로드에 실패했습니다: ${e.message}');
+      throw Exception(
+        extractDioDetailMessage(e, '스캔본 PDF 다운로드에 실패했습니다: ${e.message}'),
+      );
     }
   }
 
@@ -98,7 +101,7 @@ class InboundLetterRepository {
       final res = await _dio.post(url, data: data);
       return res.data as Map<String, dynamic>;
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '전자결재 상신에 실패했습니다.');
+      throw Exception(extractDioDetailMessage(e, '전자결재 상신에 실패했습니다.'));
     }
   }
 }

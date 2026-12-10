@@ -1,11 +1,16 @@
 import 'dart:convert';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:freezed_annotation/freezed_annotation.dart';
+import 'package:path_provider/path_provider.dart';
+import '../api/api_client.dart';
 import '../models/user_model.dart';
 import '../services/fcm_service.dart';
 import 'dio_provider.dart';
 import 'docs_context_provider.dart';
 import 'project_provider.dart';
+import 'share_payload_provider.dart';
 
 part 'auth_provider.freezed.dart';
 
@@ -50,6 +55,21 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       }
 
       await tokenStorage.clearTokens();
+      if (!kIsWeb) {
+        try {
+          final tempDir = await getTemporaryDirectory();
+          if (await tempDir.exists()) {
+            await for (final entity in tempDir.list()) {
+              if (entity is File && entity.uri.pathSegments.last.startsWith('doc_')) {
+                try {
+                  await entity.delete();
+                } catch (_) {}
+              }
+            }
+          }
+        } catch (_) {}
+      }
+      ref.read(pendingSharePayloadProvider.notifier).clear();
       ref.read(selectedWorkspaceProvider.notifier).state = null;
       ref.read(selectedRealEstateProjectProvider.notifier).state = null;
       ref.read(docsContextProvider.notifier).state = DocsContext.all();
@@ -61,6 +81,10 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   }
 
   void setAuthenticated(String accessToken) {
+    for (final interceptor
+        in ref.read(dioProvider).interceptors.whereType<AuthInterceptor>()) {
+      interceptor.resetSessionExpiredFlag();
+    }
     ref.read(selectedWorkspaceProvider.notifier).state = null;
     ref.read(selectedRealEstateProjectProvider.notifier).state = null;
     ref.read(docsContextProvider.notifier).state = DocsContext.all();

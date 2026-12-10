@@ -211,9 +211,11 @@ class TransactionDetailSheet extends ConsumerWidget {
                             padding: const EdgeInsets.symmetric(vertical: 10),
                           ),
                           onPressed: () {
+                            final parentContext =
+                                Navigator.of(context, rootNavigator: true).context;
                             Navigator.pop(context);
                             EditTransactionNoteDialog.show(
-                              context,
+                              parentContext,
                               item: item,
                               onSaved: onNoteEdited,
                             );
@@ -240,11 +242,12 @@ class TransactionDetailSheet extends ConsumerWidget {
                           padding: const EdgeInsets.symmetric(vertical: 10),
                         ),
                         onPressed: () {
+                          final messenger = ScaffoldMessenger.of(context);
                           Navigator.pop(context);
                           Clipboard.setData(ClipboardData(
                               text:
                                   '${item.dealDate} [${item.sortName}] ${item.content} ${_currencyFormat.format(item.amount)}원'));
-                          ScaffoldMessenger.of(context).showSnackBar(
+                          messenger.showSnackBar(
                             const SnackBar(
                               content: Text('전표 정보가 복사되었습니다.'),
                               behavior: SnackBarBehavior.floating,

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/api/api_client.dart';
 import '../../../core/providers/dio_provider.dart';
 import 'models/docs_model.dart';
 
@@ -43,7 +44,7 @@ class DocsRepository {
       final response = await _dio.get('/api/v1/docs/', queryParameters: queryParams);
       return DocumentListResponseModel.fromJson(response.data);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '문서 목록을 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '문서 목록을 불러오지 못했습니다.'));
     }
   }
 
@@ -106,7 +107,7 @@ class DocsRepository {
       final response = await _dio.get('/api/v1/docs/$id/');
       return DocumentModel.fromJson(response.data);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '문서 상세 정보를 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '문서 상세 정보를 불러오지 못했습니다.'));
     }
   }
 
@@ -175,7 +176,7 @@ class DocsRepository {
       final response = await _dio.post('/api/v1/docs/', data: formData);
       return DocumentModel.fromJson(response.data);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '문서 등록에 실패했습니다.');
+      throw Exception(extractDioDetailMessage(e, '문서 등록에 실패했습니다.'));
     }
   }
 
@@ -263,7 +264,7 @@ class DocsRepository {
       final response = await _dio.patch('/api/v1/docs/$id/', data: formData);
       return DocumentModel.fromJson(response.data);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '문서 수정에 실패했습니다.');
+      throw Exception(extractDioDetailMessage(e, '문서 수정에 실패했습니다.'));
     }
   }
 
@@ -272,7 +273,7 @@ class DocsRepository {
     try {
       await _dio.delete('/api/v1/docs/$id/');
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '문서 삭제에 실패했습니다.');
+      throw Exception(extractDioDetailMessage(e, '문서 삭제에 실패했습니다.'));
     }
   }
 }

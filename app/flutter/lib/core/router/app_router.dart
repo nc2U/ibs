@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -33,6 +34,7 @@ import '../../features/todo/presentation/todo_screen.dart';
 
 // ── Route 이름 상수 ─────────────────────────────────────────────────────────────
 abstract class AppRoutes {
+  static const splash       = '/splash';
   static const login        = '/login';
   static const home         = '/home';
   static const todo         = '/todo';
@@ -53,27 +55,52 @@ abstract class AppRoutes {
 
 final rootNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'rootNavigatorKey');
 
-// ── 라우터 프로바이더 ─────────────────────────────────────────────────────────
-final appRouterProvider = Provider<GoRouter>((ref) {
-  final isAuthenticated = ref.watch(isAuthenticatedProvider);
+class _RouterRefreshListenable extends ChangeNotifier {
+  void refresh() => notifyListeners();
+}
 
-  return GoRouter(
+// ── 라우터 프로바이더 (단일 인스턴스 + refreshListenable) ─────────────────────────
+final appRouterProvider = Provider<GoRouter>((ref) {
+  final refreshListenable = _RouterRefreshListenable();
+  String? pendingInitialLocation;
+
+  ref.listen<AsyncValue<AuthState>>(authProvider, (_, __) {
+    refreshListenable.refresh();
+  });
+
+  final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: AppRoutes.home,
+    refreshListenable: refreshListenable,
     debugLogDiagnostics: false,
 
     // ── 인증 가드 및 외부 파일 공유 딥링크 안전 처리 ─────────────────────────────
     redirect: (context, state) {
+      final authAsync = ref.read(authProvider);
+      final isLoading = authAsync.isLoading ||
+          (authAsync.valueOrNull?.maybeWhen(
+                loading: () => true,
+                orElse: () => false,
+              ) ??
+              false);
+      final isAuthenticated = authAsync.valueOrNull?.maybeWhen(
+            authenticated: (_) => true,
+            orElse: () => false,
+          ) ??
+          false;
+
       final uri = state.uri;
       final path = uri.path;
 
       // 외부 앱(시놀로지 드라이브, 카카오톡, 시스템 공유 등)에서 파일 공유 시 들어오는 file:/// 또는 /private/... 딥링크 가로채기
       final rawUriString = uri.toString();
-      if (path.startsWith('/private') ||
+      final isExternalShareDeepLink = path.startsWith('/private') ||
           path.startsWith('/var') ||
           uri.scheme == 'file' ||
           uri.scheme.startsWith('sharemedia') ||
-          rawUriString.contains('/Documents/Inbox/')) {
+          rawUriString.contains('/Documents/Inbox/');
+
+      if (isExternalShareDeepLink) {
         String filePath = '';
         try {
           if (uri.isScheme('file')) {
@@ -83,22 +110,61 @@ final appRouterProvider = Provider<GoRouter>((ref) {
         if (filePath.isEmpty) {
           filePath = path;
         }
-        debugPrint('📥 [AppRouter] External share deep link intercepted: $filePath (uri=$uri)');
+        if (kDebugMode) {
+          debugPrint('📥 [AppRouter] External share deep link intercepted: $filePath (uri=$uri)');
+        }
         ref.read(pendingSharePayloadProvider.notifier).setFromPath(filePath);
+        if (isLoading) {
+          return state.matchedLocation == AppRoutes.splash ? null : AppRoutes.splash;
+        }
         return isAuthenticated
-            ? (state.matchedLocation.isNotEmpty && state.matchedLocation != AppRoutes.login
+            ? (state.matchedLocation.isNotEmpty &&
+                    state.matchedLocation != AppRoutes.login &&
+                    state.matchedLocation != AppRoutes.splash
                 ? state.matchedLocation
                 : AppRoutes.home)
             : AppRoutes.login;
       }
 
+      if (isLoading) {
+        if (state.matchedLocation != AppRoutes.splash &&
+            state.matchedLocation != AppRoutes.login) {
+          pendingInitialLocation ??= state.uri.toString();
+        }
+        return state.matchedLocation == AppRoutes.splash ? null : AppRoutes.splash;
+      }
+
       final onLogin = state.matchedLocation == AppRoutes.login;
-      if (!isAuthenticated && !onLogin) return AppRoutes.login;
-      if (isAuthenticated && onLogin) return AppRoutes.home;
+      final onSplash = state.matchedLocation == AppRoutes.splash;
+
+      if (!isAuthenticated) {
+        pendingInitialLocation = null;
+        return onLogin ? null : AppRoutes.login;
+      }
+
+      if (onLogin || onSplash) {
+        final target = pendingInitialLocation;
+        pendingInitialLocation = null;
+        if (target != null &&
+            target.isNotEmpty &&
+            target != AppRoutes.login &&
+            target != AppRoutes.splash) {
+          return target;
+        }
+        return AppRoutes.home;
+      }
       return null;
     },
 
     routes: [
+      // 초기 인증 로딩 스플래시 (Shell 밖)
+      GoRoute(
+        path: AppRoutes.splash,
+        builder: (ctx, state) => const Scaffold(
+          body: Center(child: CircularProgressIndicator()),
+        ),
+      ),
+
       // 로그인 (Shell 밖)
       GoRoute(
         path: AppRoutes.login,
@@ -312,6 +378,16 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
     ],
 
-    errorBuilder: (ctx, state) => const MainShell(child: HomeTab()),
+    errorBuilder: (ctx, state) {
+      final isAuth = ref.read(isAuthenticatedProvider);
+      return isAuth ? const MainShell(child: HomeTab()) : const LoginPage();
+    },
   );
+
+  ref.onDispose(() {
+    router.dispose();
+    refreshListenable.dispose();
+  });
+
+  return router;
 });

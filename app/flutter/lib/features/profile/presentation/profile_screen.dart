@@ -382,16 +382,20 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                         suffixIcon: IconButton(
                           icon: const Icon(Icons.calendar_today, size: 18),
                           onPressed: () async {
-                            DateTime initial = DateTime.now();
+                            final firstDate = DateTime(1920);
+                            final lastDate = DateTime.now();
+                            DateTime initial = lastDate;
                             if (birthDateController.text.trim().isNotEmpty) {
                               final parsed = DateTime.tryParse(birthDateController.text.trim());
                               if (parsed != null) initial = parsed;
                             }
+                            if (initial.isBefore(firstDate)) initial = firstDate;
+                            if (initial.isAfter(lastDate)) initial = lastDate;
                             final picked = await showDatePicker(
                               context: modalCtx,
                               initialDate: initial,
-                              firstDate: DateTime(1920),
-                              lastDate: DateTime.now(),
+                              firstDate: firstDate,
+                              lastDate: lastDate,
                             );
                             if (picked != null && modalCtx.mounted) {
                               birthDateController.text =

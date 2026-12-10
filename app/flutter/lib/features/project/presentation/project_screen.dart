@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/constants/permissions.dart';
 import '../../../../core/models/common_models.dart';
+import '../../../../core/providers/auth_provider.dart';
 import '../../../../core/providers/docs_context_provider.dart';
 import '../../../../core/providers/permission_provider.dart';
 import '../../../../core/providers/project_provider.dart';
@@ -21,9 +22,12 @@ import 'project_settings_screen.dart';
 /// 활성화된 서브 모듈 구분
 enum ProjectActiveModule { none, docs, contract, payment, ledger, site, settings, sales }
 
-/// 전역 서브 모듈 활성화 상태 프로바이더
+/// 전역 서브 모듈 활성화 상태 프로바이더 (세션 변경 시 자동 초기화)
 final projectActiveModuleProvider =
-    StateProvider<ProjectActiveModule>((ref) => ProjectActiveModule.none);
+    StateProvider<ProjectActiveModule>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return ProjectActiveModule.none;
+});
 
 /// 프로젝트 관리 탭 메인 화면 (IBS Global - type == '2' 부동산 개발 프로젝트 전용)
 /// 회계(Ledger) / 계약(Contract) / 수납(Payment) / 분양(Sales) / 부지(Site) 5대 모듈 접근 UI (radius = 0)
@@ -47,7 +51,7 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
       );
     }
     if (module == ProjectActiveModule.sales) {
-      final canSales = ref.canAny([
+      final canSales = ref.canAnyOnce([
         Perm.salesRead,
         Perm.salesManage,
         Perm.salesPolicy,
@@ -95,20 +99,36 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // ── 🔄 프로젝트 변경 감지 리스너: 문서함 서브모듈 활성 상태에서 프로젝트가 변경되면 문서 컨텍스트 즉시 동기화 ──
+    // ── 🔄 프로젝트 변경 감지 리스너: 프로젝트 변경 시 문서 컨텍스트 및 권한 동기화 ──
     ref.listen(selectedRealEstateProjectProvider, (previous, next) {
       final activeModule = ref.read(projectActiveModuleProvider);
+      if (next == null) {
+        if (activeModule != ProjectActiveModule.none) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
+        }
+        ref.read(docsContextProvider.notifier).state = DocsContext.all();
+        return;
+      }
       if (activeModule == ProjectActiveModule.docs) {
-        if (next != null) {
-          ref.read(docsContextProvider.notifier).state = DocsContext.project(
-            SimpleProjectModel(
-              pk: next.pk,
-              name: next.name,
-              slug: next.slug,
-            ),
-          );
-        } else {
-          ref.read(docsContextProvider.notifier).state = DocsContext.all();
+        ref.read(docsContextProvider.notifier).state = DocsContext.project(
+          SimpleProjectModel(
+            pk: next.pk,
+            name: next.name,
+            slug: next.slug,
+          ),
+        );
+      } else if (activeModule == ProjectActiveModule.sales) {
+        final hasSalesPerm = ref.canAnyOnce([
+          Perm.salesRead,
+          Perm.salesManage,
+          Perm.salesPolicy,
+          Perm.salesSettle,
+          Perm.salesPayout,
+        ], projectSlug: next.slug);
+        if (!hasSalesPerm) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
         }
       }
     });

@@ -127,6 +127,11 @@ class PaymentTransactionItemModel {
         ? _tryParseInt(entryRaw['pk'] ?? entryRaw['id'])
         : (entryRaw is int ? entryRaw : null);
 
+    // bank_transaction 객체/ID 파싱
+    final bankTxRaw = json['bank_transaction'];
+    final bankTxValue = json['bank_transaction_id'] ??
+        (bankTxRaw is Map ? (bankTxRaw['pk'] ?? bankTxRaw['id']) : bankTxRaw);
+
     // bank_account 파싱
     final bankAcc = json['bank_account'] is Map ? json['bank_account'] : null;
 
@@ -171,9 +176,7 @@ class PaymentTransactionItemModel {
       contractId: parsedContractId,
       installmentOrderId: parsedInstallOrderId,
       accountingEntryId: parsedEntryId,
-      bankTransactionId: _tryParseInt(
-        json['bank_transaction_id'] ?? json['bank_transaction']?['pk'],
-      ),
+      bankTransactionId: _tryParseInt(bankTxValue),
       isPaymentMismatch: json['is_payment_mismatch'] == true,
       payName: installmentOrder != null
           ? installmentOrder['pay_name']?.toString()

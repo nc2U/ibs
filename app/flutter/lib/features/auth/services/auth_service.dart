@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/api_endpoints.dart';
@@ -14,6 +15,20 @@ class AuthService {
       : _dio = dio,
         _tokenStorage = tokenStorage;
 
+  String? _extractJwtUserId(String? token) {
+    if (token == null || token.isEmpty) return null;
+    try {
+      final parts = token.split('.');
+      if (parts.length < 2) return null;
+      final normalized = base64Url.normalize(parts[1]);
+      final payload =
+          jsonDecode(utf8.decode(base64Url.decode(normalized))) as Map<String, dynamic>;
+      return payload['user_id']?.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Django SimpleJWT 로그인 (/api/v1/token/)
   Future<Map<String, dynamic>> login({
     required String email,
@@ -23,9 +38,8 @@ class AuthService {
     try {
       final normalizedEmail = email.trim();
       final prevSavedEmail = await _tokenStorage.getSavedEmail();
-      final isAccountChanged = prevSavedEmail != null &&
-          prevSavedEmail.isNotEmpty &&
-          prevSavedEmail.toLowerCase() != normalizedEmail.toLowerCase();
+      final existingBioRefresh = await _tokenStorage.getBiometricRefreshToken();
+      final prevBioUserId = _extractJwtUserId(existingBioRefresh);
 
       final response = await _dio.post(
         ApiEndpoints.jwtCreate,
@@ -35,6 +49,16 @@ class AuthService {
       final data = response.data as Map<String, dynamic>;
       final accessToken  = data['access']  as String;
       final refreshToken = data['refresh'] as String;
+      final newUserId =
+          _extractJwtUserId(accessToken) ?? _extractJwtUserId(refreshToken);
+
+      final isBioOwnerMismatch = prevBioUserId != null &&
+          newUserId != null &&
+          prevBioUserId != newUserId;
+      final isEmailChanged = prevSavedEmail != null &&
+          prevSavedEmail.isNotEmpty &&
+          prevSavedEmail.toLowerCase() != normalizedEmail.toLowerCase();
+      final isAccountChanged = isBioOwnerMismatch || isEmailChanged;
 
       // 이전 계정의 프로필 캐시 초기화
       await _tokenStorage.clearUserData();
@@ -42,9 +66,12 @@ class AuthService {
       await _tokenStorage.saveRefreshToken(refreshToken);
 
       // 생체 인증 사용 설정이 켜져 있고 계정이 동일한 경우 새 토큰으로 갱신하고,
-      // 꺼져 있거나 계정이 변경된 경우 이전 계정의 생체 토큰 잔존을 방지
+      // 꺼져 있거나 계정이 변경된 경우 이전 계정의 생체 설정/토큰을 완전 해제
       final isBioEnabled = await BiometricService.isBiometricEnabled();
-      if (isBioEnabled && !isAccountChanged) {
+      if (isAccountChanged) {
+        await BiometricService.setBiometricEnabled(false);
+        await _tokenStorage.clearBiometricRefreshToken();
+      } else if (isBioEnabled) {
         await _tokenStorage.saveBiometricRefreshToken(refreshToken);
       } else {
         await _tokenStorage.clearBiometricRefreshToken();

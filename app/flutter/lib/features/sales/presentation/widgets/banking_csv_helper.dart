@@ -46,20 +46,19 @@ class BankingCsvHelper {
 
         return [
           index.toString(),
-          _escapeCsv(p.bankName ?? ''),
-          // \t 삽입으로 엑셀 열람 시 긴 계좌번호의 지수(Exponential) 변환 방지
-          _escapeCsv('\t${p.accountNumber ?? ''}'),
-          _escapeCsv(p.accountHolder ?? ''),
+          escapeCsvCell(p.bankName ?? ''),
+          escapeCsvAccountNumber(p.accountNumber ?? ''),
+          escapeCsvCell(p.accountHolder ?? ''),
           p.netAmount.toString(),
           p.grossAmount.toString(),
           p.totalTax.toString(),
-          _escapeCsv(p.salesPersonName ?? ''),
-          _escapeCsv(p.teamName ?? ''),
-          _escapeCsv(p.dutyDisplay ?? ''),
-          _escapeCsv(p.payStatusDisplay ?? ''),
-          _escapeCsv(p.paidDate ?? ''),
-          _escapeCsv(periodTitle),
-          _escapeCsv(p.note ?? ''),
+          escapeCsvCell(p.salesPersonName ?? ''),
+          escapeCsvCell(p.teamName ?? ''),
+          escapeCsvCell(p.dutyDisplay ?? ''),
+          escapeCsvCell(p.payStatusDisplay ?? ''),
+          escapeCsvCell(p.paidDate ?? ''),
+          escapeCsvCell(periodTitle),
+          escapeCsvCell(p.note ?? ''),
         ];
       }).toList();
 
@@ -102,10 +101,30 @@ class BankingCsvHelper {
     }
   }
 
-  static String _escapeCsv(String value) {
-    if (value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r')) {
-      return '"${value.replaceAll('"', '""')}"';
+  static final RegExp _formulaInjectionPattern =
+      RegExp(r'^[\s\t\r]*[=+\-@]|^[\t\r]');
+
+  /// 스프레드시트 수식 인젝션(=, +, -, @, 선행 탭/CR) 방지를 위해 선행 어포스트로피(`'`) 부여
+  static String sanitizeCsvValue(String value) {
+    if (value.isNotEmpty && _formulaInjectionPattern.hasMatch(value)) {
+      return "'$value";
     }
-    return '"$value"';
+    return value;
+  }
+
+  static String _quoteCsv(String value) {
+    return '"${value.replaceAll('"', '""')}"';
+  }
+
+  /// 일반 CSV 셀 안전 이스케이프
+  static String escapeCsvCell(String value) {
+    return _quoteCsv(sanitizeCsvValue(value));
+  }
+
+  /// 계좌번호 전용 CSV 셀 이스케이프 (수식 인젝션 방어 + 지수 표기 방지를 위한 선행 탭 보존)
+  static String escapeCsvAccountNumber(String accountNumber) {
+    final sanitized = sanitizeCsvValue(accountNumber);
+    final value = sanitized.startsWith("'") ? sanitized : '\t$sanitized';
+    return _quoteCsv(value);
   }
 }

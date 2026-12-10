@@ -1,0 +1,319 @@
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:dio/dio.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile_ibs/core/api/api_client.dart';
+import 'package:mobile_ibs/core/constants/api_endpoints.dart';
+import 'package:mobile_ibs/core/storage/token_storage.dart';
+
+class _FakeTokenStorage implements TokenStorage {
+  String? accessToken;
+  String? refreshToken;
+  String? biometricRefreshToken;
+  String? savedEmail;
+  String? userData;
+
+  @override
+  Future<void> clearBiometricRefreshToken() async {
+    biometricRefreshToken = null;
+  }
+
+  @override
+  Future<void> clearSavedEmail() async {
+    savedEmail = null;
+  }
+
+  @override
+  Future<void> clearTokens({bool clearBiometric = false}) async {
+    accessToken = null;
+    refreshToken = null;
+    userData = null;
+    if (clearBiometric) biometricRefreshToken = null;
+  }
+
+  @override
+  Future<void> clearUserData() async {
+    userData = null;
+  }
+
+  @override
+  Future<String?> getAccessToken() async => accessToken;
+
+  @override
+  Future<String?> getBiometricRefreshToken() async => biometricRefreshToken;
+
+  @override
+  Future<String?> getRefreshToken() async => refreshToken;
+
+  @override
+  Future<String?> getSavedEmail() async => savedEmail;
+
+  @override
+  Future<String?> getUserData() async => userData;
+
+  @override
+  Future<void> saveAccessToken(String token) async {
+    accessToken = token;
+  }
+
+  @override
+  Future<void> saveBiometricRefreshToken(String token) async {
+    biometricRefreshToken = token;
+  }
+
+  @override
+  Future<void> saveRefreshToken(String token) async {
+    refreshToken = token;
+  }
+
+  @override
+  Future<void> saveSavedEmail(String email) async {
+    savedEmail = email;
+  }
+
+  @override
+  Future<void> saveUserData(String data) async {
+    userData = data;
+  }
+}
+
+typedef _AdapterHandler = Future<ResponseBody> Function(RequestOptions options);
+
+class _FakeHttpClientAdapter implements HttpClientAdapter {
+  final _AdapterHandler handler;
+
+  _FakeHttpClientAdapter(this.handler);
+
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? requestStream,
+    Future<void>? cancelFuture,
+  ) =>
+      handler(options);
+
+  @override
+  void close({bool force = false}) {}
+}
+
+void main() {
+  group('isExternalApiUrl', () {
+    test('treats relative and same-origin URLs as internal API URLs', () {
+      const base = 'https://ibs.dyibs.com';
+      expect(isExternalApiUrl('/api/v1/user/', base), isFalse);
+      expect(isExternalApiUrl('/media/docs/file.pdf', base), isFalse);
+      expect(isExternalApiUrl('https://ibs.dyibs.com/media/docs/file.pdf', base), isFalse);
+    });
+
+    test('treats external hosts and presigned URLs as external URLs', () {
+      const base = 'https://ibs.dyibs.com';
+      expect(isExternalApiUrl('https://s3.ap-northeast-2.amazonaws.com/bucket/doc.pdf', base), isTrue);
+      expect(
+        isExternalApiUrl('https://ibs.dyibs.com/minio/doc.pdf?X-Amz-Signature=abc', base),
+        isTrue,
+      );
+      expect(isExternalApiUrl('http://ibs.dyibs.com/media/docs/file.pdf', base), isTrue);
+    });
+  });
+
+  group('RetryInterceptor', () {
+    test('retries GET requests on timeout up to maxRetries', () async {
+      var calls = 0;
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        calls++;
+        if (calls < 3) {
+          throw DioException.connectionTimeout(
+            timeout: const Duration(seconds: 1),
+            requestOptions: options,
+          );
+        }
+        return ResponseBody.fromString(
+          jsonEncode({'ok': true}),
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        );
+      });
+      dio.interceptors.add(
+        RetryInterceptor(
+          dio: dio,
+          maxRetries: 2,
+          initialDelay: const Duration(milliseconds: 1),
+        ),
+      );
+
+      final res = await dio.get<Map<String, dynamic>>('/api/v1/test/');
+      expect(res.data?['ok'], isTrue);
+      expect(calls, 3);
+    });
+
+    test('does not retry non-idempotent POST/PATCH/DELETE or FormData requests', () async {
+      for (final method in ['POST', 'PATCH', 'DELETE']) {
+        var calls = 0;
+        final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+        dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+          calls++;
+          throw DioException.receiveTimeout(
+            timeout: const Duration(seconds: 1),
+            requestOptions: options,
+          );
+        });
+        dio.interceptors.add(
+          RetryInterceptor(
+            dio: dio,
+            maxRetries: 2,
+            initialDelay: const Duration(milliseconds: 1),
+          ),
+        );
+
+        await expectLater(
+          dio.request<dynamic>('/api/v1/test/', options: Options(method: method)),
+          throwsA(isA<DioException>()),
+        );
+        expect(calls, 1, reason: '$method should never be auto-retried');
+      }
+
+      var formDataCalls = 0;
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        formDataCalls++;
+        throw DioException.receiveTimeout(
+          timeout: const Duration(seconds: 1),
+          requestOptions: options,
+        );
+      });
+      dio.interceptors.add(
+        RetryInterceptor(
+          dio: dio,
+          maxRetries: 2,
+          initialDelay: const Duration(milliseconds: 1),
+        ),
+      );
+
+      await expectLater(
+        dio.post<dynamic>(
+          '/api/v1/upload/',
+          data: FormData.fromMap({'name': 'test'}),
+        ),
+        throwsA(isA<DioException>()),
+      );
+      expect(formDataCalls, 1);
+    });
+  });
+
+  group('AuthInterceptor', () {
+    test('keeps Authorization for same-host media downloads and strips for S3 URLs', () async {
+      final storage = _FakeTokenStorage()..accessToken = 'valid-jwt';
+      final recordedAuthHeaders = <String, String?>{};
+
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        recordedAuthHeaders[options.path] =
+            options.headers['Authorization']?.toString();
+        return ResponseBody.fromString('ok', 200);
+      });
+      dio.interceptors.add(AuthInterceptor(dio: dio, tokenStorage: storage));
+
+      await dio.get<String>('https://ibs.dyibs.com/media/person/id.pdf');
+      await dio.get<String>('https://s3.amazonaws.com/bucket/id.pdf?X-Amz-Signature=xyz');
+
+      expect(
+        recordedAuthHeaders['https://ibs.dyibs.com/media/person/id.pdf'],
+        'Bearer valid-jwt',
+      );
+      expect(
+        recordedAuthHeaders['https://s3.amazonaws.com/bucket/id.pdf?X-Amz-Signature=xyz'],
+        isNull,
+      );
+    });
+
+    test('fires onSessionExpired again after fresh login resets the guard', () async {
+      final storage = _FakeTokenStorage()..accessToken = 'expired-token-1';
+      var expiredCount = 0;
+
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        if (options.path.contains(ApiEndpoints.jwtCreate)) {
+          return ResponseBody.fromString(
+            jsonEncode({'access': 'token-2', 'refresh': ''}),
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['application/json'],
+            },
+          );
+        }
+        return ResponseBody.fromString(
+          jsonEncode({'detail': 'Token is invalid or expired'}),
+          401,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        );
+      });
+
+      final interceptor = AuthInterceptor(
+        dio: dio,
+        tokenStorage: storage,
+        onSessionExpired: () => expiredCount++,
+      );
+      dio.interceptors.add(interceptor);
+
+      // 1st expiry
+      await expectLater(
+        dio.get<dynamic>('/api/v1/user/1/'),
+        throwsA(isA<DioException>()),
+      );
+      expect(expiredCount, 1);
+
+      // Re-login request resets _isNotifyingSessionExpired
+      await dio.post<dynamic>(
+        ApiEndpoints.jwtCreate,
+        data: {'email': 'user@example.com', 'password': 'secret'},
+      );
+      await storage.saveAccessToken('expired-token-2');
+
+      // 2nd expiry must notify again
+      await expectLater(
+        dio.get<dynamic>('/api/v1/user/1/'),
+        throwsA(isA<DioException>()),
+      );
+      expect(expiredCount, 2);
+    });
+  });
+
+  group('extractDioDetailMessage', () {
+    test('returns fallback when response data is non-Map (HTML/List/null)', () {
+      final req = RequestOptions(path: '/api/v1/test/');
+      final htmlErr = DioException(
+        requestOptions: req,
+        response: Response(
+          requestOptions: req,
+          statusCode: 502,
+          data: '<html>Bad Gateway</html>',
+        ),
+      );
+      final listErr = DioException(
+        requestOptions: req,
+        response: Response(
+          requestOptions: req,
+          statusCode: 400,
+          data: ['오류 1'],
+        ),
+      );
+      final mapErr = DioException(
+        requestOptions: req,
+        response: Response(
+          requestOptions: req,
+          statusCode: 400,
+          data: {'detail': '권한이 없습니다.'},
+        ),
+      );
+
+      expect(extractDioDetailMessage(htmlErr, '기본 오류'), '기본 오류');
+      expect(extractDioDetailMessage(listErr, '기본 오류'), '기본 오류');
+      expect(extractDioDetailMessage(mapErr, '기본 오류'), '권한이 없습니다.');
+    });
+  });
+}

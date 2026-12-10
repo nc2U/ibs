@@ -258,10 +258,9 @@ class _OfficialLetterDetailScreenState
         ),
         data: (letter) {
           final isDispatched = letter.dispatchedAt != null;
-          final hasWritePerm = ref.can(Perm.docsUpdate, global: true) ||
-              ref.can(Perm.docsCreate, global: true);
+          final canCreateDoc = ref.can(Perm.docsCreate, global: true);
           final canSubmit = !isDispatched &&
-              hasWritePerm &&
+              canCreateDoc &&
               (letter.approvalStatus == 'none' ||
                   letter.approvalStatus == 'rejected');
 

@@ -27,7 +27,6 @@ class _DelegationSettingsScreenState extends ConsumerState<DelegationSettingsScr
     DateTime endDate = editItem != null
         ? DateTime.tryParse(editItem.endDate) ?? DateTime.now().add(const Duration(days: 7))
         : DateTime.now().add(const Duration(days: 7));
-    final reasonController = TextEditingController(text: editItem?.reason ?? '');
     bool isActive = editItem?.isActive ?? true;
 
     // 직원/사용자 목록 로드
@@ -71,6 +70,7 @@ class _DelegationSettingsScreenState extends ConsumerState<DelegationSettingsScr
 
     if (!mounted) return;
 
+    final reasonController = TextEditingController(text: editItem?.reason ?? '');
     try {
       await showModalBottomSheet(
       context: context,

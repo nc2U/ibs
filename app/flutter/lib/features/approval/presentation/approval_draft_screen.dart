@@ -1118,12 +1118,17 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
   }
 
   Future<void> _handleSave({required bool isDirectSubmit}) async {
-    if (_selectedAssignment == null) {
+    final assignments =
+        ref.read(myAssignmentsProvider).valueOrNull ?? const <StaffAssignmentItemModel>[];
+    final currentAssignment =
+        _selectedAssignment ?? _resolveEffectiveAssignment(assignments);
+    if (currentAssignment == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('기안자의 소속 보직 정보가 없어 문서를 기안할 수 없습니다.')),
       );
       return;
     }
+    _selectedAssignment ??= currentAssignment;
     if (!_formKey.currentState!.validate()) return;
     if (_selectedDocType == null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1140,7 +1145,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
       final payload = <String, dynamic>{
         'title': _titleController.text.trim(),
         'doc_type': _selectedDocType!.id,
-        'drafter_assignment': _selectedAssignment!.id,
+        'drafter_assignment': currentAssignment.id,
         'security_level': _securityLevel,
         'observer_ids': _selectedObservers.map((u) => u.pk).toList(),
         'content': content,
@@ -1162,6 +1167,21 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
         _savedDocId = doc.id;
         if (mounted) {
           ref.invalidate(draftedApprovalsProvider);
+        }
+      }
+
+      // 파일 업로드 성공 직후 대기 파일 목록을 비워 상신 실패 후 재시도 시 중복 첨부 방지
+      if (_attachedFiles.isNotEmpty || doc.attachments != null) {
+        if (mounted) {
+          setState(() {
+            _attachedFiles.clear();
+            if (doc.attachments != null) {
+              _existingAttachments =
+                  List<ApprovalAttachmentModel>.from(doc.attachments!);
+            }
+          });
+        } else {
+          _attachedFiles.clear();
         }
       }
 
@@ -1206,10 +1226,41 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
     }
   }
 
+  bool _scheduledAssignmentSync = false;
+
+  StaffAssignmentItemModel? _resolveEffectiveAssignment(
+    List<StaffAssignmentItemModel> assignments,
+  ) {
+    if (_selectedAssignment != null) return _selectedAssignment;
+    if (assignments.isEmpty) return null;
+    if (widget.editDoc?.drafterAssignment != null) {
+      final matched = assignments
+          .where((a) => a.id == widget.editDoc!.drafterAssignment)
+          .firstOrNull;
+      if (matched != null) return matched;
+    }
+    return assignments.where((a) => a.isPrimary).firstOrNull ?? assignments.first;
+  }
+
   @override
   Widget build(BuildContext context) {
     final assignmentsAsync = ref.watch(myAssignmentsProvider);
-    final hasValidAssignment = _selectedAssignment != null;
+    final assignments = assignmentsAsync.valueOrNull ?? const <StaffAssignmentItemModel>[];
+    final effectiveAssignment = _resolveEffectiveAssignment(assignments);
+    final hasValidAssignment = effectiveAssignment != null;
+
+    if (_selectedAssignment == null &&
+        effectiveAssignment != null &&
+        !_scheduledAssignmentSync) {
+      _scheduledAssignmentSync = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _scheduledAssignmentSync = false;
+        if (mounted && _selectedAssignment == null) {
+          setState(() => _selectedAssignment = effectiveAssignment);
+          _updateRoutePreview();
+        }
+      });
+    }
 
     return Scaffold(
       backgroundColor: context.colors.bgPrimary,
@@ -1320,14 +1371,8 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
   }
 
   Widget _buildForm(BuildContext context, List<StaffAssignmentItemModel> assignments) {
-    if (_selectedAssignment == null && assignments.isNotEmpty) {
-      if (widget.editDoc?.drafterAssignment != null) {
-        _selectedAssignment = assignments.where((a) => a.id == widget.editDoc!.drafterAssignment).firstOrNull;
-      }
-      _selectedAssignment ??= assignments.where((a) => a.isPrimary).firstOrNull ?? assignments.first;
-    }
-
-    final docTypesAsync = ref.watch(forDraftDocTypesProvider(_selectedAssignment?.id));
+    final currentAssignment = _resolveEffectiveAssignment(assignments);
+    final docTypesAsync = ref.watch(forDraftDocTypesProvider(currentAssignment?.id));
     final normKey = _selectedDocType?.formTemplateKey.toUpperCase();
 
     return Form(
@@ -1343,8 +1388,8 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               title: '기안자 정보',
               icon: Icons.person_pin_circle_outlined,
               child: DropdownButtonFormField<StaffAssignmentItemModel>(
-                key: ValueKey('assignment_${_selectedAssignment?.id}'),
-                initialValue: _selectedAssignment,
+                key: ValueKey('assignment_${currentAssignment?.id}'),
+                initialValue: currentAssignment,
                 decoration: _inputDecoration(context, '기안 보직'),
                 items: assignments.map((a) {
                   final primary = a.isPrimary ? '[주]' : '[겸]';

@@ -17,11 +17,13 @@ class NotificationListNotifier
   }
 
   Future<void> fetchNotifications() async {
+    if (!mounted) return;
     try {
       if (state.valueOrNull == null) {
         state = const AsyncValue.loading();
       }
       final response = await _dio.get('/api/v1/notification/');
+      if (!mounted) return;
       final data = response.data;
       List<dynamic> rawList = [];
       if (data is List) {
@@ -32,8 +34,10 @@ class NotificationListNotifier
       final items = rawList
           .map((e) => NotificationModel.fromJson(e as Map<String, dynamic>))
           .toList();
+      if (!mounted) return;
       state = AsyncValue.data(items);
     } catch (e, st) {
+      if (!mounted) return;
       if (state.valueOrNull == null) {
         state = AsyncValue.error(e, st);
       }
@@ -43,6 +47,7 @@ class NotificationListNotifier
   Future<void> markAsRead(int notificationId) async {
     try {
       await _dio.post('/api/v1/notification/$notificationId/read/');
+      if (!mounted) return;
       state.whenData((list) {
         state = AsyncValue.data(
           list.map((n) {
@@ -59,6 +64,7 @@ class NotificationListNotifier
   Future<void> markAllAsRead() async {
     try {
       await _dio.post('/api/v1/notification/read-all/');
+      if (!mounted) return;
       state.whenData((list) {
         state = AsyncValue.data(
           list.map((n) => n.copyWith(isRead: true)).toList(),
@@ -74,6 +80,7 @@ class NotificationListNotifier
         'target_type': targetType,
         'target_id': targetId,
       });
+      if (!mounted) return;
       state.whenData((list) {
         state = AsyncValue.data(
           list.map((n) {

@@ -173,11 +173,30 @@ class _SalesScreenState extends ConsumerState<SalesScreen> {
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
     final projectSlug = selectedProject?.slug;
 
-    final canPerformance = ref.can(Perm.salesRead, projectSlug: projectSlug);
-    final canSettlement = ref.can(Perm.salesSettle, projectSlug: projectSlug);
-    final canPayout = ref.can(Perm.salesPayout, projectSlug: projectSlug);
-    final canOrganization = ref.can(Perm.salesManage, projectSlug: projectSlug);
-    final canPolicy = ref.can(Perm.salesPolicy, projectSlug: projectSlug);
+    final canPerformance = ref.canAny([
+      Perm.salesRead,
+      Perm.salesManage,
+      Perm.salesSettle,
+    ], projectSlug: projectSlug);
+    final canSettlement = ref.canAny([
+      Perm.salesRead,
+      Perm.salesSettle,
+      Perm.salesPayout,
+    ], projectSlug: projectSlug);
+    final canPayout = ref.canAny([
+      Perm.salesRead,
+      Perm.salesSettle,
+      Perm.salesPayout,
+    ], projectSlug: projectSlug);
+    final canOrganization = ref.canAny([
+      Perm.salesRead,
+      Perm.salesManage,
+    ], projectSlug: projectSlug);
+    final canPolicy = ref.canAny([
+      Perm.salesRead,
+      Perm.salesPolicy,
+      Perm.salesManage,
+    ], projectSlug: projectSlug);
 
     final availableTabs = <SalesSubTab>[];
     if (canPerformance) availableTabs.add(SalesSubTab.performance);

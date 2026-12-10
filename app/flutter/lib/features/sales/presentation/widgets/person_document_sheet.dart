@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -68,6 +69,22 @@ class _PersonDocumentSheetState extends ConsumerState<PersonDocumentSheet> {
   int? _downloadingDocId;
   int? _sharingDocId;
   int? _verifyingDocId;
+  final Set<String> _downloadedTempPaths = {};
+
+  @override
+  void dispose() {
+    if (!kIsWeb) {
+      for (final path in _downloadedTempPaths) {
+        try {
+          final file = File(path);
+          if (file.existsSync()) {
+            file.deleteSync();
+          }
+        } catch (_) {}
+      }
+    }
+    super.dispose();
+  }
 
   /// 서류 종류 한글 라벨
   String _getDocTypeLabel(String docType, String? docTypeDisplay) {
@@ -149,6 +166,7 @@ class _PersonDocumentSheetState extends ConsumerState<PersonDocumentSheet> {
       fileUrl = '$appBaseUrl$fileUrl';
     }
     await dio.download(fileUrl, savePath);
+    _downloadedTempPaths.add(savePath);
     return savePath;
   }
 

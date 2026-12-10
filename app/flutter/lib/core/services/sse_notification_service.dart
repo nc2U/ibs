@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -15,21 +16,43 @@ class SseNotificationService {
   final Dio _dio;
   final Ref _ref;
   CancelToken? _cancelToken;
+  Completer<void>? _backoffCompleter;
   bool _isRunning = false;
   bool _isDisposed = false;
+  int _generation = 0;
 
   SseNotificationService(this._dio, this._ref);
+
+  void _log(String message) {
+    if (kDebugMode) {
+      debugPrint(message);
+    }
+  }
+
+  bool _isActive(int gen, CancelToken? localToken) {
+    return _isRunning &&
+        !_isDisposed &&
+        gen == _generation &&
+        !(localToken?.isCancelled ?? false);
+  }
 
   void start() {
     if (_isRunning || _isDisposed) return;
     _isRunning = true;
-    _listenStream();
+    final gen = ++_generation;
+    unawaited(_listenStream(gen));
   }
 
   void stop() {
     _isRunning = false;
+    _generation++;
     _cancelToken?.cancel('SSE Service stopped');
     _cancelToken = null;
+    final completer = _backoffCompleter;
+    _backoffCompleter = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
   }
 
   void dispose() {
@@ -37,19 +60,24 @@ class SseNotificationService {
     stop();
   }
 
-  Future<void> _listenStream() async {
-    while (_isRunning && !_isDisposed) {
+  Future<void> _listenStream(int gen) async {
+    int reconnectAttempts = 0;
+
+    while (_isRunning && !_isDisposed && gen == _generation) {
       if (!_ref.read(isAuthenticatedProvider)) {
         _isRunning = false;
         break;
       }
+
+      final localToken = CancelToken();
+      _cancelToken = localToken;
+
       try {
-        _cancelToken = CancelToken();
-        debugPrint('📡 [SSE] 실시간 알림 스트림 연결 시도...');
+        _log('📡 [SSE] 실시간 알림 스트림 연결 시도...');
 
         final response = await _dio.get<ResponseBody>(
           '/api/v1/notifications/stream/',
-          cancelToken: _cancelToken,
+          cancelToken: localToken,
           options: Options(
             responseType: ResponseType.stream,
             headers: {
@@ -60,80 +88,113 @@ class SseNotificationService {
           ),
         );
 
+        if (!_isActive(gen, localToken)) break;
         if (response.data == null) {
           throw Exception('SSE response stream is null');
         }
 
-        debugPrint('✅ [SSE] 실시간 알림 스트림 연결 성공');
+        _log('✅ [SSE] 실시간 알림 스트림 연결 성공');
+        reconnectAttempts = 0;
 
-        String buffer = '';
-        await for (final chunk in response.data!.stream) {
-          if (!_isRunning || _isDisposed) break;
+        final eventLines = <String>[];
+        final lineStream = response.data!.stream
+            .cast<List<int>>()
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter());
 
-          final text = utf8.decode(chunk, allowMalformed: true);
-          buffer += text;
-
-          // SSE 이벤트 블록은 더블 개행(\n\n)으로 구분됨
-          while (buffer.contains('\n\n')) {
-            final splitIdx = buffer.indexOf('\n\n');
-            final eventBlock = buffer.substring(0, splitIdx).trim();
-            buffer = buffer.substring(splitIdx + 2);
-
-            if (eventBlock.isNotEmpty) {
-              _processSseEvent(eventBlock);
+        await for (final line in lineStream) {
+          if (!_isActive(gen, localToken)) break;
+          if (line.isEmpty) {
+            if (eventLines.isNotEmpty) {
+              _processSseEvent(eventLines, gen);
+              eventLines.clear();
             }
+          } else {
+            eventLines.add(line);
           }
         }
+        if (eventLines.isNotEmpty && _isActive(gen, localToken)) {
+          _processSseEvent(eventLines, gen);
+        }
       } on DioException catch (e) {
-        if (_cancelToken?.isCancelled ?? false) {
-          debugPrint('📡 [SSE] 스트림이 정상적으로 취소됨');
+        if (localToken.isCancelled || _isDisposed || gen != _generation) {
+          _log('📡 [SSE] 스트림이 정상적으로 취소됨');
           break;
         }
         final code = e.response?.statusCode;
         // 토큰 갱신 이후에도 인증 거부(401/403)라면 무한 루프 방지
         if (code == 401 || code == 403 || !_ref.read(isAuthenticatedProvider)) {
-          debugPrint('🛑 [SSE] 인증 만료/거부로 스트림 종료 (status=$code)');
+          _log('🛑 [SSE] 인증 만료/거부로 스트림 종료 (status=$code)');
           _isRunning = false;
           break;
         }
-        debugPrint('⚠️ [SSE] 스트림 연결 끊김 / 오류 ($e), 3초 후 재연결...');
+        _log('⚠️ [SSE] 스트림 연결 끊김 / 오류 ($e), 재연결 대기...');
       } catch (e) {
-        if (_cancelToken?.isCancelled ?? false) {
-          debugPrint('📡 [SSE] 스트림이 정상적으로 취소됨');
+        if (localToken.isCancelled || _isDisposed || gen != _generation) {
+          _log('📡 [SSE] 스트림이 정상적으로 취소됨');
           break;
         }
-        debugPrint('⚠️ [SSE] 스트림 연결 끊김 / 오류 ($e), 3초 후 재연결...');
+        if (!_ref.read(isAuthenticatedProvider)) {
+          _isRunning = false;
+          break;
+        }
+        _log('⚠️ [SSE] 스트림 연결 끊김 / 오류 ($e), 재연결 대기...');
       }
 
-      if (_isRunning && !_isDisposed && _ref.read(isAuthenticatedProvider)) {
-        await Future.delayed(const Duration(seconds: 3));
+      if (_isRunning &&
+          !_isDisposed &&
+          gen == _generation &&
+          _ref.read(isAuthenticatedProvider)) {
+        final delaySeconds = min(30, 3 * (1 << min(reconnectAttempts, 4)));
+        reconnectAttempts++;
+        final completer = Completer<void>();
+        _backoffCompleter = completer;
+        final timer = Timer(Duration(seconds: delaySeconds), () {
+          if (!completer.isCompleted) completer.complete();
+        });
+        await completer.future;
+        timer.cancel();
+        if (identical(_backoffCompleter, completer)) {
+          _backoffCompleter = null;
+        }
       } else {
         break;
       }
     }
   }
 
-  void _processSseEvent(String block) {
+  void _processSseEvent(List<String> lines, int gen) {
+    if (_isDisposed || gen != _generation) return;
     try {
-      final lines = block.split('\n');
       String? eventType;
-      String? dataStr;
+      final dataLines = <String>[];
 
       for (final line in lines) {
+        if (line.startsWith(':')) continue;
         if (line.startsWith('event:')) {
           eventType = line.substring(6).trim();
         } else if (line.startsWith('data:')) {
-          dataStr = line.substring(5).trim();
+          dataLines.add(line.substring(5).trimLeft());
         }
       }
 
-      if (eventType == 'notification' || (dataStr != null && dataStr.isNotEmpty && eventType != 'connected')) {
-        debugPrint('🔔 [SSE] 실시간 알림 수신: $dataStr');
+      final dataStr = dataLines.isNotEmpty ? dataLines.join('\n').trim() : null;
+
+      if (eventType == 'notification' ||
+          (dataStr != null && dataStr.isNotEmpty && eventType != 'connected')) {
+        _log('🔔 [SSE] 실시간 알림 수신: $dataStr');
 
         // 채팅(chat) 관련 SSE 이벤트는 알림 센터 갱신에서 제외
-        if (dataStr != null && dataStr.contains('"category":"chat"')) {
-          return;
+        if (dataStr != null && dataStr.isNotEmpty) {
+          try {
+            final decoded = jsonDecode(dataStr);
+            if (decoded is Map && decoded['category'] == 'chat') {
+              return;
+            }
+          } catch (_) {}
         }
+
+        if (_isDisposed || gen != _generation) return;
 
         // 1. 알림 목록 및 미확인 배지 즉시 갱신
         _ref.read(notificationListProvider.notifier).fetchNotifications();
@@ -145,7 +206,7 @@ class SseNotificationService {
         _ref.invalidate(allApprovalsProvider);
       }
     } catch (e) {
-      debugPrint('⚠️ [SSE] 이벤트 처리 오류: $e');
+      _log('⚠️ [SSE] 이벤트 처리 오류: $e');
     }
   }
 }

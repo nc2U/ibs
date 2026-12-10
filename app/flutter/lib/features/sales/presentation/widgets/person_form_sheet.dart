@@ -72,6 +72,7 @@ class _PersonFormSheetState extends ConsumerState<PersonFormSheet> {
   DateTime? _joinDate;
   DateTime? _quitDate;
   bool _isSubmitting = false;
+  bool _obscureIdNumber = true;
 
   @override
   void initState() {
@@ -559,12 +560,27 @@ class _PersonFormSheetState extends ConsumerState<PersonFormSheet> {
                     TextFormField(
                       controller: _idNumberController,
                       keyboardType: TextInputType.number,
+                      obscureText: _obscureIdNumber,
+                      enableSuggestions: false,
+                      autocorrect: false,
                       decoration: InputDecoration(
                         hintText: '예: 900101-1234567 (선택)',
                         contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                         border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(6),
                           borderSide: BorderSide(color: context.colors.border),
+                        ),
+                        suffixIcon: IconButton(
+                          tooltip: _obscureIdNumber ? '주민등록번호 표시' : '주민등록번호 숨기기',
+                          icon: Icon(
+                            _obscureIdNumber
+                                ? Icons.visibility_outlined
+                                : Icons.visibility_off_outlined,
+                            size: 18,
+                          ),
+                          onPressed: () {
+                            setState(() => _obscureIdNumber = !_obscureIdNumber);
+                          },
                         ),
                       ),
                       style: const TextStyle(fontSize: 12.5),

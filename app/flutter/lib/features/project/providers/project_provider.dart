@@ -63,6 +63,7 @@ List<ProjectModel> toFlattenedTree(List<ProjectModel> projects) {
 // ── 프로젝트 전체 목록 프로바이더 (트리 평탄화 정렬 적용) ─────────────────────────
 final projectListProvider = FutureProvider<List<ProjectModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return [];
   final raw = await ref.watch(projectRepositoryProvider).fetchProjects();
   return toFlattenedTree(raw);
 });
@@ -78,6 +79,7 @@ final activeWorkspaceListProvider = FutureProvider<List<ProjectModel>>((ref) asy
 // ── 내 워크스페이스 목록 프로바이더 (/api/v1/issue-project/my_projects/) ─────────────
 final myProjectsProvider = FutureProvider<List<ProjectModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return [];
   final raw = await ref.watch(projectRepositoryProvider).fetchMyProjects();
   return toFlattenedTree(raw);
 });
@@ -169,6 +171,7 @@ final realEstateProjectsProvider = FutureProvider<List<ProjectModel>>((ref) asyn
 /// 🏢 현재 선택된 부동산 개발 프로젝트의 상세 개요 및 설정 정보 프로바이더
 final realEstateProjectDetailProvider = FutureProvider<RealEstateProjectDetailModel?>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return null;
   final selected = ref.watch(selectedRealEstateProjectProvider);
   if (selected == null) return null;
   final repo = ref.watch(projectRepositoryProvider);

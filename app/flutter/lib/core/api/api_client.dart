@@ -6,13 +6,35 @@ import '../services/biometric_service.dart';
 import '../storage/token_storage.dart';
 import '../constants/api_endpoints.dart';
 
-// ─── 재시도 대상 DioException 유형 ───────────────────────────────────────────
+// ─── 재시도 대상 DioException 유형 및 멱등 메서드 ────────────────────────────
 const _retryableTypes = {
   DioExceptionType.connectionError,
   DioExceptionType.connectionTimeout,
   DioExceptionType.receiveTimeout,
   DioExceptionType.sendTimeout,
 };
+
+const _retryableMethods = {'GET', 'HEAD', 'OPTIONS'};
+
+/// 요청 경로가 API 베이스 URL 과 다른 외부 스토리지(S3/MinIO Presigned URL 등)인지 판별
+bool isExternalApiUrl(String path, String baseUrl) {
+  if (!path.startsWith('http://') && !path.startsWith('https://')) {
+    return false;
+  }
+  final reqUri = Uri.tryParse(path);
+  final baseUri = Uri.tryParse(baseUrl);
+  if (reqUri == null || baseUri == null || reqUri.host.isEmpty || baseUri.host.isEmpty) {
+    return true;
+  }
+  // 동일 도메인 리버스 프록시 뒤 Presigned URL 에도 Authorization 헤더 삽입 금지
+  if (reqUri.queryParameters.containsKey('X-Amz-Signature') ||
+      reqUri.queryParameters.containsKey('Signature')) {
+    return true;
+  }
+  return reqUri.scheme.toLowerCase() != baseUri.scheme.toLowerCase() ||
+      reqUri.host.toLowerCase() != baseUri.host.toLowerCase() ||
+      reqUri.port != baseUri.port;
+}
 
 /// 개발/운영 환경별 Base URL
 /// - CI/CD 빌드 시 `--dart-define=BASE_URL=https://...` 옵션으로 동적 주입 최우선 적용
@@ -95,11 +117,13 @@ class RetryInterceptor extends Interceptor {
     final options = err.requestOptions;
     final retryCount = (options.extra['_retryCount'] as int?) ?? 0;
 
-    final shouldRetry = _retryableTypes.contains(err.type) &&
+    final isIdempotent = _retryableMethods.contains(options.method.toUpperCase());
+    final shouldRetry = isIdempotent &&
+        options.data is! FormData &&
+        _retryableTypes.contains(err.type) &&
         retryCount < maxRetries &&
         // S3 Presigned URL 등 외부 URL은 재시도하지 않음
-        !options.path.startsWith('http://') &&
-        !options.path.startsWith('https://');
+        !isExternalApiUrl(options.path, dio.options.baseUrl);
 
     if (!shouldRetry) {
       return handler.next(err);
@@ -151,16 +175,26 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
     );
   }
 
+  /// 재로그인 시 세션 만료 알림 1회 가드 초기화
+  void resetSessionExpiredFlag() {
+    _isNotifyingSessionExpired = false;
+  }
+
   @override
   Future<void> onRequest(
     RequestOptions options,
     RequestInterceptorHandler handler,
   ) async {
+    // 새 로그인 요청 시 세션 만료 알림 플래그 초기화
+    if (options.path.contains(ApiEndpoints.jwtCreate)) {
+      _isNotifyingSessionExpired = false;
+    }
+
     // 로그인 및 토큰 갱신 요청 및 외부 스토리지(S3 등) Presigned URL에는 Authorization 헤더를 붙이지 않음
     final isAuthEndpoint = options.path.contains(ApiEndpoints.jwtCreate) ||
         options.path.contains(ApiEndpoints.jwtRefresh);
 
-    final isExternalStorageUrl = options.path.startsWith('http://') || options.path.startsWith('https://');
+    final isExternalStorageUrl = isExternalApiUrl(options.path, dio.options.baseUrl);
 
     if (isExternalStorageUrl) {
       // S3 Presigned URL 서명 불일치(403 SignatureDoesNotMatch) 및 복수 인증 오류(400) 방지
@@ -283,9 +317,11 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
 
     try {
       // 인터셉터 없는 별도 Dio 인스턴스로 refresh 요청 (무한루프 방지 및 타임아웃 10초 설정)
+      final effectiveBaseUrl =
+          dio.options.baseUrl.isNotEmpty ? dio.options.baseUrl : _baseUrl;
       final refreshDio = Dio(
         BaseOptions(
-          baseUrl: _baseUrl,
+          baseUrl: effectiveBaseUrl,
           connectTimeout: const Duration(seconds: 10),
           receiveTimeout: const Duration(seconds: 10),
         ),
@@ -355,4 +391,13 @@ String getDioErrorMessage(Object error) {
     }
   }
   return error.toString();
+}
+
+/// DioException 응답 본문이 Map 인 경우에만 `detail` 메시지를 안전하게 추출
+String extractDioDetailMessage(DioException e, String fallback) {
+  final data = e.response?.data;
+  if (data is Map && data['detail'] != null) {
+    return data['detail'].toString();
+  }
+  return fallback;
 }

@@ -214,7 +214,7 @@ class ProjectTransactionsNotifier
         page: 1,
         limit: 10,
       );
-      if (gen != _generation) return;
+      if (!mounted || gen != _generation) return;
 
       state = state.copyWith(
         isLoading: false,
@@ -223,7 +223,7 @@ class ProjectTransactionsNotifier
         hasMore: pageResult.hasMore,
       );
     } catch (e) {
-      if (gen != _generation) return;
+      if (!mounted || gen != _generation) return;
       state = state.copyWith(isLoading: false, error: e.toString());
     }
   }
@@ -256,7 +256,7 @@ class ProjectTransactionsNotifier
         page: nextPage,
         limit: 10,
       );
-      if (gen != _generation) return;
+      if (!mounted || gen != _generation) return;
 
       state = state.copyWith(
         isFetchingNextPage: false,
@@ -265,7 +265,7 @@ class ProjectTransactionsNotifier
         hasMore: pageResult.hasMore,
       );
     } catch (e) {
-      if (gen != _generation) return;
+      if (!mounted || gen != _generation) return;
       state = state.copyWith(isFetchingNextPage: false, loadMoreFailed: true);
     }
   }
@@ -297,11 +297,12 @@ class ProjectTransactionsNotifier
           page: p,
           limit: 10,
         );
+        if (!mounted || gen != _generation) return;
         items.addAll(r.items);
         hasMore = r.hasMore;
         if (!hasMore) break;
       }
-      if (gen != _generation) return;
+      if (!mounted || gen != _generation) return;
       state = state.copyWith(
           items: items, isFetchingNextPage: false, hasMore: hasMore);
     } catch (_) {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart';
@@ -37,7 +38,9 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   if (Firebase.apps.isEmpty) {
     await Firebase.initializeApp();
   }
-  debugPrint('🌙 [FCM Background] 알림 수신: ${message.messageId} / ${message.notification?.title}');
+  if (kDebugMode) {
+    debugPrint('🌙 [FCM Background] 알림 수신: ${message.messageId} / ${message.notification?.title}');
+  }
 
   final badgeStr = message.data['badge'] ?? message.notification?.android?.count;
   if (badgeStr != null) {
@@ -59,6 +62,15 @@ class FcmService {
   static const _pushPromptShownKey = 'PUSH_NOTIFICATION_PROMPT_SHOWN';
   static bool _isInitialized = false;
   static bool _listenersRegistered = false;
+  static StreamSubscription<String>? _tokenRefreshSub;
+  static StreamSubscription<RemoteMessage>? _onMessageSub;
+  static StreamSubscription<RemoteMessage>? _onMessageOpenedAppSub;
+
+  static void _log(String message) {
+    if (kDebugMode) {
+      debugPrint(message);
+    }
+  }
 
   /// 로그아웃 시 서버 측 기기 토큰 비활성화 및 로컬 알림 상태 리셋
   static Future<void> deactivateTokenOnLogout(Dio dio) async {
@@ -73,7 +85,7 @@ class FcmService {
         }
       }
     } catch (e) {
-      debugPrint('⚠️ [FCM] 로그아웃 토큰 비활성화 건너뜀: $e');
+      _log('⚠️ [FCM] 로그아웃 토큰 비활성화 건너뜀: $e');
     } finally {
       await resetLocalStateOnLogout();
     }
@@ -82,6 +94,18 @@ class FcmService {
   /// 네트워크 요청 없이 로컬 푸시/뱃지 상태만 초기화 (세션 만료 등)
   static Future<void> resetLocalStateOnLogout() async {
     _isInitialized = false;
+    _listenersRegistered = false;
+    await _tokenRefreshSub?.cancel();
+    _tokenRefreshSub = null;
+    await _onMessageSub?.cancel();
+    _onMessageSub = null;
+    await _onMessageOpenedAppSub?.cancel();
+    _onMessageOpenedAppSub = null;
+    if (!kIsWeb) {
+      try {
+        await kLocalNotificationsPlugin.cancelAll();
+      } catch (_) {}
+    }
     await AppBadgeService.removeBadge();
   }
 
@@ -106,7 +130,7 @@ class FcmService {
         }
       }
     } catch (e) {
-      debugPrint('⚠️ [FCM] 앱 설정 열기 실패: $e');
+      _log('⚠️ [FCM] 앱 설정 열기 실패: $e');
     }
   }
 
@@ -162,7 +186,7 @@ class FcmService {
             return false;
           }
         } catch (e) {
-          debugPrint('⚠️ [FCM setPushEnabled] 권한 요청 예외 무시: $e');
+          _log('⚠️ [FCM setPushEnabled] 권한 요청 예외 무시: $e');
         }
 
         // 3. 권한 허용 확인 후 로컬 저장소에 활성 상태 기록
@@ -172,11 +196,11 @@ class FcmService {
         try {
           String? fcmToken = await _messaging.getToken();
           if (fcmToken != null && fcmToken.isNotEmpty) {
-            debugPrint('🔑 [FCM setPushEnabled] FCM Token: $fcmToken');
+            _log('🔑 [FCM setPushEnabled] FCM Token: $fcmToken');
             await _registerTokenToServer(dio, fcmToken, isActive: true);
           }
         } catch (e) {
-          debugPrint('⚠️ [FCM setPushEnabled] FCM Token 등록 건너뜀 (로컬 알림 모드): $e');
+          _log('⚠️ [FCM setPushEnabled] FCM Token 등록 건너뜀 (로컬 알림 모드): $e');
         }
 
         // 5. 백그라운드 리스너 초기화
@@ -184,7 +208,7 @@ class FcmService {
           _isInitialized = false;
           await initialize(dio);
         } catch (e) {
-          debugPrint('⚠️ [FCM setPushEnabled] initialize 오류 무시: $e');
+          _log('⚠️ [FCM setPushEnabled] initialize 오류 무시: $e');
         }
 
         return true;
@@ -197,12 +221,12 @@ class FcmService {
             await _registerTokenToServer(dio, fcmToken, isActive: false);
           }
         } catch (e) {
-          debugPrint('⚠️ [FCM] 토큰 비활성화 실패: $e');
+          _log('⚠️ [FCM] 토큰 비활성화 실패: $e');
         }
         return true;
       }
     } catch (e) {
-      debugPrint('❌ [FCM setPushEnabled] 오류 발생: $e');
+      _log('❌ [FCM setPushEnabled] 오류 발생: $e');
       return true; // 사용자 UI 스위치는 켜진 상태 유지
     }
   }
@@ -229,7 +253,7 @@ class FcmService {
       await kLocalNotificationsPlugin.initialize(
         initSettings,
         onDidReceiveNotificationResponse: (response) {
-          debugPrint('👆 [LocalNotification] 알림 탭: ${response.payload}');
+          _log('👆 [LocalNotification] 알림 탭: ${response.payload}');
           if (response.payload != null && response.payload!.isNotEmpty) {
             try {
               final dynamic decoded = jsonDecode(response.payload!);
@@ -237,7 +261,7 @@ class FcmService {
                 handleNotificationNavigation(decoded);
               }
             } catch (e) {
-              debugPrint('⚠️ [LocalNotification] payload 파싱 오류: $e');
+              _log('⚠️ [LocalNotification] payload 파싱 오류: $e');
             }
           }
         },
@@ -249,13 +273,13 @@ class FcmService {
               AndroidFlutterLocalNotificationsPlugin>();
       if (androidImplementation != null) {
         await androidImplementation.createNotificationChannel(kAndroidNotificationChannel);
-        debugPrint('📢 [FCM] Android Notification Channel 등록 완료 ($kHighImportanceChannelId)');
+        _log('📢 [FCM] Android Notification Channel 등록 완료 ($kHighImportanceChannelId)');
       }
 
       // 3. 사용자 설정 확인
       final enabled = await isPushEnabled();
       if (!enabled) {
-        debugPrint('ℹ️ [FCM] 사용자가 푸시 알림을 비활성화했거나 아직 켜지 않았습니다.');
+        _log('ℹ️ [FCM] 사용자가 푸시 알림을 비활성화했거나 아직 켜지 않았습니다.');
         _isInitialized = true;
         return;
       }
@@ -273,7 +297,7 @@ class FcmService {
 
       if (settings.authorizationStatus == AuthorizationStatus.authorized ||
           settings.authorizationStatus == AuthorizationStatus.provisional) {
-        debugPrint('🔔 [FCM] 푸시 알림 권한 승인됨: ${settings.authorizationStatus}');
+        _log('🔔 [FCM] 푸시 알림 권한 승인됨: ${settings.authorizationStatus}');
 
         // 4. APNs 토큰 대기 (iOS인 경우)
         if (!kIsWeb && Platform.isIOS) {
@@ -286,34 +310,37 @@ class FcmService {
               retryCount++;
             }
           }
-          debugPrint('🍎 [FCM] APNs Token: $apnsToken (retries: $retryCount)');
+          _log('🍎 [FCM] APNs Token: $apnsToken (retries: $retryCount)');
         }
 
         // 5. 기기 고유 FCM 토큰 발급
         try {
           String? fcmToken = await _messaging.getToken();
           if (fcmToken != null && fcmToken.isNotEmpty) {
-            debugPrint('🔑 [FCM] Device Token: $fcmToken');
+            _log('🔑 [FCM] Device Token: $fcmToken');
             await _registerTokenToServer(dio, fcmToken);
           } else {
-            debugPrint('⚠️ [FCM] FCM Token 발급 실패 (null 또는 empty)');
+            _log('⚠️ [FCM] FCM Token 발급 실패 (null 또는 empty)');
           }
         } catch (e) {
-          debugPrint('⚠️ [FCM] FCM Token 발급 예외: $e');
+          _log('⚠️ [FCM] FCM Token 발급 예외: $e');
         }
 
         // 6. 토큰 갱신 및 메시지 이벤트 리스너 (중복 구독 방지)
         if (!_listenersRegistered) {
           _listenersRegistered = true;
 
-          _messaging.onTokenRefresh.listen((newToken) {
-            debugPrint('🔄 [FCM] Device Token Refreshed: $newToken');
-            _registerTokenToServer(dio, newToken);
+          await _tokenRefreshSub?.cancel();
+          _tokenRefreshSub = _messaging.onTokenRefresh.listen((newToken) async {
+            _log('🔄 [FCM] Device Token Refreshed: $newToken');
+            if (!await isPushEnabled()) return;
+            await _registerTokenToServer(dio, newToken);
           });
 
           // 7. 포그라운드(앱 켜진 상태) 메시지 리스너
-          FirebaseMessaging.onMessage.listen((RemoteMessage message) {
-            debugPrint('📩 [FCM] 포그라운드 알림 수신: ${message.notification?.title} / ${message.notification?.body}');
+          await _onMessageSub?.cancel();
+          _onMessageSub = FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+            _log('📩 [FCM] 포그라운드 알림 수신: ${message.notification?.title} / ${message.notification?.body}');
 
             final notification = message.notification;
             final android = message.notification?.android;
@@ -357,8 +384,10 @@ class FcmService {
           });
 
           // 8. 백그라운드 푸시 탭하여 앱 진입 시 리스너
-          FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
-            debugPrint('🚀 [FCM] 백그라운드 푸시 탭으로 앱 진입: ${message.data}');
+          await _onMessageOpenedAppSub?.cancel();
+          _onMessageOpenedAppSub =
+              FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+            _log('🚀 [FCM] 백그라운드 푸시 탭으로 앱 진입: ${message.data}');
             handleNotificationNavigation(message.data);
           });
         }
@@ -366,7 +395,7 @@ class FcmService {
         // 9. 앱 완전 종료(Terminated) 상태에서 푸시 탭으로 진입한 경우 확인
         final initialMessage = await _messaging.getInitialMessage();
         if (initialMessage != null) {
-          debugPrint('🚀 [FCM] 종료 상태에서 푸시 탭으로 실행: ${initialMessage.data}');
+          _log('🚀 [FCM] 종료 상태에서 푸시 탭으로 실행: ${initialMessage.data}');
           WidgetsBinding.instance.addPostFrameCallback((_) {
             handleNotificationNavigation(initialMessage.data);
           });
@@ -374,10 +403,10 @@ class FcmService {
 
         _isInitialized = true;
       } else {
-        debugPrint('⚠️ [FCM] 푸시 알림 권한 거부됨');
+        _log('⚠️ [FCM] 푸시 알림 권한 거부됨');
       }
     } catch (e) {
-      debugPrint('⚠️ [FCM] 초기화 중 예외 발생: $e');
+      _log('⚠️ [FCM] 초기화 중 예외 발생: $e');
     }
   }
 
@@ -387,7 +416,7 @@ class FcmService {
 
     final navContext = rootNavigatorKey.currentContext;
     if (navContext == null) {
-      debugPrint('⚠️ [FCM Routing] rootNavigatorKey context is null');
+      _log('⚠️ [FCM Routing] rootNavigatorKey context is null');
       return;
     }
 
@@ -397,7 +426,7 @@ class FcmService {
       final targetId = data['target_id']?.toString() ?? data['id']?.toString() ?? '';
       final roomId = data['room_id']?.toString() ?? data['roomId']?.toString() ?? '';
 
-      debugPrint('🧭 [FCM Routing] category=$category, targetType=$targetType, targetId=$targetId, roomId=$roomId');
+      _log('🧭 [FCM Routing] category=$category, targetType=$targetType, targetId=$targetId, roomId=$roomId');
 
       // 1. 채팅 알림
       if (category == 'chat' || targetType == 'chat_room' || targetType == 'chat_message' || roomId.isNotEmpty) {
@@ -455,7 +484,7 @@ class FcmService {
         return;
       }
     } catch (e) {
-      debugPrint('⚠️ [FCM Routing] 라우팅 실패: $e');
+      _log('⚠️ [FCM Routing] 라우팅 실패: $e');
     }
   }
 
@@ -478,11 +507,11 @@ class FcmService {
         },
         options: !isActive ? Options(extra: {'skipAuthRefresh': true}) : null,
       );
-      debugPrint('✅ [FCM] 백엔드에 기기 토큰 등록 성공 ($deviceType, is_active: $isActive)');
+      _log('✅ [FCM] 백엔드에 기기 토큰 등록 성공 ($deviceType, is_active: $isActive)');
     } on DioException catch (e) {
-      debugPrint('❌ [FCM] 기기 토큰 백엔드 등록 실패: ${e.response?.statusCode} ${e.response?.data}');
+      _log('❌ [FCM] 기기 토큰 백엔드 등록 실패: ${e.response?.statusCode} ${e.response?.data}');
     } catch (e) {
-      debugPrint('❌ [FCM] 기기 토큰 등록 오류: $e');
+      _log('❌ [FCM] 기기 토큰 등록 오류: $e');
     }
   }
 
@@ -513,6 +542,6 @@ class FcmService {
       ),
     );
     await AppBadgeService.updateBadgeCount(1);
-    debugPrint('🧪 [FCM] 자가 진단 로컬 알림 및 배지(1) 테스트 완료');
+    _log('🧪 [FCM] 자가 진단 로컬 알림 및 배지(1) 테스트 완료');
   }
 }

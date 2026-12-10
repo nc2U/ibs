@@ -40,9 +40,11 @@ final salesTeamsProvider = FutureProvider<List<SalesTeamModel>>((ref) async {
   return repository.fetchSalesTeams(selectedProject.realProjectId);
 });
 
-/// 영업 인력 (상담사) 목록 프로바이더
-final salesPersonsProvider = FutureProvider<List<SalesPersonModel>>((ref) async {
+/// 영업 인력 (상담사) 목록 프로바이더 (PII 최소 보관: autoDispose + 인증 가드)
+final salesPersonsProvider =
+    FutureProvider.autoDispose<List<SalesPersonModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
   if (selectedProject == null) return [];
 
@@ -294,7 +296,8 @@ class SalesOrganizationSummary {
   });
 }
 
-final salesOrganizationSummaryProvider = Provider<SalesOrganizationSummary>((ref) {
+final salesOrganizationSummaryProvider =
+    Provider.autoDispose<SalesOrganizationSummary>((ref) {
   final agencies = ref.watch(salesAgenciesProvider).valueOrNull ?? [];
   final teams = ref.watch(salesTeamsProvider).valueOrNull ?? [];
   final persons = ref.watch(salesPersonsProvider).valueOrNull ?? [];
@@ -312,7 +315,8 @@ final salesOrganizationSummaryProvider = Provider<SalesOrganizationSummary>((ref
 });
 
 /// ── 필터링된 영업 인력 목록 프로바이더 ───────────────────────────
-final filteredOrgPersonsProvider = Provider<List<SalesPersonModel>>((ref) {
+final filteredOrgPersonsProvider =
+    Provider.autoDispose<List<SalesPersonModel>>((ref) {
   final personsAsync = ref.watch(salesPersonsProvider);
   final persons = personsAsync.valueOrNull ?? [];
   final teams = ref.watch(salesTeamsProvider).valueOrNull ?? [];

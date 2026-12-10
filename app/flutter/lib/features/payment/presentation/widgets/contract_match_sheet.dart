@@ -464,9 +464,12 @@ class _ContractMatchBottomSheetState
                         separatorBuilder: (_, __) => const SizedBox(height: 6),
                         itemBuilder: (ctx, idx) {
                           final cont = _searchResults[idx];
-                          final isSelected =
-                              _selectedContract?['pk'] == cont['pk'] ||
-                              _selectedContract?['id'] == cont['id'];
+                          final selectedId =
+                              _selectedContract?['pk'] ?? _selectedContract?['id'];
+                          final itemId = cont['pk'] ?? cont['id'];
+                          final isSelected = selectedId != null &&
+                              itemId != null &&
+                              selectedId == itemId;
                           final contractor = cont['contractor'] is Map
                               ? cont['contractor']
                               : null;

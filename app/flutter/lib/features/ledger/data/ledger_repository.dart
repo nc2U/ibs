@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/api/api_client.dart';
 import '../../../../core/providers/dio_provider.dart';
 import 'models/ledger_models.dart';
 
@@ -100,7 +101,7 @@ class LedgerRepository {
 
       return ProjectTransactionPageResult(items: items, hasMore: hasMore);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '출납 거래 내역을 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '출납 거래 내역을 불러오지 못했습니다.'));
     }
   }
 
@@ -171,7 +172,7 @@ class LedgerRepository {
       }
       return [];
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '계좌별 잔액 현황을 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '계좌별 잔액 현황을 불러오지 못했습니다.'));
     }
   }
 

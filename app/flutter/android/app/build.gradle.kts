@@ -1,3 +1,4 @@
+import org.gradle.api.GradleException
 import java.util.Properties
 import java.io.FileInputStream
 
@@ -31,7 +32,10 @@ android {
     val keystoreProperties = Properties()
     val keystorePropertiesFile = rootProject.file("key.properties")
     if (keystorePropertiesFile.exists()) {
-        keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+        FileInputStream(keystorePropertiesFile).use { keystoreProperties.load(it) }
+    }
+    val isReleaseTask = gradle.startParameter.taskNames.any {
+        it.contains("Release", ignoreCase = true)
     }
 
     signingConfigs {
@@ -52,10 +56,12 @@ android {
 
     buildTypes {
         release {
-            signingConfig = if (keystorePropertiesFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            signingConfig = when {
+                keystorePropertiesFile.exists() -> signingConfigs.getByName("release")
+                isReleaseTask -> throw GradleException(
+                    "Missing android/key.properties for release build. Configure release signing before building a release artifact."
+                )
+                else -> signingConfigs.getByName("debug")
             }
         }
     }

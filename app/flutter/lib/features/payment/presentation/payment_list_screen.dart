@@ -598,8 +598,7 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
     required List<InstallmentStatusItemModel> installmentOrders,
   }) {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (!ref.can(Perm.paymentUpdate, projectSlug: selectedProject?.slug) &&
-        !ref.can(Perm.noticeUpdate, projectSlug: selectedProject?.slug)) {
+    if (!ref.canOnce(Perm.noticeUpdate, projectSlug: selectedProject?.slug)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('고지 기준 회차 설정 권한이 없습니다.'),
@@ -1098,7 +1097,7 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
   /// 🔗 실시간 계약 & 회차 매칭 바텀시트 모달 (1번 탭 전용)
   void _showMatchContractBottomSheet(PaymentTransactionItemModel item) {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (!ref.can(Perm.paymentUpdate, projectSlug: selectedProject?.slug)) {
+    if (!ref.canOnce(Perm.paymentUpdate, projectSlug: selectedProject?.slug)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('수납 매칭 권한(payment.update)이 없습니다.'),
@@ -1123,7 +1122,7 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
   /// 🗓️ 순수 납부 회차 변경/지정 전용 바텀시트 모달 (2번 탭 전용)
   void _showChangeInstallmentBottomSheet(PaymentTransactionItemModel item) {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (!ref.can(Perm.paymentUpdate, projectSlug: selectedProject?.slug)) {
+    if (!ref.canOnce(Perm.paymentUpdate, projectSlug: selectedProject?.slug)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('수납 회차 변경 권한(payment.update)이 없습니다.'),
@@ -2754,13 +2753,9 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
                                     ),
                                   ),
                                   if (ref.can(
-                                        Perm.paymentUpdate,
-                                        projectSlug: selectedProject?.slug,
-                                      ) ||
-                                      ref.can(
-                                        Perm.noticeUpdate,
-                                        projectSlug: selectedProject?.slug,
-                                      )) ...[
+                                    Perm.noticeUpdate,
+                                    projectSlug: selectedProject?.slug,
+                                  )) ...[
                                     const Spacer(),
                                     InkWell(
                                       onTap: () => _showEditNowPaymentOrderDialog(

@@ -236,18 +236,17 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
         final pickedFile = result.files.single;
         final fileName = pickedFile.name;
         Uint8List? bytes = pickedFile.bytes;
-        File? localFile;
 
         if (!kIsWeb && bytes == null && pickedFile.path != null) {
           final f = File(pickedFile.path!);
           if (f.existsSync()) {
             bytes = await f.readAsBytes();
-            localFile = f;
           }
         }
 
         if (bytes != null) {
-          await _processAudioBytesWithAi(bytes, fileName, tempFileToDelete: localFile);
+          // 사용자가 직접 선택한 원본 파일은 삭제하지 않는다 (앱이 생성한 임시 녹음 파일만 삭제)
+          await _processAudioBytesWithAi(bytes, fileName);
         }
       }
     } catch (e) {

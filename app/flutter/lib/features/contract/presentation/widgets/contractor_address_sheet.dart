@@ -37,7 +37,7 @@ class ContractorAddressBottomSheet extends ConsumerWidget {
     if (contractor == null) return;
 
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (!ref.can(Perm.contractUpdate, projectSlug: selectedProject?.slug)) {
+    if (!ref.canOnce(Perm.contractUpdate, projectSlug: selectedProject?.slug)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('주소를 등록/변경할 권한(contract.update)이 없습니다.'),

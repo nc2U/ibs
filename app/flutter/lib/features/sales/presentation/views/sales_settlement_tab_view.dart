@@ -57,6 +57,15 @@ class _SalesSettlementTabViewState extends ConsumerState<SalesSettlementTabView>
   }
 
   Future<void> _handleGeneratePayouts(SettlementPeriodModel period) async {
+    final projectSlug = ref.read(selectedRealEstateProjectProvider)?.slug;
+    if (!ref.canOnce(Perm.salesSettle, projectSlug: projectSlug)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('정산 실행 권한(sales.settle)이 없습니다.')),
+        );
+      }
+      return;
+    }
     final repo = ref.read(salesRepositoryProvider);
 
     // 정산 실행 전 조직 건강성 사전 진단
@@ -221,6 +230,15 @@ class _SalesSettlementTabViewState extends ConsumerState<SalesSettlementTabView>
   }
 
   Future<void> _handleConfirmSettlement(SettlementPeriodModel period) async {
+    final projectSlug = ref.read(selectedRealEstateProjectProvider)?.slug;
+    if (!ref.canOnce(Perm.salesSettle, projectSlug: projectSlug)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('정산 확정 권한(sales.settle)이 없습니다.')),
+        );
+      }
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1070,12 +1088,15 @@ class _SalesSettlementTabViewState extends ConsumerState<SalesSettlementTabView>
                 const SizedBox(height: 6),
                 Text(
                   periodIsDraft(currentPeriod)
-                      ? '[정산 자동 계산] 버튼을 누르면 해당 기간 내 계약 실적과 수수료 정책을 집계하여 개인별 수수료 명세가 자동 산출됩니다.'
+                      ? (ref.can(Perm.salesSettle, projectSlug: project.slug)
+                          ? '[정산 자동 계산] 버튼을 누르면 해당 기간 내 계약 실적과 수수료 정책을 집계하여 개인별 수수료 명세가 자동 산출됩니다.'
+                          : '현재 회차가 작성 중이며 정산 산출 내역이 아직 없습니다.')
                       : '해당 회차에 정산 대상 인원 또는 실적이 없습니다.',
                   textAlign: TextAlign.center,
                   style: AppTextStyles.caption.copyWith(color: context.colors.textSecond),
                 ),
-                if (periodIsDraft(currentPeriod)) ...[
+                if (ref.can(Perm.salesSettle, projectSlug: project.slug) &&
+                    periodIsDraft(currentPeriod)) ...[
                   const SizedBox(height: 16),
                   ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(

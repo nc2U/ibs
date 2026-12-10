@@ -65,16 +65,7 @@ final siteOverallAggregateProvider =
   final isReturned = results[0] as bool;
   final aggregate = results[1] as SiteAggregateModel;
 
-  return SiteAggregateModel(
-    totalSitesCount: aggregate.totalSitesCount,
-    totalOfficialArea: aggregate.totalOfficialArea,
-    totalReturnedArea: aggregate.totalReturnedArea,
-    isReturnedArea: isReturned,
-    totalOwnersCount: aggregate.totalOwnersCount,
-    totalContractsCount: aggregate.totalContractsCount,
-    totalContractedArea: aggregate.totalContractedArea,
-    totalPrice: aggregate.totalPrice,
-  );
+  return aggregate.copyWith(isReturnedArea: isReturned);
 });
 
 /// ── 공통 무한 스크롤 상태 모델 ───────────────────────────

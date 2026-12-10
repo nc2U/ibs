@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
+import '../../../core/api/api_client.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/providers/dio_provider.dart';
 import 'models/letter_model.dart';
@@ -46,7 +47,7 @@ class LetterRepository {
       );
       return OfficialLetterListResponseModel.fromJson(res.data as Map<String, dynamic>);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '공문 목록을 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '공문 목록을 불러오지 못했습니다.'));
     }
   }
 
@@ -57,7 +58,7 @@ class LetterRepository {
       final res = await _dio.get(url);
       return OfficialLetterModel.fromJson(res.data as Map<String, dynamic>);
     } on DioException catch (e) {
-      throw Exception(e.response?.data?['detail'] ?? '공문 상세 정보를 불러오지 못했습니다.');
+      throw Exception(extractDioDetailMessage(e, '공문 상세 정보를 불러오지 못했습니다.'));
     }
   }
 

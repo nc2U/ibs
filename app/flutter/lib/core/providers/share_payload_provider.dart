@@ -21,9 +21,15 @@ class SharePayload {
 class SharePayloadNotifier extends StateNotifier<SharePayload?> {
   SharePayloadNotifier() : super(null);
 
+  void _log(String message) {
+    if (kDebugMode) {
+      debugPrint(message);
+    }
+  }
+
   void setPayload(SharePayload payload) {
     if (payload.isNotEmpty) {
-      debugPrint('📥 [SharePayloadProvider] setPayload: files=${payload.files.length}, links=${payload.links.length}');
+      _log('📥 [SharePayloadProvider] setPayload: files=${payload.files.length}, links=${payload.links.length}');
       state = payload;
     }
   }
@@ -41,7 +47,7 @@ class SharePayloadNotifier extends StateNotifier<SharePayload?> {
       } catch (_) {}
     }
 
-    debugPrint('📥 [SharePayloadProvider] setFromPath: raw=$rawPath, clean=$cleanPath');
+    _log('📥 [SharePayloadProvider] setFromPath: raw=$rawPath, clean=$cleanPath');
 
     if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://')) {
       state = SharePayload(
@@ -58,7 +64,7 @@ class SharePayloadNotifier extends StateNotifier<SharePayload?> {
       final fileSize = exists ? file.lengthSync() : 0;
       final title = fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
 
-      debugPrint('📥 [SharePayloadProvider] file: $fileName, size: $fileSize, exists: $exists');
+      _log('📥 [SharePayloadProvider] file: $fileName, size: $fileSize, exists: $exists');
 
       state = SharePayload(
         files: [
@@ -71,12 +77,12 @@ class SharePayloadNotifier extends StateNotifier<SharePayload?> {
         defaultTitle: title,
       );
     } catch (e) {
-      debugPrint('⚠️ [SharePayloadProvider] Failed to parse file: $e');
+      _log('⚠️ [SharePayloadProvider] Failed to parse file: $e');
     }
   }
 
   void clear() {
-    debugPrint('🧹 [SharePayloadProvider] clear payload');
+    _log('🧹 [SharePayloadProvider] clear payload');
     state = null;
   }
 }
