@@ -52,8 +52,8 @@ if [ -f "$SCRIPT_DIR/.env" ]; then
       kubectl label cluster postgres -n ibs-dev app.kubernetes.io/managed-by=Helm --overwrite || true
       kubectl annotate cluster postgres -n ibs-dev meta.helm.sh/release-name=${RELEASE_NAME} meta.helm.sh/release-namespace=ibs-dev --overwrite || true
     fi
-    # 기존 Hook 기반 리소스(ConfigMap, Secret, ServiceAccount)를 Helm 일반 관리 리소스로 일회성 편입
-    for res in configmap/web-config secret/web-db-auth serviceaccount/web; do
+    # 기존 Hook 기반 리소스(ConfigMap, Secret, ServiceAccount) 및 CNPG 앱 Secret을 Helm 일반 관리 리소스로 일회성 편입
+    for res in configmap/web-config secret/web-db-auth serviceaccount/web secret/postgres-app; do
       if kubectl get "$res" -n ibs-dev > /dev/null 2>&1; then
         kubectl label "$res" -n ibs-dev app.kubernetes.io/managed-by=Helm --overwrite || true
         kubectl annotate "$res" -n ibs-dev meta.helm.sh/release-name=${RELEASE_NAME} meta.helm.sh/release-namespace=ibs-dev --overwrite || true

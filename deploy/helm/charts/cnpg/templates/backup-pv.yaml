@@ -8,6 +8,7 @@ metadata:
     {{- include "cnpg.labels" . | nindent 4 }}
 spec:
   storageClassName: {{ include "cnpg.fullname" . }}-backup-{{ .Values.global.appMode }}
+  persistentVolumeReclaimPolicy: Retain
   capacity:
     storage: {{ .Values.backup.nfs.storage | default "200Mi" }}
   accessModes:

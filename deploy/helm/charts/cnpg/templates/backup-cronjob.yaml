@@ -7,12 +7,14 @@ metadata:
   labels:
     {{- include "cnpg.labels" . | nindent 4 }}
 spec:
-  schedule: {{ .Values.backup.schedule | default "0 2 * * *" | quote }}
+  schedule: {{ .Values.backup.nfs.schedule | default "0 2 * * *" | quote }}
+  timeZone: {{ .Values.backup.nfs.timeZone | default "Asia/Seoul" | quote }}
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   concurrencyPolicy: Forbid
   jobTemplate:
     spec:
+      activeDeadlineSeconds: 1800
       ttlSecondsAfterFinished: 600  # Delete a backup job 10 minutes after completion
       template:
         metadata:
@@ -26,52 +28,39 @@ spec:
             - name: postgres-backup
               image: {{ include "cnpg.image" . }}
               imagePullPolicy: {{ .Values.image.pullPolicy | default "IfNotPresent" }}
+              env:
+                - name: TZ
+                  value: {{ .Values.backup.nfs.timeZone | default "Asia/Seoul" | quote }}
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 512Mi
               command:
                 - /bin/bash
                 - -c
                 - |
-                  set -eu
+                  set -euo pipefail
 
-                  # CloudNativePG 환경 변수 설정
                   DATE=$(date +"%Y-%m-%d-%H%M%S")
                   DUMP_FILE=/var/backups/ibs-backup-postgres-${DATE}.dump
-                  POSTGRES_SCHEMA="{{ .Values.auth.database }}"
-                  POSTGRES_DATABASE="{{ .Values.auth.database }}"
-                  POSTGRES_USER="postgres"
-                  POSTGRES_PASSWORD=$(cat /run/secrets/postgres-password)
+                  POSTGRES_SCHEMA="{{ include "cnpg.database" . }}"
+                  POSTGRES_DATABASE="{{ include "cnpg.database" . }}"
+                  POSTGRES_USER="{{ include "cnpg.username" . }}"
+                  POSTGRES_PASSWORD=$(cat /run/secrets/db-password)
                   PSQL_HOST="{{ include "cnpg.clusterName" . }}-rw"
 
-                  # postgres 비밀번호 확인 및 동기화
-                  echo "🔑 Verifying postgres password..."
-                  if ! PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$PSQL_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" -c "SELECT 1;" > /dev/null 2>&1; then
-                      echo "⚠️  Password mismatch detected, synchronizing..."
-                      # Pod 내부에서는 postgres 사용자로 직접 접근 가능
-                      if psql -U postgres -c "ALTER USER postgres WITH PASSWORD '$POSTGRES_PASSWORD';" > /dev/null 2>&1; then
-                          echo "✅ Password synchronized successfully"
-                          sleep 2
-                          # 재확인
-                          if ! PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$PSQL_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" -c "SELECT 1;" > /dev/null 2>&1; then
-                              echo "❌ Password verification failed after update"
-                              exit 1
-                          fi
-                      else
-                          echo "❌ Failed to update postgres password"
-                          exit 1
-                      fi
-                  else
-                      echo "✅ Password verified"
-                  fi
+                  echo "Verifying database connection..."
+                  PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$PSQL_HOST" -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" -c "SELECT 1;" > /dev/null
 
-                  # 이전 백업 삭제 (2일 이상된 파일)
+                  # Delete backups older than 2 days
                   find /var/backups \( -name "*.dump" -o -name "*.log" \) -type f -mtime +2 -delete
 
-                  if [ -f "$DUMP_FILE" ]; then
-                      rm "$DUMP_FILE"
-                  fi
+                  rm -f "$DUMP_FILE"
 
                   echo "Starting PostgreSQL backup: ${DUMP_FILE}"
-
-                  # pg_dump로 백업 실행
                   PGPASSWORD="$POSTGRES_PASSWORD" pg_dump \
                     -h "$PSQL_HOST" \
                     -U "$POSTGRES_USER" \
@@ -83,31 +72,23 @@ spec:
                     -Fc \
                     -f "$DUMP_FILE"
 
-                  # 퍼미션 변경
-                  chmod 644 ${DUMP_FILE}
-
-                  # 백업 성공 확인
-                  if [ $? -eq 0 ]; then
-                      echo "PostgreSQL Backup completed successfully: ${DUMP_FILE}"
-                      ls -lh "$DUMP_FILE"
-                  else
-                      echo "PostgreSQL Backup failed." >&2
-                      exit 1
-                  fi
+                  chmod 644 "$DUMP_FILE"
+                  echo "PostgreSQL Backup completed successfully: ${DUMP_FILE}"
+                  ls -lh "$DUMP_FILE"
               volumeMounts:
                 - name: backup-volume
                   mountPath: /var/backups
-                - name: postgres-password
+                - name: db-password
                   mountPath: /run/secrets
                   readOnly: true
           volumes:
             - name: backup-volume
               persistentVolumeClaim:
                 claimName: {{ include "cnpg.fullname" . }}-backup-{{ .Values.global.appMode }}-pvc
-            - name: postgres-password
+            - name: db-password
               secret:
-                secretName: {{ include "cnpg.fullname" . }}-app
+                secretName: {{ include "cnpg.appSecretName" . }}
                 items:
                   - key: password
-                    path: postgres-password
+                    path: db-password
 {{- end }}

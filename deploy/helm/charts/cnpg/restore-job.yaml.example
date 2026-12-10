@@ -45,9 +45,9 @@ spec:
             SCHEMA="{{ .Values.auth.database }}"
             DATE=$(date +"%Y-%m-%d-%H%M%S")
             LOG_FILE="/var/backups/restore-${DATE}.log"
-            POSTGRES_DATABASE="{{ .Values.auth.database }}"
-            POSTGRES_USER="postgres"
-            POSTGRES_PASSWORD=$(cat /run/secrets/postgres-password)
+            POSTGRES_DATABASE="{{ include "cnpg.database" . }}"
+            POSTGRES_USER="{{ include "cnpg.username" . }}"
+            POSTGRES_PASSWORD=$(cat /run/secrets/db-password)
             PSQL_HOST="{{ include "cnpg.clusterName" . }}-rw"
 
             echo "=== PostgreSQL Restore Started ===" | tee "$LOG_FILE"
@@ -197,12 +197,12 @@ spec:
       volumes:
         - name: backup-volume
           persistentVolumeClaim:
-            claimName: {{ include "cnpg.fullname" . }}-backup-pvc
+            claimName: {{ include "cnpg.fullname" . }}-backup-{{ .Values.global.appMode }}-pvc
         - name: postgres-password
           secret:
-            secretName: {{ include "cnpg.fullname" . }}-superuser
+            secretName: {{ include "cnpg.appSecretName" . }}
             items:
               - key: password
-                path: postgres-password
+                path: db-password
 {{- end }}
 {{- end }}

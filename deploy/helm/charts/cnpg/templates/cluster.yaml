@@ -1,4 +1,10 @@
 {{- if .Values.enabled }}
+{{- $existingCluster := lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace (include "cnpg.clusterName" .) }}
+{{- $instances := int (.Values.replication.instances | default 2) }}
+{{- if and .Values.replication.preserveInstances $existingCluster $existingCluster.spec $existingCluster.spec.instances }}
+{{- $instances = int $existingCluster.spec.instances }}
+{{- end }}
+{{- $enablePDB := and (.Values.podDisruptionBudget.enabled | default false) (gt $instances 1) }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -12,10 +18,8 @@ metadata:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
-  # Lookup existing cluster to prevent field-manager conflict on spec.instances across manual restores / helm upgrades
-  {{- $existingCluster := lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace (include "cnpg.clusterName" .) }}
   # Number of instances (primary + replicas)
-  instances: {{ if and $existingCluster $existingCluster.spec $existingCluster.spec.instances }}{{ $existingCluster.spec.instances }}{{ else }}{{ .Values.replication.instances | default 2 }}{{ end }}
+  instances: {{ $instances }}
 
   # PostgreSQL image
   imageName: {{ include "cnpg.image" . }}
@@ -31,13 +35,9 @@ spec:
   primaryUpdateStrategy: unsupervised
   primaryUpdateMethod: switchover
 
-  # Lookup existing cluster to preserve live bootstrap configuration across upgrades
-  {{- $existingCluster := lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace (include "cnpg.clusterName" .) }}
-
-  # Bootstrap configuration
+  # Bootstrap configuration (preserve live cluster bootstrap to prevent CNPG webhook conflict)
   bootstrap:
     {{- if and $existingCluster $existingCluster.spec $existingCluster.spec.bootstrap }}
-    # Preserve live cluster bootstrap configuration to prevent CNPG operator webhook conflict
     {{- toYaml $existingCluster.spec.bootstrap | nindent 4 }}
     {{- else if eq .Values.bootstrap.method "pg_upgrade" }}
     # Major version upgrade using pg_upgrade
@@ -45,20 +45,21 @@ spec:
       database: {{ include "cnpg.database" . }}
       owner: {{ include "cnpg.username" . }}
       secret:
-        name: {{ include "cnpg.fullname" . }}-app
+        name: {{ include "cnpg.appSecretName" . }}
       {{- if .Values.bootstrap.pg_upgrade.sourceCluster }}
       source:
         clusterName: {{ .Values.bootstrap.pg_upgrade.sourceCluster }}
       {{- end }}
     {{- else if eq .Values.bootstrap.method "recovery" }}
     # Restore/Recovery from external S3 backup
+    {{- $rec := .Values.bootstrap.recovery | default dict }}
     recovery:
-      source: {{ .Values.bootstrap.recovery.source | default "postgres-s3" }}
+      source: {{ $rec.source | default "postgres-s3" }}
       database: {{ include "cnpg.database" . }}
       owner: {{ include "cnpg.username" . }}
       secret:
-        name: {{ include "cnpg.fullname" . }}-app
-      {{- with .Values.bootstrap.recovery.targetTime }}
+        name: {{ include "cnpg.appSecretName" . }}
+      {{- with $rec.targetTime }}
       recoveryTarget:
         targetTime: {{ . | quote }}
       {{- end }}
@@ -68,7 +69,7 @@ spec:
       database: {{ include "cnpg.database" . }}
       owner: {{ include "cnpg.username" . }}
       secret:
-        name: {{ include "cnpg.fullname" . }}-app
+        name: {{ include "cnpg.appSecretName" . }}
       {{- with .Values.bootstrap.initdb.encoding }}
       encoding: {{ . }}
       {{- end }}
@@ -95,7 +96,6 @@ spec:
         {{- $dbName := include "cnpg.database" . }}
         - "CREATE SCHEMA IF NOT EXISTS {{ $dbName }} AUTHORIZATION {{ $dbUser }};"
         - "ALTER SCHEMA {{ $dbName }} OWNER TO {{ $dbUser }};"
-        - "ALTER USER {{ $dbUser }} WITH PASSWORD '{{ .Values.auth.password | default .Values.global.dbPassword | default "secret" }}';"
         - "GRANT ALL PRIVILEGES ON DATABASE {{ $dbName }} TO {{ $dbUser }};"
         - "GRANT ALL ON SCHEMA {{ $dbName }} TO {{ $dbUser }};"
         - "ALTER DEFAULT PRIVILEGES IN SCHEMA {{ $dbName }} GRANT ALL ON TABLES TO {{ $dbUser }};"
@@ -115,8 +115,6 @@ spec:
     {{- toYaml .Values.externalClusters | nindent 4 }}
   {{- end }}
 
-
-
   # Storage configuration
   storage:
     {{- with .Values.storage.storageClass }}
@@ -126,11 +124,9 @@ spec:
     pvcTemplate:
       accessModes:
         - ReadWriteOnce
-    # NOTE: CNPG 1.27.1 doesn't support persistentVolumeClaimPolicy
-    # Use preserve-pvcs.sh script before helm uninstallation to remove ownerReferences
 
   # Replication configuration
-  {{- if gt (int .Values.replication.instances) 1 }}
+  {{- if gt $instances 1 }}
   minSyncReplicas: {{ .Values.replication.minSyncReplicas | default 0 }}
   maxSyncReplicas: {{ .Values.replication.maxSyncReplicas | default 0 }}
   {{- end }}
@@ -197,6 +193,9 @@ spec:
   # Backup configuration using CNPG in-tree Barman Cloud (S3)
   {{- if and .Values.backup.enabled .Values.backup.s3.enabled }}
   backup:
+    {{- with .Values.backup.retentionPolicy }}
+    retentionPolicy: {{ . | quote }}
+    {{- end }}
     barmanObjectStore:
       destinationPath: {{ include "cnpg.backupDestination" . | quote }}
       serverName: {{ include "cnpg.fullname" . | quote }}
@@ -226,10 +225,9 @@ spec:
   {{- if .Values.monitoring.enabled }}
   monitoring:
     enablePodMonitor: true
-    {{- with .Values.monitoring.customQueries }}
+    {{- with .Values.monitoring.customQueriesConfigMap }}
     customQueriesConfigMap:
-      - name: {{ include "cnpg.fullname" . }}-monitoring
-        key: custom-queries
+      {{- toYaml . | nindent 6 }}
     {{- end }}
   {{- end }}
 
@@ -246,7 +244,7 @@ spec:
       {{- end }}
   {{- end }}
 
-  enablePDB: true  # 쿠버네티스 PodDisruptionBudget 활성화
+  enablePDB: {{ $enablePDB }}
 
   # Certificates (if enabled)
   {{- if .Values.certificates.enabled }}
@@ -264,7 +262,13 @@ spec:
       {{- toYaml . | nindent 6 }}
   {{- end }}
 
-{{- if and .Values.backup.enabled .Values.backup.schedule }}
+{{- if and .Values.backup.enabled .Values.backup.s3.enabled .Values.backup.schedule }}
+{{- $sched := .Values.backup.schedule | toString | trim }}
+{{- $tz := .Values.backup.timeZone | default "Asia/Seoul" }}
+{{- $cronSchedule := $sched }}
+{{- if and $tz (not (or (hasPrefix "CRON_TZ=" $sched) (hasPrefix "TZ=" $sched))) }}
+{{- $cronSchedule = printf "CRON_TZ=%s %s" $tz $sched }}
+{{- end }}
 ---
 # Scheduled Backup
 apiVersion: postgresql.cnpg.io/v1
@@ -279,7 +283,8 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  schedule: {{ .Values.backup.schedule | quote }}
+  schedule: {{ $cronSchedule | quote }}
+  method: barmanObjectStore
   backupOwnerReference: self
   cluster:
     name: {{ include "cnpg.clusterName" . }}

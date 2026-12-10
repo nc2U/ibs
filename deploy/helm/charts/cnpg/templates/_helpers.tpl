@@ -104,6 +104,17 @@ Return the name of the secret containing PostgreSQL credentials
 {{- end }}
 
 {{/*
+Return the name of the Secret storing application user credentials
+*/}}
+{{- define "cnpg.appSecretName" -}}
+{{- if .Values.auth.existingSecret }}
+{{- .Values.auth.existingSecret }}
+{{- else }}
+{{- printf "%s-app" (include "cnpg.fullname" .) }}
+{{- end }}
+{{- end }}
+
+{{/*
 Return PostgreSQL database name
 */}}
 {{- define "cnpg.database" -}}

@@ -3,7 +3,7 @@ name: cnpg
 description: CloudNativePG PostgreSQL Cluster for IBS
 type: application
 version: 1.0.0
-appVersion: "17.2"
+appVersion: "18-bookworm"
 keywords:
   - postgresql
   - database

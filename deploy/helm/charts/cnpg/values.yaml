@@ -16,10 +16,6 @@ image:
 
 # Authentication Configuration
 auth:
-  # Superuser (postgres) password
-  # Can be overridden by global.dbPassword from parent values
-  postgresPassword: ""
-
   # Application user credentials
   username: "ibs"
   # Can be overridden by global.dbPassword from parent values
@@ -27,55 +23,46 @@ auth:
   database: "ibs"
 
   # Optional: Use an existing secret instead of creating a new one
-  # Leave empty to create new secrets
+  # Leave empty to create <fullname>-app secret
   existingSecret: ""
-
-  # Secret keys (only used if an existingSecret is set)
-  secretKeys:
-    postgresPasswordKey: "postgres-password"
-    userPasswordKey: "password"
 
 # Replication Configuration
 replication:
   # Number of PostgreSQL instances (1 primary + N replicas)
   instances: 2
 
-  # Synchronous replication (0 = asynchronous, matching current Bitnami setup)
+  # Set true to keep live Cluster spec.instances unchanged across upgrades
+  preserveInstances: false
+
+  # Synchronous replication (0 = asynchronous)
   minSyncReplicas: 0
   maxSyncReplicas: 0
 
 # Storage Configuration
 storage:
-  # Storage class (matching current Bitnami setup)
+  # Storage class
   storageClass: "nfs-client"
 
-  # Volume size (increased from 1Gi for better performance)
+  # Volume size
   size: "1Gi"
 
-  # Volume mode
-  volumeMode: Filesystem
-
-  # Access mode
-  accessMode: ReadWriteOnce
-
-# PostgreSQL Configuration Parameters
+# PostgreSQL Configuration Parameters (tuned for 512Mi container limit & 1Gi storage)
 postgresql:
-  # PostgreSQL version-specific parameters
   parameters:
     # Connection settings
-    max_connections: "200"
+    max_connections: "100"
     superuser_reserved_connections: "3"
 
     # Memory settings
-    shared_buffers: "256MB"
-    effective_cache_size: "1GB"
-    maintenance_work_mem: "64MB"
-    work_mem: "4MB"
+    shared_buffers: "128MB"
+    effective_cache_size: "384MB"
+    maintenance_work_mem: "32MB"
+    work_mem: "2MB"
 
     # WAL settings
-    wal_buffers: "16MB"
-    min_wal_size: "1GB"
-    max_wal_size: "4GB"
+    wal_buffers: "4MB"
+    min_wal_size: "128MB"
+    max_wal_size: "512MB"
     wal_level: "replica"
 
     # Checkpoint settings
@@ -92,7 +79,7 @@ postgresql:
     max_parallel_workers: "4"
     max_parallel_maintenance_workers: "2"
 
-    # Locale and timezone (matching current setup)
+    # Locale and timezone
     timezone: "Asia/Seoul"
     lc_messages: "en_US.UTF-8"
     lc_monetary: "en_US.UTF-8"
@@ -107,7 +94,7 @@ postgresql:
 
     # Autovacuum (important for maintenance)
     autovacuum: "on"
-    autovacuum_max_workers: "3"
+    autovacuum_max_workers: "2"
     autovacuum_naptime: "1min"
 
 # Backup Configuration
@@ -116,16 +103,13 @@ backup:
   # Enable only when S3 credentials are configured
   enabled: false
 
-  # Backup schedule (daily at 2 AM KST)
-  # NOTE: CNPG ScheduledBackup requires 6-field cron (seconds minutes hours day month weekday)
+  # Backup schedule (daily at 2 AM in backup.timeZone)
+  # NOTE: CNPG ScheduledBackup uses 6-field cron (seconds minutes hours day month weekday)
   schedule: "0 0 2 * * *"
+  timeZone: "Asia/Seoul"
 
   # Backup retention policy
   retentionPolicy: "30d"
-
-  # Backup job TTL (Time To Live) - delete completed jobs after 2 hours
-  # This controls how long completed backup Job resources remain in Kubernetes
-  jobTTL: "7200"  # 2 hours in seconds
 
   # Backup destination (only used if s3.enabled is true)
   destinationPath: ""
@@ -136,6 +120,8 @@ backup:
     enabled: true
     storage: "200Mi"  # PV/PVC size
     cronJobEnabled: false  # Set to false when S3 backup is active (avoids duplicate backups)
+    schedule: "0 2 * * *"  # Standard 5-field cron for Kubernetes CronJob
+    timeZone: "Asia/Seoul"
 
   # S3-compatible storage configuration
   # IMPORTANT: backup.enabled and s3.enabled must both be true to enable backups
@@ -162,8 +148,8 @@ monitoring:
   # Enable Prometheus PodMonitor
   enabled: false
 
-  # Custom queries for monitoring (optional)
-  customQueries: [ ]
+  # Custom queries ConfigMap entries for CNPG PodMonitor (optional)
+  customQueriesConfigMap: []
 
 # Resource Limits and Requests
 resources:
@@ -174,10 +160,9 @@ resources:
     memory: "512Mi"
     cpu: "500m"
 
-# Pod Disruption Budget
+# Pod Disruption Budget (applied only when instances > 1)
 podDisruptionBudget:
   enabled: true
-  minAvailable: 1
 
 # Affinity Configuration
 affinity:
@@ -185,18 +170,13 @@ affinity:
   podAntiAffinityType: "preferred"
 
   # Node affinity (optional)
-  nodeAffinity: { }
+  nodeAffinity: {}
 
 # Tolerations (optional)
-tolerations: [ ]
+tolerations: []
 
 # Node selector (optional)
-nodeSelector: { }
-
-# Service Configuration
-service:
-  type: ClusterIP
-  port: 5432
+nodeSelector: {}
 
 # PgBouncer Connection Pooler (optional)
 pgbouncer:
@@ -210,7 +190,7 @@ pgbouncer:
     reserve_pool_size: "5"
 
 # Additional PostgreSQL configurations
-additionalConfig: { }
+additionalConfig: {}
 # Example:
 # additionalConfig:
 #   shared_preload_libraries: "pg_stat_statements"
@@ -222,31 +202,25 @@ env:
 
 # Bootstrap configuration
 bootstrap:
-  # Bootstrap method: initdb or pg_upgrade
-  # - initdb: Initialize a new cluster (default for fresh installations)
-  # - pg_upgrade: Upgrade from a previous PostgreSQL major version
+  # Bootstrap method: initdb, pg_upgrade, or recovery
   method: "initdb"
 
   # Initialize a new cluster
   initdb:
-    # Database encoding
     encoding: "UTF8"
     localeCollate: "en_US.UTF-8"
     localeCType: "en_US.UTF-8"
-
-    # Post-init SQL (runs as superuser before database creation)
-    postInitSQL: [ ]
-
-    # Post-init Application SQL (runs as superuser after application database creation)
-    # If empty, cluster.yaml template will automatically generate dynamic SQL using dbUser and dbName
-    postInitApplicationSQL: [ ]
+    postInitSQL: []
+    postInitApplicationSQL: []
 
   # Major version upgrade configuration
   pg_upgrade:
-    # Source PostgreSQL version (e.g., "17.2" when upgrading from PG 17 to PG 18)
-    sourceVersion: ""
-    # Source cluster name (name of the existing cluster to upgrade from)
     sourceCluster: ""
+
+  # External S3 recovery configuration
+  recovery:
+    source: "postgres-s3"
+    targetTime: ""
 
 # Certificates (optional, for SSL)
 certificates:
@@ -259,18 +233,17 @@ managedRoles:
     createdb: true  # CREATEDB privilege
     replication: false
     superuser: false
+    passwordSecret:
+      name: postgres-app
 
 # Service Account
 serviceAccount:
   create: true
   name: ""
-  # Annotations for a service account
-  annotations: { }
-  # Automatically mount service account token
-  automountServiceAccountToken: true
+  annotations: {}
 
 # Common labels
-commonLabels: { }
+commonLabels: {}
 
 # Common annotations
-commonAnnotations: { }
+commonAnnotations: {}
