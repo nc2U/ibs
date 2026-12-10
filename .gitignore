@@ -68,6 +68,7 @@ deploy/docker-compose.yml
 
 # deploy/helm
 *custom.yaml
+*custom.yaml.bak
 
 # deploy/kubectl
 cluster-issuer.yml

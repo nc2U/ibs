@@ -23,7 +23,7 @@ cnpg:
     instances: 3
   backup:
     enabled: true               # CNPG barmanObjectStore + ScheduledBackup 활성화
-    schedule: "0 0 2 * * *"     # 매일 새벽 2시 (6필드 크론: 초 분 시 일 월 요일)
+    schedule: "0 0 17 * * *"    # 매일 새벽 2시 KST = UTC 17:00 (CNPG 6필드 UTC 크론: 초 분 시 일 월 요일)
     retentionPolicy: "30d"      # 30일 보존
     nfs:
       enabled: true             # manual-backup.sh용 PV/PVC 유지

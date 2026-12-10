@@ -40,14 +40,12 @@ CUSTOM_VAL_FILE="$HELM_DIR/values-${ENV}-custom.yaml"
 # .env 수동 로딩 (POSIX 호환)
 if [ -f "$DJANGO_DIR/.env" ]; then
   while IFS='=' read -r key value || [ -n "$key" ]; do
-    case "$key" in
-      ''|\#*) ;; # Ignore blank lines or comments
-      *)
-        clean_key="$(echo "$key" | sed -e 's/^\s*//' -e 's/\s*$//')"
-        clean_value=$(echo "$value" | sed -e 's/^\\s*[\"\\'\\']//' -e 's/[\"\\'\\']\\s*$//')
-        export "$clean_key=$clean_value"
-        ;;
+    clean_key="$(printf '%s' "$key" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$clean_key" in
+      ''|\#*|[!A-Za-z_]*|*[!A-Za-z0-9_]*) continue ;;
     esac
+    clean_value="$(printf '%s' "$value" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+    export "$clean_key=$clean_value"
   done < "$DJANGO_DIR/.env"
 else
   echo "Error: .env file not found in $DJANGO_DIR"

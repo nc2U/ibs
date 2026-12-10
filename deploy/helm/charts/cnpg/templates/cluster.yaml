@@ -263,12 +263,6 @@ spec:
   {{- end }}
 
 {{- if and .Values.backup.enabled .Values.backup.s3.enabled .Values.backup.schedule }}
-{{- $sched := .Values.backup.schedule | toString | trim }}
-{{- $tz := .Values.backup.timeZone | default "Asia/Seoul" }}
-{{- $cronSchedule := $sched }}
-{{- if and $tz (not (or (hasPrefix "CRON_TZ=" $sched) (hasPrefix "TZ=" $sched))) }}
-{{- $cronSchedule = printf "CRON_TZ=%s %s" $tz $sched }}
-{{- end }}
 ---
 # Scheduled Backup
 apiVersion: postgresql.cnpg.io/v1
@@ -283,7 +277,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:
-  schedule: {{ $cronSchedule | quote }}
+  schedule: {{ .Values.backup.schedule | quote }}
   method: barmanObjectStore
   backupOwnerReference: self
   cluster:

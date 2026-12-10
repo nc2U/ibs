@@ -103,10 +103,9 @@ backup:
   # Enable only when S3 credentials are configured
   enabled: false
 
-  # Backup schedule (daily at 2 AM in backup.timeZone)
-  # NOTE: CNPG ScheduledBackup uses 6-field cron (seconds minutes hours day month weekday)
-  schedule: "0 0 2 * * *"
-  timeZone: "Asia/Seoul"
+  # Backup schedule (daily at 2 AM KST = 17:00 UTC)
+  # NOTE: CNPG ScheduledBackup strictly accepts 5-6 UTC fields (CRON_TZ= prefix is rejected by admission webhook)
+  schedule: "0 0 17 * * *"
 
   # Backup retention policy
   retentionPolicy: "30d"

@@ -22,7 +22,7 @@ cnpg:
     instances: 1
   backup:
     enabled: true
-    schedule: "0 0 2 * * *"
+    schedule: "0 0 17 * * *"  # 매일 새벽 2시 KST = UTC 17:00, CNPG 6필드 크론
     retentionPolicy: "30d"
     s3:
       enabled: true

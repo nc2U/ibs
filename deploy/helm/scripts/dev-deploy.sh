@@ -17,15 +17,12 @@ RELEASE_NAME="${HELM_RELEASE_NAME:-ibs}"
 # .env 수동 로딩 (POSIX 호환)
 if [ -f "$SCRIPT_DIR/.env" ]; then
   while IFS='=' read -r key value || [ -n "$key" ]; do
-    case "$key" in
-      ''|\#*) ;; # Ignore blank lines or comments
-      *)
-        # Remove quotes and export
-        clean_key="$(echo "$key" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-        clean_value="$(echo "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
-        export "$clean_key=$clean_value"
-        ;;
+    clean_key="$(printf '%s' "$key" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$clean_key" in
+      ''|\#*|[!A-Za-z_]*|*[!A-Za-z0-9_]*) continue ;;
     esac
+    clean_value="$(printf '%s' "$value" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^["'\'']//' -e 's/["'\'']$//')"
+    export "$clean_key=$clean_value"
   done < "$SCRIPT_DIR/.env"
 
   # values-dev-custom.yaml 존재 여부 확인
