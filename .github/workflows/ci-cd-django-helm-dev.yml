@@ -28,6 +28,7 @@ jobs:
   # 1. 변경 사항 감지
   changes:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       django: ${{ steps.filter.outputs.django }}
       docker: ${{ steps.filter.outputs.docker }}
@@ -68,6 +69,7 @@ jobs:
     name: Build Docker Image
     needs: [changes, verify]
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     # Django, Docker 관련 변경이 있거나 수동 실행 시 검증 통과 후 빌드
     if: needs.verify.result == 'success' && (needs.changes.outputs.django == 'true' || needs.changes.outputs.docker == 'true' || github.event_name == 'workflow_dispatch')
     outputs:
@@ -144,7 +146,7 @@ jobs:
             fi
           done
 
-      - name: Chart & Script Clean
+      - name: Prepare chart staging directory
         uses: garygrossgarten/github-action-ssh@0.9.0
         with:
           host: ${{ secrets.CICD_HOST }}
@@ -157,17 +159,18 @@ jobs:
               echo "❌ ERROR: CICD_PATH secret is empty"
               exit 1
             fi
-            cd "${CICD_BASE}/dev/deploy"
-            rm -rf helm kubectl
+            STAGE_DIR="${CICD_BASE}/dev/deploy/.stage_${{ github.run_id }}"
+            rm -rf "$STAGE_DIR"
+            mkdir -p "$STAGE_DIR"
 
-      - name: Copy helm to CI/CD server
+      - name: Copy helm to CI/CD server staging
         uses: appleboy/scp-action@v1
         with:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
           source: 'deploy/helm,deploy/kubectl'
-          target: ${{ secrets.CICD_PATH }}/dev/
+          target: ${{ secrets.CICD_PATH }}/dev/deploy/.stage_${{ github.run_id }}/
 
       - name: Deploy with Helm via dev-deploy.sh
         uses: garygrossgarten/github-action-ssh@0.9.0
@@ -183,6 +186,21 @@ jobs:
               exit 1
             fi
             cd "${CICD_BASE}/dev/deploy"
+
+            STAGE_DIR="${CICD_BASE}/dev/deploy/.stage_${{ github.run_id }}"
+            if [ ! -d "$STAGE_DIR/deploy/helm" ] || [ ! -d "$STAGE_DIR/deploy/kubectl" ]; then
+              echo "❌ ERROR: Staged helm/kubectl directories not found in $STAGE_DIR"
+              exit 1
+            fi
+
+            PREV_DIR="${CICD_BASE}/dev/deploy/.prev_${{ github.run_id }}"
+            rm -rf "$PREV_DIR"
+            mkdir -p "$PREV_DIR"
+            [ -d "./helm" ] && mv ./helm "$PREV_DIR/helm"
+            [ -d "./kubectl" ] && mv ./kubectl "$PREV_DIR/kubectl"
+            mv "$STAGE_DIR/deploy/helm" ./helm
+            mv "$STAGE_DIR/deploy/kubectl" ./kubectl
+            rm -rf "$STAGE_DIR" "$PREV_DIR"
 
             # 1. 서버에 최신 values-dev-custom.yaml 이 있으면 이를 최우선 사용하고 .bak 갱신
             if [ -f "./values-dev-custom.yaml" ]; then
@@ -224,6 +242,7 @@ jobs:
     needs: [changes, verify, build]
     if: failure()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out slack-notify action
         uses: actions/checkout@v4

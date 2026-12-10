@@ -29,6 +29,7 @@ jobs:
   backup:
     name: Manual CNPG Backup
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Check out source code

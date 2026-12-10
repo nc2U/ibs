@@ -23,8 +23,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  guard:
+    name: Enforce Environment Branch Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate target branch
+        run: |
+          if [ "${{ inputs.target_env }}" = "prod" ] && [ "${GITHUB_REF}" != "refs/heads/master" ]; then
+            echo "::error::Production deployment is only allowed from 'master' branch (current ref: ${GITHUB_REF})."
+            exit 1
+          fi
+
   verify:
     name: Verify Django
+    needs: guard
     if: ${{ !inputs.skip_verify }}
     uses: ./.github/workflows/ci-verify.yml
     with:
@@ -34,17 +47,12 @@ jobs:
 
   build_and_deploy:
     name: Image Build & Deploy
-    needs: verify
-    if: ${{ !failure() && !cancelled() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+    needs: [guard, verify]
+    timeout-minutes: 30
+    if: ${{ !failure() && !cancelled() && needs.guard.result == 'success' && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
     runs-on: ubuntu-latest
 
     steps:
-      - name: Enforce production branch guard
-        if: ${{ inputs.target_env == 'prod' && github.ref != 'refs/heads/master' }}
-        run: |
-          echo "::error::Production deployment is only allowed from 'master' branch (current ref: ${GITHUB_REF})."
-          exit 1
-
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -125,7 +133,8 @@ jobs:
 
   notify-verify-failure:
     name: Notify Verify Failure
-    needs: verify
+    needs: [guard, verify]
+    timeout-minutes: 5
     if: failure()
     runs-on: ubuntu-latest
     steps:

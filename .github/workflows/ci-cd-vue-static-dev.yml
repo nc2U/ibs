@@ -28,6 +28,7 @@ jobs:
     name: Build
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       # 레파지터리 체크 아웃 (verify job 과 동일한 커밋 보장)
@@ -114,11 +115,6 @@ jobs:
             exit 1
           fi
 
-          # console.log 제거 확인 (경고만)
-          if find assets -name "*.js" -exec grep -l 'console\.log' {} \; 2>/dev/null | grep -q .; then
-            echo "⚠️  WARNING: Console logs found in production build"
-          fi
-
           # sourcemap 제외 확인 (경고만)
           if find assets -name "*.map" 2>/dev/null | grep -q .; then
             echo "⚠️  WARNING: Sourcemap files found in production build"
@@ -142,29 +138,8 @@ jobs:
           source: 'app/django/static/dist_${{ github.run_number }}_${{ github.sha }}'
           target: ${{ secrets.CICD_PATH }}/dev/
 
-      # 디버깅: 업로드된 위치 확인
-      - name: Debug uploaded location
-        env:
-          BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
-        uses: garygrossgarten/github-action-ssh@0.9.0
-        with:
-          host: ${{ secrets.CICD_HOST }}
-          username: ${{ secrets.CICD_USER }}
-          password: ${{ secrets.CICD_PASS }}
-          command: |
-            set -euo pipefail
-            CICD_BASE="${{ secrets.CICD_PATH }}"
-            if [ -z "$CICD_BASE" ]; then
-              echo "❌ ERROR: CICD_PATH secret is empty"
-              exit 1
-            fi
-            echo "🔍 Searching for uploaded build..."
-            find "${CICD_BASE}/dev" -name "dist_${{ github.run_number }}_*" -type d
-            echo "---"
-            echo "Expected: ${CICD_BASE}/dev/app/django/static/dist_${{ github.run_number }}_${{ github.sha }}"
-
-      # SCP 후 파일 무결성 검증
-      - name: Verify upload integrity
+      # SCP 후 파일 무결성 검증 및 원자적 배포 (Symlink Swap)
+      - name: Verify upload & atomic symlink swap
         env:
           BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
         uses: garygrossgarten/github-action-ssh@0.9.0
@@ -184,7 +159,7 @@ jobs:
 
             echo "🔍 Verifying uploaded files for: $NEW_BUILD"
 
-            test -d "$NEW_BUILD" || { echo "❌ ERROR: Build directory not found"; exit 1; }
+            test -d "$NEW_BUILD" || { echo "❌ ERROR: Build directory not found: $NEW_BUILD"; exit 1; }
             test -f "$NEW_BUILD/index.html" || { echo "❌ ERROR: index.html not uploaded"; exit 1; }
             test -d "$NEW_BUILD/assets" || { echo "❌ ERROR: assets directory not uploaded"; exit 1; }
 
@@ -212,45 +187,19 @@ jobs:
             echo "  ✓ CSS files: $CSS_COUNT"
             echo "  ✓ Total assets: $ASSET_COUNT files"
 
-      # 원자적 배포 (Symlink Swap)
-      - name: Atomic deployment with symlink swap
-        env:
-          BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
-        uses: garygrossgarten/github-action-ssh@0.9.0
-        with:
-          host: ${{ secrets.CICD_HOST }}
-          username: ${{ secrets.CICD_USER }}
-          password: ${{ secrets.CICD_PASS }}
-          command: |
-            set -euo pipefail
-            CICD_BASE="${{ secrets.CICD_PATH }}"
-            if [ -z "$CICD_BASE" ]; then
-              echo "❌ ERROR: CICD_PATH secret is empty"
-              exit 1
-            fi
-            cd "${CICD_BASE}/dev/app/django/static"
-
-            NEW_BUILD="dist_${{ github.run_number }}_${{ github.sha }}"
-
             echo "📦 Deploying: $NEW_BUILD"
 
-            # 1. 새 빌드 디렉터리 존재 검증
-            if [ ! -d "$NEW_BUILD" ]; then
-              echo "❌ ERROR: Build directory not found: $NEW_BUILD"
-              exit 1
-            fi
-
-            # 2. 이전 활성 빌드 기록 (안전 롤백용)
+            # 1. 이전 활성 빌드 기록 (안전 롤백용)
             PREVIOUS_BUILD=""
             if [ -L "dist" ]; then
               PREVIOUS_BUILD=$(readlink dist || true)
               echo "Previous active build: $PREVIOUS_BUILD"
             fi
 
-            # 3. 진정한 원자적 심볼릭 링크 교체 (Atomic Symlink Swap - Zero Downtime)
+            # 2. 진정한 원자적 심볼릭 링크 교체 (Atomic Symlink Swap - Zero Downtime)
             ln -sfn "$NEW_BUILD" dist
 
-            # 4. 교체 무결성 검증
+            # 3. 교체 무결성 검증
             CURRENT_LINK=$(readlink dist 2>/dev/null || true)
             if [ "$CURRENT_LINK" != "$NEW_BUILD" ] || [ ! -d "dist" ]; then
               echo "❌ ERROR: Symlink swap failed or target broken! Attempting rollback..."
@@ -410,6 +359,7 @@ jobs:
     needs: verify
     if: failure()
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check out slack-notify action
         uses: actions/checkout@v4

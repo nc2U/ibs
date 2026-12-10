@@ -19,6 +19,7 @@ env:
 jobs:
   initial-setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       # Step 1: Checkout code
       - name: Checkout code
@@ -63,9 +64,13 @@ jobs:
       - name: Generate image tags
         id: meta
         run: |
+          FULL_SHA=$(git rev-parse HEAD)
           SHORT_SHA=$(git rev-parse --short=7 HEAD)
+          BUILD_TS="${{ github.run_number }}_${FULL_SHA}"
+          echo "full_sha=${FULL_SHA}" >> $GITHUB_OUTPUT
           echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
           echo "image_tag=${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "build_timestamp=${BUILD_TS}" >> $GITHUB_OUTPUT
           echo "Generated image tag: ${SHORT_SHA}"
 
       - name: Build and push Docker image
@@ -100,23 +105,22 @@ jobs:
       - name: Build Vue frontend
         env:
           NODE_ENV: production
-          BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
+          VITE_DROP_CONSOLE: true
+          BUILD_TIMESTAMP: ${{ steps.meta.outputs.build_timestamp }}
         run: |
           cd app/vue
           export BUILD_DIR="../django/static/dist_${BUILD_TIMESTAMP}"
           pnpm build-only
-          pnpm docs:build
 
       - name: Create deployment metadata
         env:
-          BUILD_TIMESTAMP: ${{ github.run_number }}_${{ github.sha }}
+          BUILD_TIMESTAMP: ${{ steps.meta.outputs.build_timestamp }}
         run: |
-          TARGET_COMMIT=$(git rev-parse HEAD)
           cd app/django/static
           cat > dist_${BUILD_TIMESTAMP}/deploy.json << EOF
           {
             "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
-            "commit": "${TARGET_COMMIT}",
+            "commit": "${{ steps.meta.outputs.full_sha }}",
             "build_number": "${{ github.run_number }}",
             "branch": "master",
             "workflow": "${{ github.workflow }}",
@@ -138,6 +142,11 @@ jobs:
               exit 1
             fi
             mkdir -p "${CICD_BASE}/prod/app/django/static" "${CICD_BASE}/prod/deploy"
+            if [ -f "${CICD_BASE}/prod/deploy/values-prod-custom.yaml" ]; then
+              cp "${CICD_BASE}/prod/deploy/values-prod-custom.yaml" "${CICD_BASE}/prod/deploy/values-prod-custom.yaml.bak"
+              chmod 600 "${CICD_BASE}/prod/deploy/values-prod-custom.yaml.bak"
+              echo "Backed up existing values-prod-custom.yaml to .bak"
+            fi
 
       - name: Copy Vue build to CICD server
         uses: appleboy/scp-action@v1
@@ -145,7 +154,7 @@ jobs:
           host: ${{ secrets.CICD_HOST }}
           username: ${{ secrets.CICD_USER }}
           password: ${{ secrets.CICD_PASS }}
-          source: 'app/django/static/dist_${{ github.run_number }}_${{ github.sha }}'
+          source: 'app/django/static/dist_${{ steps.meta.outputs.build_timestamp }}'
           target: ${{ secrets.CICD_PATH }}/prod/
 
       - name: Create symlink on CICD server
@@ -162,8 +171,8 @@ jobs:
               exit 1
             fi
             cd "${CICD_BASE}/prod/app/django/static"
-            ln -sfn dist_${{ github.run_number }}_${{ github.sha }} dist
-            echo "Symlink created: dist -> dist_${{ github.run_number }}_${{ github.sha }}"
+            ln -sfn dist_${{ steps.meta.outputs.build_timestamp }} dist
+            echo "Symlink created: dist -> dist_${{ steps.meta.outputs.build_timestamp }}"
             ls -la
 
       # Step 5: Deploy infrastructure with Helm
@@ -256,7 +265,29 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import sys
           from pathlib import Path
+
+          required_keys = [
+              "DATABASE_PASS",
+              "CICD_HOST",
+              "CICD_PATH",
+              "NFS_HOST",
+              "NFS_PATH",
+              "DOMAIN_NAME",
+              "EMAIL_HOST",
+              "EMAIL_HOST_USER",
+              "EMAIL_HOST_PASSWORD",
+              "EMAIL_DEFAULT_FROM",
+              "NFS_USER",
+              "NFS_PASS",
+              "AWS_ACCESS_KEY_ID",
+              "AWS_SECRET_ACCESS_KEY",
+          ]
+          missing = [k for k in required_keys if not os.environ.get(k, "").strip()]
+          if missing:
+              print(f"ERROR: Missing or empty required secrets: {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
 
           def y(val: str) -> str:
               return json.dumps(val, ensure_ascii=False)
@@ -352,8 +383,6 @@ jobs:
             fi
             cd "${CICD_BASE}/prod/deploy"
             chmod 600 values-prod-custom.yaml
-            cp values-prod-custom.yaml values-prod-custom.yaml.bak
-            chmod 600 values-prod-custom.yaml.bak
 
       - name: Deploy with Helm
         run: |
