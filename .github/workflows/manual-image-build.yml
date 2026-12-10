@@ -62,12 +62,12 @@ jobs:
           if [ "${{ inputs.target_env }}" = "prod" ]; then
             echo "ENV_NAMESPACE=ibs-prod" >> $GITHUB_ENV
             echo "IMAGE_TAG=latest" >> $GITHUB_ENV
-            echo "SHA_TAG=${SHORT_SHA}" >> $GITHUB_ENV
+            echo "SHA_TAG=${SHORT_SHA}-r${{ github.run_number }}" >> $GITHUB_ENV
             echo "DEPLOY_SCRIPT=prod-deploy.sh" >> $GITHUB_ENV
           else
             echo "ENV_NAMESPACE=ibs-dev" >> $GITHUB_ENV
             echo "IMAGE_TAG=dev-latest" >> $GITHUB_ENV
-            echo "SHA_TAG=dev-${SHORT_SHA}" >> $GITHUB_ENV
+            echo "SHA_TAG=dev-${SHORT_SHA}-r${{ github.run_number }}" >> $GITHUB_ENV
             echo "DEPLOY_SCRIPT=dev-deploy.sh" >> $GITHUB_ENV
 
             # Dev 환경: ci-verify 및 Prod 와 동일하게 고정된 requirements.txt 버전 사용

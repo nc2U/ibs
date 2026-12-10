@@ -35,6 +35,13 @@ jobs:
       helm: ${{ steps.filter.outputs.helm }}
       kubectl: ${{ steps.filter.outputs.kubectl }}
     steps:
+      - name: Enforce production branch guard
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/master" ]; then
+            echo "::error::Production deployment is only allowed from 'master' branch (current ref: ${GITHUB_REF})."
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
@@ -102,8 +109,8 @@ jobs:
           context: ${{ env.BUILD_CONTEXT }}
           file: ${{ env.DOCKERFILE_PATH }}
           push: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=django-prod
+          cache-to: type=gha,mode=max,scope=django-prod
           tags: |
             ${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.image_tag }}
             ${{ env.IMAGE_NAME }}:latest
@@ -160,7 +167,7 @@ jobs:
               exit 1
             fi
             STAGE_DIR="${CICD_BASE}/prod/deploy/.stage_${{ github.run_id }}"
-            rm -rf "$STAGE_DIR"
+            rm -rf "${CICD_BASE}/prod/deploy/.stage_"*
             mkdir -p "$STAGE_DIR"
 
       - name: Copy helm to CI/CD server staging

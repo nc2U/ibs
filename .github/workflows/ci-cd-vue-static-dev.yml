@@ -12,7 +12,7 @@ on:
 
 # 동일 환경에 대한 동시 정적 배포 경합 방지 (symlink swap 및 구 빌드 삭제 충돌 차단)
 concurrency:
-  group: ibs-vue-dev-deployment
+  group: ibs-dev-deployment
   cancel-in-progress: false
 
 jobs:
@@ -196,15 +196,18 @@ jobs:
               echo "Previous active build: $PREVIOUS_BUILD"
             fi
 
-            # 2. 진정한 원자적 심볼릭 링크 교체 (Atomic Symlink Swap - Zero Downtime)
-            ln -sfn "$NEW_BUILD" dist
+            # 2. 진정한 원자적 심볼릭 링크 교체 (POSIX rename(2) 기반 단일 원자 연산 - Zero Downtime)
+            ln -sfn "$NEW_BUILD" "dist.tmp.$$"
+            mv -Tf "dist.tmp.$$" dist
 
             # 3. 교체 무결성 검증
             CURRENT_LINK=$(readlink dist 2>/dev/null || true)
             if [ "$CURRENT_LINK" != "$NEW_BUILD" ] || [ ! -d "dist" ]; then
               echo "❌ ERROR: Symlink swap failed or target broken! Attempting rollback..."
+              rm -f "dist.tmp.$$"
               if [ -n "$PREVIOUS_BUILD" ] && [ -d "$PREVIOUS_BUILD" ]; then
-                ln -sfn "$PREVIOUS_BUILD" dist
+                ln -sfn "$PREVIOUS_BUILD" "dist.tmp.$$"
+                mv -Tf "dist.tmp.$$" dist
                 echo "⏪ Rolled back to previous build: $PREVIOUS_BUILD"
               fi
               exit 1
