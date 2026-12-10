@@ -49,7 +49,7 @@ export default defineConfig({
     },
   },
   esbuild: {
-    drop: process.env.VITE_DROP_CONSOLE === 'false' ? ['console', 'debugger'] : [],
+    drop: process.env.VITE_DROP_CONSOLE === 'true' ? ['console', 'debugger'] : [],
     target: 'esnext',
   },
   server: {
