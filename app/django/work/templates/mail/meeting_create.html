@@ -1,25 +1,24 @@
 {% load markdown_filters %}
-
-<style>
-    .logo-light { display: block !important; }
-    .logo-dark { display: none !important; }
-    @media (prefers-color-scheme: dark) {
-        .logo-light { display: none !important; }
-        .logo-dark { display: block !important; }
-    }
-    [data-ogsc] .logo-light { display: none !important; }
-    [data-ogsc] .logo-dark { display: block !important; }
-</style>
-
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0;">
 <table width="720" border="0" cellpadding="0" cellspacing="0"
        style="border-left: 1px solid rgb(226,226,225);border-right: 1px solid rgb(226,226,225);background-color: rgb(255,255,255);border-top:10px solid #348fe2; border-bottom:5px solid #348fe2;border-collapse: collapse;">
   <tbody>
+  <tr bgcolor="#ffffff" style="background-color: #ffffff; background-image: linear-gradient(#ffffff, #ffffff);">
+    <td colspan="2" bgcolor="#ffffff"
+        style="padding: 18px 30px; background-color: #ffffff; background-image: linear-gradient(#ffffff, #ffffff); border-bottom: 1px solid #e2e2e2;">
+      <img src="{{ settings.DOMAIN_HOST }}/static/common/images/logo-mail.png" alt="(주)대영아이비에스" height="44" style="display: block; border: 0; outline: none; text-decoration: none;">
+    </td>
+  </tr>
   <tr>
     <td colspan="2"
-        style="font-size:12px;padding:20px 30px;font-family: Arial,sans-serif;color: rgb(0,0,0);font-size: 14px;line-height: 20px;">
-      <img class="logo-light" src="{{ settings.DOMAIN_HOST }}/static/common/images/logo.png" alt="Light Logo" height="35" style="display:block;">
-      <img class="logo-dark" src="{{ settings.DOMAIN_HOST }}/static/common/images/logo-dark.png" alt="Dark Logo" height="35" style="display:none;">
-      <p style="margin-top: 25px;">[{{ user.username }}]님이 <b>{{ instance.project }}</b> 프로젝트에 <b>새 회의록</b>을 등록 하였습니다.</p>
+        style="padding: 18px 30px; font-family: Arial,sans-serif; color: rgb(0,0,0); font-size: 14px; line-height: 20px;">
+      <p style="margin: 0;">[{{ user.username }}]님이 <b>{{ instance.project }}</b> 프로젝트에 <b>새 회의록</b>을 등록 하였습니다.</p>
     </td>
   </tr>
   <tr style="border-top:1px solid #999; border-bottom:1px solid #999; background: #eee; height: 50px;">
@@ -103,3 +102,5 @@
   알림 설정을 변경하려면 여기를 클릭하세요:
   <a href="{{ settings.DOMAIN_HOST }}/#/manage/user/my/account">{{ settings.DOMAIN_HOST }}/#/manage/user/my/account</a>
 </span>
+</body>
+</html>
