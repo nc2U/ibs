@@ -42,47 +42,220 @@ class HomeTab extends ConsumerWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final pendingCount = ref.watch(pendingApprovalCountProvider);
 
-    return Column(
-      children: [
-        // ── 고정된 상단 통합 검색 바 (뒤로가기 스택 유지를 위해 context.push 사용) ───
-        Container(
-          color: context.colors.bgPrimary,
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+    return RefreshIndicator(
+      onRefresh: () => _handleRefresh(context, ref),
+      color: context.colors.accentWork,
+      backgroundColor: context.colors.bgCard,
+      child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          // ── 00. 사용자 인사 & 현황 브리핑 바 ────────────────────────────────
+          SliverToBoxAdapter(
+            child: _UserBriefingHeader(pendingCount: pendingCount),
+          ),
+
+          // ── 스크롤 시 상단에 고정되는 통합 검색 바 ─────────────────────────
+          SliverPersistentHeader(
+            pinned: true,
+            delegate: _StickySearchBarDelegate(
+              onTap: () => context.push(AppRoutes.search),
+              bgColor: context.colors.bgPrimary,
+              cardColor: context.colors.bgCard,
+              borderColor: context.colors.border,
+              accentColor: context.colors.accentWork,
+              mutedColor: context.colors.textMuted,
+            ),
+          ),
+
+          // ── 메인 대시보드 카드 & 채널 섹션 ────────────────────────────────
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+            sliver: SliverList(
+              delegate: SliverChildListDelegate([
+                // ── 01. 업무 관리 (Work Core — Azure Blue) ────────────────────
+                _HeroCard(
+                  categoryNum: '01',
+                  title: '업무 관리',
+                  englishTitle: 'WORK CORE',
+                  description: '워크스페이스 회의, 업무, 액션아이템 등 협업 관리',
+                  icon: Icons.task_alt_rounded,
+                  accentColor: context.colors.accentWork,
+                  gradientColors: isDark
+                      ? const [Color(0xFF232D42), Color(0xFF1B2334)]
+                      : const [Color(0xFFFFFFFF), Color(0xFFF0F9FF)],
+                  badgeText: '협업 시스템',
+                  onTap: () => context.go(AppRoutes.work),
+                ),
+                const SizedBox(height: 12),
+
+                // ── 02. 프로젝트 관리 (Project Core — Mint Emerald) ───────────
+                _HeroCard(
+                  categoryNum: '02',
+                  title: '프로젝트 관리',
+                  englishTitle: 'PROJECT CORE',
+                  description: '프로젝트 계약, 수납, 입출금, 부지 및 사업지 데이터',
+                  icon: Icons.business_center_rounded,
+                  accentColor: context.colors.accentProject,
+                  gradientColors: isDark
+                      ? const [Color(0xFF1F332E), Color(0xFF182824)]
+                      : const [Color(0xFFFFFFFF), Color(0xFFF0FDF4)],
+                  badgeText: '데이터 관리',
+                  onTap: () => context.go(AppRoutes.project),
+                ),
+                const SizedBox(height: 12),
+
+                // ── 03. 전자 결재 (Approval Core — Midnight Navy) ───────────
+                _HeroCard(
+                  categoryNum: '03',
+                  title: '전자결재',
+                  englishTitle: 'APPROVAL CORE',
+                  description: '기안/미결함, 승인/반려/위임, 모바일 전자서명 및 알림',
+                  icon: Icons.draw_rounded,
+                  accentColor: context.colors.accentApproval,
+                  gradientColors: isDark
+                      ? const [Color(0xFF1E2238), Color(0xFF171B2E)]
+                      : const [Color(0xFFFFFFFF), Color(0xFFEFF6FF)],
+                  badgeText: pendingCount > 0 ? '미결 $pendingCount건' : '결재 시스템',
+                  onTap: () => context.go(AppRoutes.approval),
+                ),
+                const SizedBox(height: 24),
+
+                // ── 채널 섹션 헤더 ───────────────────────────────────────────
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.campaign_rounded,
+                        size: 15,
+                        color: context.colors.textMuted,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        '채널',
+                        style: AppTextStyles.label.copyWith(
+                          color: context.colors.textMuted,
+                          letterSpacing: 1.0,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Divider(
+                          color: context.colors.border,
+                          thickness: 0.8,
+                          height: 1,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                // ── 채널 Quick Card 1: 소통 피드 ─────────────────────────────
+                _ChannelQuickCard(
+                  title: '소통 피드',
+                  subtitle: '워크스페이스 공지사항 및 게시판 소통',
+                  icon: Icons.forum_outlined,
+                  accentColor: context.colors.accentChannel,
+                  badgeText: '공지·게시판',
+                  onTap: () => context.go('${AppRoutes.channel}?section=0&tab=0'),
+                ),
+                const SizedBox(height: 10),
+
+                // ── 채널 Quick Card 2: 전사 라운지 & 온보딩 ────────────────
+                _ChannelQuickCard(
+                  title: '전사 라운지 & 온보딩',
+                  subtitle: '기업 철학·사명, 온보딩 로드맵, FAQ·기술지원',
+                  icon: Icons.domain_rounded,
+                  accentColor: context.colors.accentChannel,
+                  badgeText: '회사소개·가이드',
+                  onTap: () => context.go('${AppRoutes.channel}?section=1&tab=0'),
+                ),
+              ]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ── 스크롤 시 AppBar 바로 아래 고정되는 통합 검색 바 델리게이트 ─────────────────
+class _StickySearchBarDelegate extends SliverPersistentHeaderDelegate {
+  static const double _height = 67.0;
+
+  final VoidCallback onTap;
+  final Color bgColor;
+  final Color cardColor;
+  final Color borderColor;
+  final Color accentColor;
+  final Color mutedColor;
+
+  const _StickySearchBarDelegate({
+    required this.onTap,
+    required this.bgColor,
+    required this.cardColor,
+    required this.borderColor,
+    required this.accentColor,
+    required this.mutedColor,
+  });
+
+  @override
+  double get minExtent => _height;
+
+  @override
+  double get maxExtent => _height;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) {
+    return SizedBox.expand(
+      child: Container(
+        decoration: BoxDecoration(
+          color: bgColor,
+          border: Border(
+            bottom: BorderSide(color: borderColor, width: 1.0),
+          ),
+        ),
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+        child: Material(
+          color: cardColor,
           child: InkWell(
-            onTap: () => context.push(AppRoutes.search),
+            onTap: onTap,
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              alignment: Alignment.centerLeft,
               decoration: BoxDecoration(
-                color: context.colors.bgCard,
-                borderRadius: BorderRadius.zero,
-                border: Border.all(color: context.colors.border, width: 0.8),
+                border: Border.all(color: borderColor, width: 0.8),
               ),
               child: Row(
                 children: [
                   Icon(
                     Icons.search_rounded,
                     size: 20,
-                    color: context.colors.accentWork,
+                    color: accentColor,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
                       '통합 검색 (업무, 회의, 문서 등)...',
                       style: AppTextStyles.bodyMuted.copyWith(
-                        color: context.colors.textMuted,
+                        color: mutedColor,
                       ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),
                   Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 7, vertical: 2.5),
                     decoration: BoxDecoration(
-                      color: context.colors.accentWork.withAlpha(25),
+                      color: accentColor.withAlpha(25),
                       borderRadius: BorderRadius.circular(2),
                       border: Border.all(
-                        color: context.colors.accentWork.withAlpha(60),
+                        color: accentColor.withAlpha(60),
                         width: 0.6,
                       ),
                     ),
@@ -92,7 +265,7 @@ class HomeTab extends ConsumerWidget {
                         fontSize: 10,
                         fontWeight: FontWeight.w700,
                         letterSpacing: 0.5,
-                        color: context.colors.accentWork,
+                        color: accentColor,
                       ),
                     ),
                   ),
@@ -101,130 +274,17 @@ class HomeTab extends ConsumerWidget {
             ),
           ),
         ),
-        Divider(color: context.colors.border, height: 1),
-
-        // ── 스크롤 가능한 본문 영역 (당겨서 새로고침 지원) ────────────────────
-        Expanded(
-          child: RefreshIndicator(
-            onRefresh: () => _handleRefresh(context, ref),
-            color: context.colors.accentWork,
-            backgroundColor: context.colors.bgCard,
-            child: SingleChildScrollView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  // ── 00. 사용자 인사 & 현황 브리핑 바 ────────────────────────
-                  _UserBriefingHeader(pendingCount: pendingCount),
-                  const SizedBox(height: 14),
-
-                  // ── 01. 업무 관리 (Work Core — Azure Blue) ──────────────────
-                  _HeroCard(
-                    categoryNum: '01',
-                    title: '업무 관리',
-                    englishTitle: 'WORK CORE',
-                    description: '워크스페이스 회의, 업무, 액션아이템 등 협업 관리',
-                    icon: Icons.task_alt_rounded,
-                    accentColor: context.colors.accentWork,
-                    gradientColors: isDark
-                        ? const [Color(0xFF232D42), Color(0xFF1B2334)]
-                        : const [Color(0xFFFFFFFF), Color(0xFFF0F9FF)],
-                    badgeText: '협업 시스템',
-                    onTap: () => context.go(AppRoutes.work),
-                  ),
-                  const SizedBox(height: 12),
-
-                  // ── 02. 프로젝트 관리 (Project Core — Mint Emerald) ─────────
-                  _HeroCard(
-                    categoryNum: '02',
-                    title: '프로젝트 관리',
-                    englishTitle: 'PROJECT CORE',
-                    description: '프로젝트 계약, 수납, 입출금, 부지 및 사업지 데이터',
-                    icon: Icons.business_center_rounded,
-                    accentColor: context.colors.accentProject,
-                    gradientColors: isDark
-                        ? const [Color(0xFF1F332E), Color(0xFF182824)]
-                        : const [Color(0xFFFFFFFF), Color(0xFFF0FDF4)],
-                    badgeText: '데이터 관리',
-                    onTap: () => context.go(AppRoutes.project),
-                  ),
-                  const SizedBox(height: 12),
-
-                  // ── 03. 전자 결재 (Approval Core — Midnight Navy) ─────────────
-                  _HeroCard(
-                    categoryNum: '03',
-                    title: '전자결재',
-                    englishTitle: 'APPROVAL CORE',
-                    description: '기안/미결함, 승인/반려/위임, 모바일 전자서명 및 알림',
-                    icon: Icons.draw_rounded,
-                    accentColor: context.colors.accentApproval,
-                    gradientColors: isDark
-                        ? const [Color(0xFF1E2238), Color(0xFF171B2E)]
-                        : const [Color(0xFFFFFFFF), Color(0xFFEFF6FF)],
-                    badgeText: pendingCount > 0 ? '미결 $pendingCount건' : '결재 시스템',
-                    onTap: () => context.go(AppRoutes.approval),
-                  ),
-                  const SizedBox(height: 24),
-
-                  // ── 채널 섹션 헤더 ─────────────────────────────────────────
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.campaign_rounded,
-                          size: 15,
-                          color: context.colors.textMuted,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '채널',
-                          style: AppTextStyles.label.copyWith(
-                            color: context.colors.textMuted,
-                            letterSpacing: 1.0,
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Divider(
-                            color: context.colors.border,
-                            thickness: 0.8,
-                            height: 1,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-
-                  // ── 채널 Quick Card 1: 소통 피드 ───────────────────────────
-                  _ChannelQuickCard(
-                    title: '소통 피드',
-                    subtitle: '워크스페이스 공지사항 및 게시판 소통',
-                    icon: Icons.forum_outlined,
-                    accentColor: context.colors.accentChannel,
-                    badgeText: '공지·게시판',
-                    onTap: () => context.go('${AppRoutes.channel}?section=0&tab=0'),
-                  ),
-                  const SizedBox(height: 10),
-
-                  // ── 채널 Quick Card 2: 전사 라운지 & 온보딩 ──────────────
-                  _ChannelQuickCard(
-                    title: '전사 라운지 & 온보딩',
-                    subtitle: '기업 철학·사명, 온보딩 로드맵, FAQ·기술지원',
-                    icon: Icons.domain_rounded,
-                    accentColor: context.colors.accentChannel,
-                    badgeText: '회사소개·가이드',
-                    onTap: () => context.go('${AppRoutes.channel}?section=1&tab=0'),
-                  ),
-                  const SizedBox(height: 16),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
+      ),
     );
+  }
+
+  @override
+  bool shouldRebuild(covariant _StickySearchBarDelegate oldDelegate) {
+    return bgColor != oldDelegate.bgColor ||
+        cardColor != oldDelegate.cardColor ||
+        borderColor != oldDelegate.borderColor ||
+        accentColor != oldDelegate.accentColor ||
+        mutedColor != oldDelegate.mutedColor;
   }
 }
 
@@ -242,12 +302,8 @@ class _UserBriefingHeader extends ConsumerWidget {
     final unreadChat = ref.watch(totalUnreadChatCountProvider).valueOrNull ?? 0;
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: context.colors.bgCard,
-        borderRadius: BorderRadius.zero,
-        border: Border.all(color: context.colors.border, width: 0.8),
-      ),
+      color: context.colors.bgPrimary,
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -355,7 +411,7 @@ class _BriefingChip extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
         decoration: BoxDecoration(
-          color: hasItems ? color.withAlpha(20) : context.colors.bgPrimary,
+          color: hasItems ? color.withAlpha(20) : context.colors.bgCard,
           borderRadius: BorderRadius.zero,
           border: Border.all(
             color: hasItems ? color.withAlpha(80) : context.colors.border,
