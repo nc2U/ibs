@@ -31,6 +31,7 @@ import '../../features/chat/data/models/chat_model.dart';
 import '../../features/chat/presentation/chat_room_list_screen.dart';
 import '../../features/chat/presentation/chat_room_screen.dart';
 import '../../features/todo/presentation/todo_screen.dart';
+import '../../features/hq/presentation/hq_ledger_screen.dart';
 
 // ── Route 이름 상수 ─────────────────────────────────────────────────────────────
 abstract class AppRoutes {
@@ -51,6 +52,7 @@ abstract class AppRoutes {
   static const chat         = '/chat';
   static const chatRoom     = '/chat/:roomId';
   static const profile      = '/profile';
+  static const hq           = '/hq';
 }
 
 final rootNavigatorKey = GlobalKey<NavigatorState>(debugLabel: 'rootNavigatorKey');
@@ -183,6 +185,12 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       GoRoute(
         path: AppRoutes.profile,
         builder: (ctx, state) => const ProfileScreen(),
+      ),
+
+      // 본사 관리 > 회계 조회 (Shell 밖 — 독립 AppBar 보유, 접근 권한은 화면 내부에서 hqAccessProvider로 검증)
+      GoRoute(
+        path: AppRoutes.hq,
+        builder: (ctx, state) => const HqLedgerScreen(),
       ),
 
       // ── ShellRoute: 하단 탭바 유지 ─────────────────────────────────────────

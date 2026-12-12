@@ -46,7 +46,11 @@ abstract class ApiEndpoints {
   static const String contracts     = '/api/v1/contract/';
 
   // ── Ledger ───────────────────────────────────────
-  static const String ledgers       = '/api/v1/ledger/';
+  static const String ledgers            = '/api/v1/ledger/';
+  static const String companies          = '/api/v1/company/';
+  static const String hqBankAccounts     = '/api/v1/ledger/company-bank-account/';
+  static const String hqTransactions     = '/api/v1/ledger/company-transaction/';
+  static const String hqBalanceByAccount = '/api/v1/ledger/company-transaction/balance_by_account/';
 
   // ── Approval ─────────────────────────────────────
   static const String approvalDocCategories    = '/api/v1/approval-doc-category/';

@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../../core/constants/app_text_styles.dart';
+import '../../hq/providers/hq_ledger_provider.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/notification_provider.dart';
 import '../../../core/router/app_router.dart';
@@ -9,6 +10,7 @@ import '../../../core/theme/app_colors_extension.dart';
 import '../../../core/widgets/notification_sheet.dart';
 import '../../approval/providers/approval_providers.dart';
 import '../../chat/providers/chat_provider.dart';
+import '../../project/providers/project_provider.dart';
 import '../../todo/presentation/providers/todo_provider.dart';
 
 /// 홈 탭 — 3대 카테고리 히어로 카드 + 채널(공지/게시판) 퀵 카드
@@ -18,6 +20,7 @@ class HomeTab extends ConsumerWidget {
 
   Future<void> _handleRefresh(BuildContext context, WidgetRef ref) async {
     try {
+      ref.invalidate(myProjectsProvider);
       ref.invalidate(totalUnreadChatCountProvider);
       ref.invalidate(chatRoomsProvider);
       await Future.wait([
@@ -300,6 +303,7 @@ class _UserBriefingHeader extends ConsumerWidget {
     final unreadNotif = ref.watch(unreadNotificationCountProvider);
     final pendingTodo = ref.watch(pendingTodoCountProvider);
     final unreadChat = ref.watch(totalUnreadChatCountProvider).valueOrNull ?? 0;
+    final hasHqAccess = ref.watch(hqAccessProvider);
 
     return Container(
       color: context.colors.bgPrimary,
@@ -347,43 +351,93 @@ class _UserBriefingHeader extends ConsumerWidget {
             ],
           ),
           const SizedBox(height: 10),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                _BriefingChip(
-                  label: '결재 대기',
-                  count: pendingCount,
-                  color: context.colors.accentApproval,
-                  onTap: () => context.go(AppRoutes.approval),
-                ),
-                const SizedBox(width: 8),
-                _BriefingChip(
-                  label: '새 알림',
-                  count: unreadNotif,
-                  color: context.colors.accentWork,
-                  onTap: () => NotificationSheet.show(context),
-                ),
-                const SizedBox(width: 8),
-                _BriefingChip(
-                  label: '할일',
-                  count: pendingTodo,
-                  color: context.colors.accentProject,
-                  onTap: () => context.push(AppRoutes.todo),
-                ),
-                if (unreadChat > 0) ...[
-                  const SizedBox(width: 8),
-                  _BriefingChip(
-                    label: '새 메시지',
-                    count: unreadChat,
-                    color: Colors.redAccent,
-                    onTap: () => context.push(AppRoutes.chat),
+          Row(
+            children: [
+              Expanded(
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      _BriefingChip(
+                        label: '결재 대기',
+                        count: pendingCount,
+                        color: context.colors.accentApproval,
+                        onTap: () => context.go(AppRoutes.approval),
+                      ),
+                      const SizedBox(width: 8),
+                      _BriefingChip(
+                        label: '새 알림',
+                        count: unreadNotif,
+                        color: context.colors.accentWork,
+                        onTap: () => NotificationSheet.show(context),
+                      ),
+                      const SizedBox(width: 8),
+                      _BriefingChip(
+                        label: '할일',
+                        count: pendingTodo,
+                        color: context.colors.accentProject,
+                        onTap: () => context.push(AppRoutes.todo),
+                      ),
+                      if (unreadChat > 0) ...[
+                        const SizedBox(width: 8),
+                        _BriefingChip(
+                          label: '새 메시지',
+                          count: unreadChat,
+                          color: Colors.redAccent,
+                          onTap: () => context.push(AppRoutes.chat),
+                        ),
+                      ],
+                    ],
                   ),
-                ],
+                ),
+              ),
+              // 본사 관리 진입 버튼 (최고관리자 / 본사 회계 조회 권한자에게만 노출)
+              if (hasHqAccess) ...[
+                const SizedBox(width: 8),
+                _HqEntryButton(onTap: () => context.push(AppRoutes.hq)),
               ],
-            ),
+            ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 본사 관리 진입 버튼 — 브리핑 칩(건수 표시)과 구분되도록 채움 스타일의 고정 버튼
+class _HqEntryButton extends StatelessWidget {
+  final VoidCallback onTap;
+
+  const _HqEntryButton({required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final color = context.colors.accentCorp;
+    return Material(
+      color: color,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+          decoration: BoxDecoration(
+            border: Border.all(color: color, width: 0.6),
+          ),
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.account_balance_outlined, size: 12, color: Colors.white),
+              SizedBox(width: 4),
+              Text(
+                '본사 관리',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.white,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
