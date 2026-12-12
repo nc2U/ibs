@@ -1,484 +1,327 @@
-[![Build](https://github.com/nc2U/ibs/actions/workflows/ci-cd-django-helm-prod.yml/badge.svg)](https://github.com/nc2U/ibs/actions)
-[![Build](https://github.com/nc2U/ibs/actions/workflows/ci-cd-vue-static-prod.yml/badge.svg)](https://github.com/nc2U/ibs/actions)
-[![Build](https://github.com/nc2U/ibs/actions/workflows/ci-cd-flutter-prod.yml/badge.svg)](https://github.com/nc2U/ibs/actions)
+[![Django Prod](https://github.com/nc2U/ibs/actions/workflows/ci-cd-django-helm-prod.yml/badge.svg)](https://github.com/nc2U/ibs/actions/workflows/ci-cd-django-helm-prod.yml)
+[![Vue Prod](https://github.com/nc2U/ibs/actions/workflows/ci-cd-vue-static-prod.yml/badge.svg)](https://github.com/nc2U/ibs/actions/workflows/ci-cd-vue-static-prod.yml)
+[![Flutter Prod](https://github.com/nc2U/ibs/actions/workflows/ci-cd-flutter-prod.yml/badge.svg)](https://github.com/nc2U/ibs/actions/workflows/ci-cd-flutter-prod.yml)
+[![CI Verify](https://github.com/nc2U/ibs/actions/workflows/ci-verify.yml/badge.svg)](https://github.com/nc2U/ibs/actions/workflows/ci-verify.yml)
 ![License](https://img.shields.io/github/license/nc2U/ibs)
 ![Last Commit](https://img.shields.io/github/last-commit/nc2U/ibs)
 ![Issues](https://img.shields.io/github/issues/nc2U/ibs)
 ![Stars](https://img.shields.io/github/stars/nc2U/ibs)
 ![Forks](https://img.shields.io/github/forks/nc2U/ibs)
 
-# Django 6.x + Vue3 using Nginx + PostgreSQL (deploy as Docker or Kubernetes)
+# IBS (Integrated Business System)
 
-## Deploy Using Docker
+IBS is an integrated enterprise management platform for real estate development and construction projects, contracts, payments, cash flow, electronic approvals, internal messaging, and collaborative workspaces.
 
-#### Requirement in your system
+## Repository Structure & Tech Stack
 
-- docker
-- docker-compose
-- node (with pnpm)
+| Component | Path | Tech Stack |
+| :--- | :--- | :--- |
+| **Backend API & ASGI** | `app/django/` | Django 6.1 (Python 3.14), DRF + SimpleJWT, Daphne (ASGI + Channels WebSocket), Celery + Redis, PostgreSQL 18 (`pg_trgm`) |
+| **Web Frontend** | `app/vue/` | Vue 3.5, Vite 7, TypeScript 5.8, Vuetify 4, CoreUI, Pinia, Vitest |
+| **User Manual** | `app/vue/docs/` | VitePress operations and user manual |
+| **Mobile App** | `app/flutter/` | Flutter (`mobile_ibs`, Dart `>=3.9.2 <4.0.0`), Riverpod, GoRouter |
+| **Infrastructure & CI/CD** | `deploy/` | Docker Compose, multi-stage Dockerfiles, Kubernetes/K3s Helm chart (`cnpg`, `web`, `redis`, `nginx`), kubectl manifests, deploy/backup scripts |
+| **Local Volumes** | `volume/` | Local persistence, database backups, and PostgreSQL initialization scripts |
 
-### Usage
+---
 
-#### 1. Clone this Repository
+## Local Development (Docker Compose)
 
-```bash
-git clone https://github.com/nc2U/ibs
-cd ibs/deploy
-```
+### Prerequisites
 
-#### 2. Copy docker-compose.yml
+- Docker with Compose v2 (`docker compose`)
+- Node.js 24+ with `pnpm` 11+ (for Vue frontend and VitePress manual)
+- Flutter SDK `>=3.47.0` (optional, for mobile development)
 
-```bash
-cd deploy
-cp docker-compose.yml.tmpl docker-compose.yml
-```
-
-#### 3. Write environments in docker-compose.yml
-
-Check what must be defined in a docker-compose.yml file.
-
-- required:
-    - POSTGRES_DB
-    - POSTGRES_USER
-    - POSTGRES_PASSWORD
-    - MYSQL_DATABASE
-    - MYSQL_USER
-    - MYSQL_PASSWORD
-    - MYSQL_ROOT_PASSWORD
-    - DATABASE_TYPE
-    - DATABASE_NAME
-    - DATABASE_USER
-    - DATABASE_PASSWORD
-    - DOMAIN_NAME
-    - EMAIL_HOST
-    - EMAIL_PORT
-    - EMAIL_HOST_USER
-    - EMAIL_HOST_PASSWORD
-    - DEFAULT_FROM_EMAIL
-    - DJANGO_SETTINGS_MODULE
-
-Enter the actual data for your environment as described in the following items.
-If you use a database image such as postgresql with Docker, be sure to use the default port.
-
-- postgres:
-    - POSTGRES_DB: my-db-name # **postgres database information**
-    - POSTGRES_USER: my-db-user # **postgresql database information**
-    - POSTGRES_PASSWORD: my-db-password # **postgresql database information**
-
-- master:
-    - MYSQL_DATABASE: my-db-name # **mysql database information**
-    - MYSQL_USER: my-db-user # **mysql database information**
-    - MYSQL_PASSWORD: my-db-password # **mysql database information**
-    - MYSQL_ROOT_PASSWORD: my-db-root-password # **mysql database information**
-    - TZ: Asia/Seoul # **mysql database information**
-
-- web:
-    - DATABASE_TYPE: postgres # **postgres, default = postgres, db to use**
-    - DATABASE_NAME: my-db-name # **mysql database information**
-    - DATABASE_USER: my-db-user # **mysql database information**
-    - DATABASE_PASSWORD: my-db-password # **mysql database information**
-    - DOMAIN_NAME: my-domain-name # **https://my-domain.com/**
-    - EMAIL_HOST: **your-smtp-server.com**
-    - EMAIL_PORT: 588 # **default is 587**
-    - EMAIL_HOST_USER: **your-access-id-or-email**
-    - EMAIL_HOST_PASSWORD: **your-access-password**
-    - DEFAULT_FROM_EMAIL: **your-email@example.com**
-    - DJANGO_SETTINGS_MODULE: app.settings # **django settings mode**
-
-#### 4. Build & Run Docker Compose
-
-#### Build and run
+### 1. Clone the Repository
 
 ```bash
-docker-compose up -d --build
+git clone https://github.com/nc2U/ibs.git
+cd ibs
 ```
 
-#### 5. Set environment
+### 2. Configure Django Environment (`.env`)
+
+Create `app/django/.env` **before** starting Docker Compose, as both `web` and `celery` containers load it via `env_file`.
 
 ```bash
-cd ../app/django
-
-cp env .env
-vi .env # ... & Set each setting value as below. You should replace the value of each item with your own value.
+cp app/django/env app/django/.env
 ```
 
-```dotenv
-### FOR DJANGO APP ----------------------------------------------------------------------------------
-SECRET_KEY='Du_qJwGzWqVo2...'      # required, Set random characters of at least 50 characters.
-DEBUG=                             # default=False
-ALLOWED_HOSTS=                     # default=*, set the like this -> host1,host2,host3...
+Edit `app/django/.env` using [`app/django/env`](app/django/env) as a reference:
 
-DATABASE_TYPE=                     # default=postgres, set the helm chart values.global.dbType
-DATABASE_USER=ibs_user             # required, This name is referenced when releasing helm.
-DATABASE_PASSWORD=my_secret        # default='', set the helm chart values.global.dbPassword
+- **Core Django**:
+  - `SECRET_KEY` (required; random string of at least 50 characters)
+  - `RRN_ENCRYPTION_KEYS` (required in production; Fernet key(s) for contractor RRN encryption, comma-separated for key rotation)
+  - `RRN_HASH_KEY` (optional; HMAC-SHA256 secret for RRN deduplication, defaults to the first key in `RRN_ENCRYPTION_KEYS`)
+  - `DEBUG` (`True` for local dev, `False` for production)
+  - `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS` (comma-separated)
+- **Database**:
+  - `DATABASE_TYPE` (`postgres`), `DATABASE_NAME`, `DATABASE_USER`, `DATABASE_PASSWORD`
+  - Note: [`deploy/docker-compose.yml`](deploy/docker-compose.yml) sets container-level `DATABASE_*`, `REDIS_URL`, `CELERY_*`, and `DJANGO_SETTINGS_MODULE=_config.settings` overrides for local containers.
+- **Domain & Email**:
+  - `DOMAIN_HOST`, `DOMAIN_NAME`, `SESSION_COOKIE_DOMAIN`, `CSRF_COOKIE_DOMAIN`
+  - `EMAIL_HOST`, `EMAIL_PORT` (default `587`), `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `DEFAULT_FROM_EMAIL`
+- **Optional Integrations**:
+  - **Object Storage (MinIO / S3)**: `AWS_STORAGE_BUCKET_NAME`, `AWS_S3_ACCESS_KEY_ID`, `AWS_S3_SECRET_ACCESS_KEY`, `AWS_S3_ENDPOINT_URL`, `AWS_REGION`, `AWS_QUERYSTRING_EXPIRE` (falls back to local `FileSystemStorage` when unset)
+  - **Firebase Push (FCM)**: `FIREBASE_CREDENTIALS_BASE64`
+  - **SMS (iwinv)**: `IWINV_API_KEY`, `IWINV_AUTH_KEY`, `IWINV_REGISTERED_SENDER_NUMBERS`
+  - **AI (Gemini)**: `GEMINI_API_KEY`
+  - **B2B Bank API (CODEF)**: `CODEF_CLIENT_ID`, `CODEF_CLIENT_SECRET`, `CODEF_HOST`, `CODEF_PUBLIC_KEY`
+  - **GitHub API Dispatch**: `GITHUB_TOKEN`
 
-DOMAIN_HOST=https://abc.com        # default=http://localhost/, set the helm chart values.global.domainHost
-DOMAIN_NAME=abc.com                # default=localhost, Representative domain when using multiple hosts via Ingress
+### 3. Prepare `deploy/docker-compose.yml`
 
-EMAIL_HOST=my.email.com            # required, set the helm chart values.global.emailHost
-EMAIL_HOST_USER=mail_user          # required, set the helm chart values.global.emailHostUser
-EMAIL_HOST_PASSWORD=my_secret      # required, set the helm chart values.global.emailHostPassword
-DEFAULT_FROM_EMAIL=admin@host.com  # required, set the helm chart values.global.defaultFromEmail
-
-### FOR DEPLOYMENT ------------------------------------------------------------------------------------
-CICD_HOST=12.345.67.890            # required, nfs server for django app source & database data
-CICD_USER=cicd_user
-CICD_PASS=my_password
-CICD_PATH=/mnt/nfs/ibs             # path where set the django source
-
-NFS_HOST=22.333.44.555             # required, nfs server for database backup files & django media files
-NFS_USER=nfs_user
-NFS_PASS=nfs_password
-NFS_PATH=/mnt/nfs/ibs              # path where set the django media files & backup files
-```
-
-#### 6. Migrate & Basic Settings
-
-#### Migrations & Migrate settings (After build to db & web)
-
-The commands below sequentially run the `python manage.py makemigrations` and `python manage.py migrate` commands.
+If setting up from the template, copy [`deploy/.docker-compose.yml`](deploy/.docker-compose.yml) to [`deploy/docker-compose.yml`](deploy/docker-compose.yml) and update the database credentials as needed:
 
 ```bash
-cd ../../deploy
-docker-compose exec web sh migrate.sh
+cp deploy/.docker-compose.yml deploy/docker-compose.yml
 ```
 
-#### Static file Setting
+The Compose stack runs 5 services:
+
+- `postgres`: PostgreSQL database (`Asia/Seoul`)
+- `redis`: `redis:7-alpine` (cache, Celery broker/backend, Channels layer)
+- `web`: Django 6.1 on Python 3.14 + Daphne ASGI (`_config.asgi:application`, `DJANGO_SETTINGS_MODULE=_config.settings`)
+- `celery`: Celery worker (`celery -A _config worker --loglevel=info --concurrency=4`)
+- `nginx`: Reverse proxy on port `80`, mounting `app/django/static` and `app/django/media`
+
+### 4. Build and Start Containers
 
 ```bash
-docker-compose exec web python manage.py collectstatic
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-※ Place your Django project in the **django** directory and develop it.
+### 5. Run Migrations, Static Files & Verification
 
-#### Vue (Single Page Application) Development
+> **Note**: IBS uses `GinIndex` in Django models, which requires the PostgreSQL `pg_trgm` extension (`CREATE EXTENSION IF NOT EXISTS pg_trgm;`) enabled on both `template1` and your target database.
+
+Run database migrations inside the `web` container:
 
 ```bash
-cd ../app/vue
-pnpm i    # npm i (or) yarn
+docker compose -f deploy/docker-compose.yml exec web sh migrate.sh
 ```
 
-Vue application development -> node dev server on.
+- `sh migrate.sh` runs `python manage.py migrate --database=default`.
+- Use `sh migrate.sh -m` only when intentionally generating new model migrations (`makemigrations` + `migrate`).
+
+Collect static files:
 
 ```bash
-pnpm dev    # npm run dev (or) yarn dev
+docker compose -f deploy/docker-compose.yml exec web python manage.py collectstatic --noinput
 ```
 
-or Vue application deploy -> node build
+(Optional) Load initial seed data:
 
 ```bash
-pnpm build    # npm run build (or) yarn build
+docker compose -f deploy/docker-compose.yml exec web sh -c "cd ibs/fixtures && sh loaddata.sh"
 ```
 
-## Or Deploy Using Kubernetes
-
-#### Requirement
-
-- Kubernetes cluster
-- Helm
-- CI/CD server with helm installed
-- NFS Storage server (ip)
-- domain (to deploy)
-- GitHub account (for using GitHub Actions)
-- Docker hub account
-- Slack incoming url
-
-### Usage
-
-#### 1. Preparation
-
-###### Kubernetes cluster
-
-Configure a Kubernetes cluster by setting up the required number of nodes.
-
-###### CI/CD server
-
-The ci/cd server uses the master node of the Kubernetes cluster or a separate server or PC.
-
-If you use the master node in the cluster as a ci/cd server, set up external access through ssh and install helm on the
-master node.
-
-If you are using a server or PC outside the cluster, configure it to connect via ssh from outside, install, kubectl &
-helm, and then copy and configure the kubeconfig file to the user's home directory to access and control the master
-node.
-
-Check the IP or domain that can access the ci/cd server.
-
-###### NFS storage server
-
-For the nfs storage server, it is recommended to prepare a separate server if a large amount of data is used in the
-future, but you can also use the cluster's master node or ci/cd server.
-
-Install the necessary packages according to the operating system on the server to be used as a storage server, run it as
-an NFS server, and connect it to the Kubernetes cluster nodes.
-
-Also, enable connection via ssh and check the accessible IP or domain.
-
-###### Domain & DNS setting
-
-Secure the domain to be used for this project and connect each cluster node to the domain.
-
-###### installing the cert-manager Chart
-
-Full installation instructions, including details on how to configure extra functionality in cert-manager, can be found
-in the [installation docs](https://cert-manager.io/docs/releases/).
-
-Before installing the chart, you must first install the cert-manager CustomResourceDefinition resources. This is
-performed in a separate step to allow you to easily uninstall and reinstall cert-manager without deleting your installed
-custom resources. (Please use version 17. *, as version 18.* has compatibility issues with the current version of
-ingress-nginx Release.)
+Run Django system checks, migration checks, and tests:
 
 ```bash
-$ kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.17.4/cert-manager.crds.yaml
+docker compose -f deploy/docker-compose.yml exec web python manage.py check
+docker compose -f deploy/docker-compose.yml exec web python manage.py makemigrations --check --dry-run
+docker compose -f deploy/docker-compose.yml exec web python manage.py test --noinput
 ```
 
-To install the chart with the release name `cert-manager`:
+---
+
+## Frontend & User Manual (Vue 3 / VitePress)
+
+All frontend commands run inside `app/vue/`:
 
 ```bash
-## Add the Jetstack Helm repository
-
-$ helm repo add jetstack https://charts.jetstack.io --force-update
-
-## Install the cert-manager helm chart
-
-$ helm install cert-manager --namespace cert-manager --version v1.17.4 jetstack/cert-manager --create-namespace
+cd app/vue
+pnpm install
 ```
 
-###### installing the ingress-nginx Chart
+### Development & Build
 
-Get repo info
+```bash
+pnpm dev                   # Start Vite dev server
+pnpm build                 # Run type-check and build-only in parallel (outputs to app/django/static/dist)
+```
+
+### Lint, Type Check & Unit Tests
+
+```bash
+pnpm lint:check            # ESLint check (CI gate; use `pnpm lint` to auto-fix)
+pnpm type-check            # TypeScript check (vue-tsc --noEmit)
+pnpm exec vitest run       # Single-run unit tests (avoid `pnpm test:unit`, which starts watch mode)
+```
+
+### User Manual (VitePress)
+
+```bash
+pnpm docs:dev              # Start VitePress dev server
+pnpm docs:build            # Build static manual docs
+```
+
+---
+
+## Mobile App (Flutter)
+
+All mobile commands run inside `app/flutter/`:
+
+```bash
+cd app/flutter
+flutter pub get
+flutter analyze
+flutter test
+flutter run
+```
+
+---
+
+## Deployment on Kubernetes (K3s + Helm)
+
+### Requirements
+
+- Kubernetes / K3s cluster
+- `kubectl` and Helm 3
+- CI/CD host with SSH access and `kubeconfig` configured
+- NFS storage server and MinIO / S3-compatible object storage
+- Registered domain and DNS records pointing to your ingress
+- GitHub repository with Actions enabled
+- Docker Hub account (`nc2u/django`)
+- Slack Incoming Webhook URL (optional, for CI/CD notifications)
+
+### 1. Cluster Prerequisites (Add-ons)
+
+Install the cluster-level controllers once before deploying the IBS Helm chart.
+
+#### cert-manager
+
+Install `v1.17.4` (`v1.17.*` is recommended over `v1.18.*` for compatibility with the current `ingress-nginx` release). See [`deploy/kubectl/README.md`](deploy/kubectl/README.md) for `ClusterIssuer` and TLS setup.
+
+```bash
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.17.4/cert-manager.crds.yaml
+
+helm repo add jetstack https://charts.jetstack.io --force-update
+helm install cert-manager jetstack/cert-manager \
+  --namespace cert-manager \
+  --version v1.17.4 \
+  --create-namespace
+```
+
+#### ingress-nginx
 
 ```bash
 helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx
 helm repo update
+helm install ingress-nginx ingress-nginx/ingress-nginx \
+  --namespace ingress-nginx \
+  --create-namespace
 ```
 
-install Chart
+#### CloudNativePG Operator (`cnpg`)
+
+Required by the [`deploy/helm/charts/cnpg`](deploy/helm/charts/cnpg/README.md) subchart:
 
 ```bash
-helm install ingress-nginx -n ingress-nginx ingress-nginx/ingress-nginx --create-namespace
+helm repo add cnpg https://cloudnative-pg.github.io/charts
+helm repo update
+helm install cnpg-operator cnpg/cloudnative-pg \
+  --namespace cnpg-system \
+  --create-namespace
 ```
 
-#### 2. Deploy
+> **Note**: `nfs-subdir-external-provisioner` is automatically installed into `kube-system` by the initial setup workflows and deploy scripts if not already present.
 
-##### Deploy using GitHub action (Full auto)
+### 2. Option A — Automated Deployment via GitHub Actions (Recommended)
 
-###### GitHub & DockerHub account, Slack incoming url
+#### Repository Secrets
 
-Use an existing GitHub account or create a new one and fork this project.
+Configure the following secrets in **Settings > Secrets and variables > Actions**:
 
-Afterward, go to the Settings > Secrets and variables > Actions menu and click the 'New repository secret' button to
-create Repository secrets with the keys and values below.
+| Category | Secrets |
+| :--- | :--- |
+| **Kubernetes & CI/CD Host** | `KUBE_CONFIG`, `CICD_HOST`, `CICD_USER`, `CICD_PASS`, `CICD_PATH` |
+| **NFS Storage** | `NFS_HOST`, `NFS_USER`, `NFS_PASS`, `NFS_PATH`, `NFS_SERVER` *(optional; defaults to `CICD_HOST`)* |
+| **Database, Domain & Mail** | `DATABASE_PASS`, `DOMAIN_NAME`, `EMAIL_HOST`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `EMAIL_DEFAULT_FROM` |
+| **Registry & Notifications** | `DOCKERHUB_USER`, `DOCKERHUB_TOKEN`, `SLACK_INCOMING_URL` |
+| **Object Storage (MinIO / S3)** | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` *(Prod)*; `DEV_AWS_ACCESS_KEY_ID`, `DEV_AWS_SECRET_ACCESS_KEY` *(Dev)* |
+| **Flutter Distribution** *(optional)* | `FLUTTER_ENV_PROD`, `FLUTTER_ENV_DEV`, `FIREBASE_CREDENTIAL_JSON`, `FIREBASE_ANDROID_APP_ID`, `FIREBASE_IOS_APP_ID`, `FIREBASE_IOS_APP_ID_PROD`, `ANDROID_KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`, `PLAY_STORE_JSON_KEY`, `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_PROVISION_PROFILE_BASE64`, `KEYCHAIN_PASSWORD` |
 
-- CICD_HOST: # cicd server host (ip or domain)
-- CICD_PASS: # cicd server user password
-- CICD_PATH: # cicd helm chart & volume path
-- CICD_USER: # cicd server user
-- DATABASE_PASS: # root & db user password
-- DATABASE_USER: # db & db user name
-- DOCKERHUB_TOKEN: # docker hub user password (If you manage your images in your own Docker hub)
-- DOCKERHUB_USER: # docker hub user id (If you manage your images in your own Docker hub)
-- DOMAIN_HOST: # full address (https://abc.com/ for getting url)
-- DOMAIN_NANE: # domain address (for ingress)
-- DEFAULT_FROM_EMAIL: # your-email@example.com
-- EMAIL_HOST: # your-smtp-server.com
-- EMAIL_HOST_PASSWORD: # your-access-password
-- EMAIL_HOST_USER: # your-access-id-or-email
-- NFS_HOST: # nfs storage server host (ip or domain)
-- NFS_PASS: # nfs storage server user password
-- NFS_PATH: # nfs storage server path (absolute path)
-- NFS_USER: # nfs storage server user
-- SLACK_INCOMING_URL: # slack incoming url
+#### Initial Setup
 
-###### How to Deploy
+1. Open the **Actions** tab in your GitHub repository.
+2. Run **[`_[Prod] Initial Setup`](.github/workflows/_init-install-setup-prod.yml)** (or **[`_[Dev] Initial Setup`](.github/workflows/_init-install-setup-dev.yml)**) via `workflow_dispatch`.
+3. Verify pods and CloudNativePG cluster status on the cluster (`kubectl get pods -n ibs-prod`).
 
-And then, Go to the Actions tab in the GitHub repository.
+#### CI/CD Workflows
 
-Click 'Show more workflows...' at the bottom of all workflows, click `_init_Setup [Prod Step1]`, and then use the
-Kubernetes `watch` command on the cicd server to check whether the relevant PODs are created and operating normally.
+| Workflow | File | Purpose |
+| :--- | :--- | :--- |
+| **[CI] Verify (Django, Vue & Flutter)** | [`ci-verify.yml`](.github/workflows/ci-verify.yml) | PR/push verification gate and reusable `workflow_call` |
+| **[Prod] / [Dev] Django App + Helm Deploy** | [`ci-cd-django-helm-prod.yml`](.github/workflows/ci-cd-django-helm-prod.yml), [`ci-cd-django-helm-dev.yml`](.github/workflows/ci-cd-django-helm-dev.yml) | Builds `nc2u/django` and deploys Helm release (`master` -> `ibs-prod`, `develop` -> `ibs-dev`) |
+| **[Prod] / [Dev] Vue Build & Deploy** | [`ci-cd-vue-static-prod.yml`](.github/workflows/ci-cd-vue-static-prod.yml), [`ci-cd-vue-static-dev.yml`](.github/workflows/ci-cd-vue-static-dev.yml) | Builds static assets, performs atomic `dist` symlink swap, and rolls out `nginx` -> `web` |
+| **[Prod] / [Dev] Flutter App Distribution** | [`ci-cd-flutter-prod.yml`](.github/workflows/ci-cd-flutter-prod.yml), [`ci-cd-flutter-dev.yml`](.github/workflows/ci-cd-flutter-dev.yml) | Manual mobile build and Firebase / Play Store / App Store distribution |
+| **Operations & Security** | [`manual-image-build.yml`](.github/workflows/manual-image-build.yml), [`manual-db-backup.yml`](.github/workflows/manual-db-backup.yml), [`sync-db-prod-dev.yml`](.github/workflows/sync-db-prod-dev.yml), [`codeql-analysis.yml`](.github/workflows/codeql-analysis.yml) | Manual no-cache rebuilds, CNPG S3 backups, Prod-to-Dev DB/media sync, CodeQL scanning |
 
-When all database pods operate normally,
-Click `_init_Setup [Prod Step2]` at the bottom of all workflows in the Actions tab.
+### 3. Option B — Manual Deployment on CI/CD Server
 
-##### Or Manually Deploy
-
-###### NFS server setting
+#### Prepare NFS Storage Directories
 
 ```bash
-ssh nfs_user@nfs_server
-mkdir -p /mnt/nfs/ibs  # your NFS_PATH
-
-cd /mnt/nfs/ibs  # your NFS_PATH
-mkdir -p ./prod/app/django/media && chmod -R 775 ./app/django
+ssh <nfs_user>@<nfs_host>
+mkdir -p /mnt/nfs/ibs/prod/app/django/media /mnt/nfs/ibs/prod/volume/backups
+chmod -R 775 /mnt/nfs/ibs/prod/app/django
 ```
 
-###### CICD server setting
+#### Prepare CI/CD Server Directory & `.env`
 
 ```bash
-ssh cicd_user@cicd_server
-mkdir -p /mnt/nfs/ibs  # your CICD_HOST
-cd /mnt/nfs/ibs  # your CICD_HOST
+ssh <cicd_user>@<cicd_host>
+mkdir -p /mnt/nfs/ibs/prod   # <CICD_PATH>/prod
+cd /mnt/nfs/ibs/prod
+git clone https://github.com/nc2U/ibs.git .
 
-mkdir ./prod && cd prod
-git clone https://github.com/nc2u/ibs .   # or forked your project
-
-rm -rf .git* *.md app/vue deploy/docker .docker-compose.yml && \
-mkdir -p ./app/repos
-
-cd app/django
-cp env .env
-vi .env # ... & Set each setting value as below. You should replace the value of each item with your own value.
-````
-
-```dotenv
-### FOR DJANGO APP ----------------------------------------------------------------------------------
-SECRET_KEY='Du_qJwGzWqVo2...'      # required, Set random characters of at least 50 characters.
-DEBUG=                             # default=False
-ALLOWED_HOSTS=                     # default=*, set the like this -> host1,host2,host3...
-
-DATABASE_TYPE=                     # default=postgres, set the helm chart values.global.dbType
-DATABASE_USER=ibs_user             # required, This name is referenced when releasing helm.
-DATABASE_PASSWORD=my_secret        # default='', set the helm chart values.global.dbPassword
-
-DOMAIN_HOST=https://abc.com        # default=http://localhost/, set the helm chart values.global.domainHost
-DOMAIN_NAME=abc.com                # default=localhost, Representative domain when using multiple hosts via Ingress
-
-EMAIL_HOST=my.email.com            # required, set the helm chart values.global.emailHost
-EMAIL_HOST_USER=mail_user          # required, set the helm chart values.global.emailHostUser
-EMAIL_HOST_PASSWORD=my_secret      # required, set the helm chart values.global.emailHostPassword
-DEFAULT_FROM_EMAIL=admin@host.com  # required, set the helm chart values.global.defaultFromEmail
-
-### FOR DEPLOYMENT ------------------------------------------------------------------------------------
-CICD_HOST=12.345.67.890            # required, nfs server for django app source & database data
-CICD_USER=cicd_user
-CICD_PASS=my_password
-CICD_PATH=/mnt/nfs/ibs             # path where set the django source
-
-NFS_HOST=22.333.44.555             # required, nfs server for database backup files & django media files
-NFS_USER=nfs_user
-NFS_PASS=nfs_password
-NFS_PATH=/mnt/nfs/ibs              # path where set the django media files & backup files
+cp app/django/env app/django/.env
+# Edit app/django/.env with production values
 ```
 
-```bash
-:wq
-cd ../../deploy/helm
-```
+#### Customize Helm Values and Deploy
 
-###### Deploy way 1
-
-If you know the rules of helm chart and how to set values in values.yaml, choose this method.
+Copy [`deploy/helm/values-prod.yaml`](deploy/helm/values-prod.yaml) to `deploy/helm/values-prod-custom.yaml` (or keep it in `deploy/values-prod-custom.yaml` with a symlink into `deploy/helm/`), configure `global.*`, `cnpg.*`, `nginx.ingress.*`, and `web.*`, and run [`deploy/helm/scripts/prod-deploy.sh`](deploy/helm/scripts/prod-deploy.sh):
 
 ```bash
+cd deploy/helm
 cp values-prod.yaml values-prod-custom.yaml
-vi values-prod-custom.yaml    # set the your value
-:wq
+# Edit values-prod-custom.yaml with your cluster, CNPG, S3, and ingress values
 
-sh prod-deploy.sh
+bash scripts/prod-deploy.sh
 ```
 
-###### Or Deploy way 2
+`scripts/prod-deploy.sh` loads `app/django/.env`, installs `nfs-subdir-external-provisioner` if missing, applies `deploy/kubectl/class-roles`, preserves the running `web` image tag when `IMAGE_TAG` is unset, and runs `helm upgrade ibs . -f ./values-prod-custom.yaml --install -n ibs-prod`.
 
-If you don't know how to set up a helm chart, that's okay.
-Since you've already set up the .env file, you can use those values to deploy your helm chart.
+For manual/S3 backup, PITR restore, and migration reset procedures, see [`deploy/helm/scripts/README.md`](deploy/helm/scripts/README.md).
+
+#### Post-Deploy Manual Maintenance Commands
 
 ```bash
-ENV_PATH="../../app/django/.env"
-
-while IFS='=' read -r key value || [ -n "$key" ]; do
-  case "$key" in
-    ''|\#*) ;; # Ignore blank lines or comments
-    *)
-      # Remove quotes and export
-      clean_key="$(echo "$key" | sed -e 's/^\s*//' -e 's/\s*$//')"
-      clean_value=$(echo "$value" | sed -e 's/^\\s*[\"\\'\\']//' -e 's/[\"\\'\\']\\s*$//')
-      export "$clean_key=$clean_value"
-      ;;
-  esac
-done < "$ENV_PATH"
-
-if ! helm repo list | grep -q 'nfs-subdir-external-provisioner'; then
-  helm repo add nfs-subdir-external-provisioner https://kubernetes-sigs.github.io/nfs-subdir-external-provisioner
-fi
-if ! helm status nfs-subdir-external-provisioner -n kube-system >/dev/null 2>&1; then
-  helm upgrade --install nfs-subdir-external-provisioner \
-    nfs-subdir-external-provisioner/nfs-subdir-external-provisioner \
-      -n kube-system \
-      --set nfs.server=${CICD_HOST} \
-      --set nfs.path=/mnt/nfs-subdir-external-provisioner
-fi
-
-kubectl apply -f ../kubectl/class-roles;
-
-helm upgrade ${DATABASE_USER} . -f ./values-prod.yaml \
-  --install -n ibs-prod --create-namespace --history-max 5 --wait --timeout 10m \
-  --set global.dbPassword=${DATABASE_PASSWORD} \
-  --set global.cicdServerHost=${CICD_HOST} \
-  --set global.cicdPath=${$CICD_PATH} \
-  --set global.nfsServerHost=${NFS_HOST} \
-  --set global.nfsPath=${NFS_PATH} \
-  --set global.domainHost=${DOMAIN_HOST} \
-  --set global.emailHost=${EMAIL_HOST} \
-  --set global.emailHostUser=${EMAIL_HOST_USER} \
-  --set-string global.emailHostPassword="${EMAIL_HOST_PASSWORD}" \
-  --set global.defaultFromEmail="${DEFAULT_FROM_EMAIL}" \
-  --set postgres.auth.postgresPassword=${DATABASE_PASSWORD} \
-  --set postgres.auth.password=${DATABASE_PASSWORD} \
-  --set postgres.auth.replicationPassword=${DATABASE_PASSWORD} \
-  --set 'nginx.ingress.hosts[0].host'=${DOMAIN_NAME} \
-  --set 'nginx.ingress.hosts[0].paths[0].path'=/ \
-  --set 'nginx.ingress.hosts[0].paths[0].pathType'=Prefix \
-  --set 'nginx.ingress.tls[0].hosts[0]'=${DOMAIN_NAME} \
-  --set 'nginx.ingress.tls[0].secretName'=web-devbox-kr-cert
+kubectl exec -it -n ibs-prod <web-pod> -- sh migrate.sh
+kubectl exec -it -n ibs-prod <web-pod> -- python manage.py collectstatic --noinput
 ```
 
-#### 3. if you deploy the release manually: Migrate & Basic Settings
+---
 
-If all pods are running normally, run the following procedure.
-The commands below sequentially run the `python manage.py makemigrations` and `python manage.py migrate` commands.
+## References
 
-```bash
-kubectl exec -it {web-pod} sh migrate.sh  # Replace {web-pod} with the actual pod name.
-```
-
-#### Static file Setting
-
-```bash
-kubectl exec -it {web-pod} python manage.py collectstatic  # Replace {web-pod} with the actual pod name.
-```
-
-※ Place your Django project in the **django** directory and develop it.
-
-#### Vue (Single Page Application) Development
-
-```bash
-cd ..
-cd app/vue3
-pnpm i    # npm i (or) yarn
-```
-
-Vue application development -> node dev server on.
-
-```bash
-pnpm dev    # npm run dev (or) yarn dev
-```
-
-or Vue application deploy -> node build
-
-```bash
-pnpm build    # npm run build (or) yarn build
-```
-
-#### Reference
-
-- [Python](https://www.python.org)
-- [Docker](https://www.docker.com)
-- [Docker compose](https://docs.docker.com/compose)
+- [Python](https://www.python.org/)
+- [Django](https://www.djangoproject.com/)
+- [Django REST Framework](https://www.django-rest-framework.org/)
+- [Vue.js](https://vuejs.org/)
+- [Vite](https://vitejs.dev/)
+- [Flutter](https://flutter.dev/)
+- [Docker](https://www.docker.com/)
+- [Docker Compose](https://docs.docker.com/compose/)
 - [Kubernetes](https://kubernetes.io/docs/home/)
 - [Helm](https://helm.sh/docs/)
+- [CloudNativePG](https://cloudnative-pg.io/)
 - [Nginx](https://www.nginx.com/)
 - [PostgreSQL](https://www.postgresql.org/)
-- [Django](https://www.djangoproject.com)
-- [Django Rest Framework](https://www.django-rest-framework.org/)
-- [Node](https://nodejs.org/ko/)
-- [Pnpm](https://pnpm.io/)
+- [Redis](https://redis.io/)
+- [Node.js](https://nodejs.org/)
+- [pnpm](https://pnpm.io/)
