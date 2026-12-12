@@ -159,8 +159,10 @@ jobs:
               echo "❌ ERROR: CICD_PATH secret is empty"
               exit 1
             fi
-            STAGE_DIR="${CICD_BASE}/dev/deploy/.stage_${{ github.run_id }}"
-            rm -rf "${CICD_BASE}/dev/deploy/.stage_"*
+            DEPLOY_DIR="${CICD_BASE}/dev/deploy"
+            STAGE_DIR="${DEPLOY_DIR}/.stage_${{ github.run_id }}"
+            mkdir -p "$DEPLOY_DIR"
+            find "$DEPLOY_DIR" -mindepth 1 -maxdepth 1 -name '.stage_*' -exec rm -rf {} +
             mkdir -p "$STAGE_DIR"
 
       - name: Copy helm to CI/CD server staging

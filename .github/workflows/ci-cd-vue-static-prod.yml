@@ -299,7 +299,7 @@ jobs:
               if [ ! -f "dist/$MAIN_JS" ]; then
                 echo "❌ Deployment failed: Referenced main JS missing: $MAIN_JS"
                 echo "Available index JS files:"
-                ls -lh dist/assets/index-*.js 2>/dev/null || echo "  None found!"
+                sh -c 'ls -lh dist/assets/index-*.js' 2>/dev/null || echo "  None found!"
                 exit 1
               fi
               echo "  ✓ Main JS exists: $MAIN_JS"
@@ -377,7 +377,7 @@ jobs:
             CURRENT_LINK=$(readlink dist 2>/dev/null || true)
             echo "🧹 Cleaning old builds (keeping 3 most recent, active: $CURRENT_LINK)..."
 
-            ALL_BUILDS=$(ls -dt dist_* 2>/dev/null || true)
+            ALL_BUILDS=$(sh -c 'ls -dt dist_*' 2>/dev/null || true)
             BUILD_COUNT=$(echo "$ALL_BUILDS" | grep -v '^$' | wc -l || true)
 
             if [ "$BUILD_COUNT" -gt 3 ]; then
