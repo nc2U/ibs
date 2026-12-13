@@ -52,6 +52,9 @@ abstract class ApiEndpoints {
   static const String hqTransactions     = '/api/v1/ledger/company-transaction/';
   static const String hqBalanceByAccount = '/api/v1/ledger/company-transaction/balance_by_account/';
 
+  // ── Company Philosophy ───────────────────────────
+  static const String companyPhilosophyCurrent = '/api/v1/company-philosophy/current/';
+
   // ── Approval ─────────────────────────────────────
   static const String approvalDocCategories    = '/api/v1/approval-doc-category/';
   static const String approvalDocTypes         = '/api/v1/approval-doc-type/';

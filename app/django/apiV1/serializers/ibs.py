@@ -3,7 +3,7 @@ from rest_framework import serializers
 from apiV1.serializers.accounts import SimpleUserSerializer
 from ibs.models import (AccountSort, AccountSubD1, AccountSubD2, AccountSubD3,
                         ProjectAccountD2, ProjectAccountD3, UserWidgetConfig,
-                        CalendarSchedule, WiseSaying)
+                        CalendarSchedule, WiseSaying, CompanyPhilosophy)
 
 
 # Ibs --------------------------------------------------------------------------
@@ -93,3 +93,27 @@ class WiseSaySerializer(serializers.ModelSerializer):
     class Meta:
         model = WiseSaying
         fields = ('pk', 'saying_ko', 'saying_en', 'spoked_by')
+
+
+class CompanyPhilosophySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CompanyPhilosophy
+        fields = (
+            'pk', 'purpose_label', 'purpose_title', 'purpose_lead', 'purpose_headline',
+            'mission_label', 'mission_title', 'mission_badge', 'mission_headline',
+            'values_label', 'values_title', 'core_values',
+            'highlighted_value_no', 'is_active', 'updated_at',
+        )
+
+    @staticmethod
+    def validate_core_values(value):
+        if not isinstance(value, list):
+            raise serializers.ValidationError('핵심 가치관 목록(core_values)은 배열(list) 형식이어야 합니다.')
+        for idx, item in enumerate(value, start=1):
+            if not isinstance(item, dict):
+                raise serializers.ValidationError(f'{idx}번째 핵심 가치관 항목은 객체(dict)여야 합니다.')
+            for key in ('no', 'title', 'copy'):
+                field_val = item.get(key)
+                if not isinstance(field_val, str) or not field_val.strip():
+                    raise serializers.ValidationError(f'{idx}번째 핵심 가치관 항목에 {key}(문자열)가 필요합니다.')
+        return value

@@ -9,6 +9,8 @@ import 'package:mobile_ibs/core/providers/auth_provider.dart';
 import 'package:mobile_ibs/core/providers/notification_provider.dart';
 import 'package:mobile_ibs/core/theme/app_colors_extension.dart';
 import 'package:mobile_ibs/features/approval/providers/approval_providers.dart';
+import 'package:mobile_ibs/features/channel/data/models/company_philosophy_model.dart';
+import 'package:mobile_ibs/features/channel/providers/company_philosophy_provider.dart';
 import 'package:mobile_ibs/features/chat/providers/chat_provider.dart';
 import 'package:mobile_ibs/features/dashboard/views/home_tab.dart';
 import 'package:mobile_ibs/features/hq/data/hq_ledger_repository.dart';
@@ -633,6 +635,8 @@ void main() {
           pendingTodoCountProvider.overrideWith((ref) => 0),
           totalUnreadChatCountProvider.overrideWith((ref) async => 0),
           hqAccessProvider.overrideWithValue(hasHqAccess),
+          activeCompanyPhilosophyProvider
+              .overrideWithValue(kDefaultCompanyPhilosophy),
         ],
         child: MaterialApp(
           theme: _testTheme(),

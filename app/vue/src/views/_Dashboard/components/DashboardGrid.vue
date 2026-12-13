@@ -14,6 +14,7 @@ import QuickActionsWidget from './widgets/QuickActionsWidget.vue'
 import ActivityFeedWidget from './widgets/ActivityFeedWidget.vue'
 import ContractLogWidget from './widgets/ContractLogWidget.vue'
 import MainCarouselWidget from './widgets/MainCarouselWidget.vue'
+import CompanyPhilosophyWidget from './widgets/CompanyPhilosophyWidget.vue'
 import WiseWordWidget from './widgets/WiseWordWidget.vue'
 import MyIssueWidget from './widgets/MyIssueWidget.vue'
 import NoticeListWidget from './widgets/NoticeListWidget.vue'
@@ -39,6 +40,7 @@ const widgetComponents: Record<string, Component> = {
   'activity-feed': markRaw(ActivityFeedWidget),
   'contract-log': markRaw(ContractLogWidget),
   'main-carousel': markRaw(MainCarouselWidget),
+  'company-philosophy': markRaw(CompanyPhilosophyWidget),
   'wise-word': markRaw(WiseWordWidget),
   'my-issue': markRaw(MyIssueWidget),
   'notice-list': markRaw(NoticeListWidget),

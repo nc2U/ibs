@@ -7,7 +7,7 @@ from company.models import Company, Staff
 from ibs.models import (
     AccountSort, AccountSubD1, AccountSubD2, AccountSubD3,
     ProjectAccountD2, ProjectAccountD3, UserWidgetConfig,
-    CalendarSchedule, WiseSaying
+    CalendarSchedule, WiseSaying, CompanyPhilosophy,
 )
 from apiV1.permissions.ibs_perms import IbsModulePermission
 from work.models.project import IssueProject, Member
@@ -631,3 +631,74 @@ class IbsAdminQueryOptimizationTest(TestCase):
 
         perms = HqProjectModulePermission._get_all_hq_user_permissions(user)
         self.assertNotIn('ledger.com_update', perms)
+
+
+class CompanyPhilosophyApiTest(TestCase):
+    """기업 철학(목적·사명·핵심가치관) 공개 조회 및 최고관리자 전용 수정 검증"""
+
+    def setUp(self):
+        self.admin = User.objects.create_superuser(
+            username='phil_admin', email='phil_admin@test.com', password='password123'
+        )
+        self.user = User.objects.create_user(
+            username='phil_user', email='phil_user@test.com', password='password123'
+        )
+        self.client = APIClient()
+
+    def test_public_read_current_and_empty_fallback(self):
+        # 1. 마이그레이션 시드(또는 기존 활성 레코드) 조회 + 만료 Authorization 헤더가 있어도 200 반환
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer invalid.expired.token')
+        res = self.client.get('/api/v1/company-philosophy/current/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['purpose_label'], 'PURPOSE')
+        self.assertEqual(res.data['mission_label'], 'MISSION 2035')
+        self.assertEqual(len(res.data['core_values']), 5)
+
+        # 2. 활성 레코드가 없을 때도 기본값 폴백 반환
+        CompanyPhilosophy.objects.all().delete()
+        res_empty = self.client.get('/api/v1/company-philosophy/current/')
+        self.assertEqual(res_empty.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_empty.data['purpose_headline'], '사람과 도시의 가치를 높인다.')
+        self.assertEqual(len(res_empty.data['core_values']), 5)
+
+    def test_write_requires_superuser(self):
+        phil = CompanyPhilosophy.objects.first() or CompanyPhilosophy.objects.create()
+
+        # 비인증 차단
+        res_anon = self.client.patch(
+            f'/api/v1/company-philosophy/{phil.pk}/',
+            {'highlighted_value_no': '02'},
+            format='json',
+        )
+        self.assertIn(res_anon.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+        # 일반 사용자 차단 (403)
+        self.client.force_authenticate(user=self.user)
+        res_user = self.client.patch(
+            f'/api/v1/company-philosophy/{phil.pk}/',
+            {'highlighted_value_no': '02'},
+            format='json',
+        )
+        self.assertEqual(res_user.status_code, status.HTTP_403_FORBIDDEN)
+
+        res_post_user = self.client.post(
+            '/api/v1/company-philosophy/',
+            {'purpose_headline': '변경 시도'},
+            format='json',
+        )
+        self.assertEqual(res_post_user.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 슈퍼유저 수정 허용 및 current() 반영 확인
+        self.client.force_authenticate(user=self.admin)
+        res_admin = self.client.patch(
+            f'/api/v1/company-philosophy/{phil.pk}/',
+            {'highlighted_value_no': '02'},
+            format='json',
+        )
+        self.assertEqual(res_admin.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_admin.data['highlighted_value_no'], '02')
+
+        self.client.force_authenticate(user=None)
+        res_current = self.client.get('/api/v1/company-philosophy/current/')
+        self.assertEqual(res_current.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_current.data['highlighted_value_no'], '02')

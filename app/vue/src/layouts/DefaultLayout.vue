@@ -6,12 +6,16 @@ import AppFooter from '@/layouts/containers/AppFooter.vue'
 import AppAside from '@/layouts/containers/AppAside.vue'
 import BackToTop from '@/components/BackToTop/index.vue'
 import ChatDrawer from '@/components/Chat/ChatDrawer.vue'
+import CompanyPhilosophyModal from '@/components/Modals/CompanyPhilosophyModal.vue'
 import { useSSE } from '@/composables/useSSE'
+import { usePhilosophy } from '@/store/pinia/philosophy'
 
 const { connect, disconnect } = useSSE()
+const philosophyStore = usePhilosophy()
 
 onMounted(() => {
   connect()
+  philosophyStore.fetchPhilosophy()
 })
 
 onUnmounted(() => {
@@ -33,4 +37,5 @@ onUnmounted(() => {
   <AppAside />
   <BackToTop />
   <ChatDrawer />
+  <CompanyPhilosophyModal />
 </template>

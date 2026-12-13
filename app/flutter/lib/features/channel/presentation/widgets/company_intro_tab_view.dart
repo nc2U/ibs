@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/theme/app_colors_extension.dart';
+import '../../data/models/company_philosophy_model.dart';
+import '../../providers/company_philosophy_provider.dart';
 
 /// 회사 소개 / 기업 철학 / 핵심 가치관 / 조직도 / 사내규정
 /// ── 하이엔드 럭셔리 브랜드 캠페인 & 모던 에디토리얼 레이아웃
@@ -15,6 +17,9 @@ class CompanyIntroTabView extends ConsumerStatefulWidget {
 class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
   @override
   Widget build(BuildContext context) {
+    final philosophy = ref.watch(activeCompanyPhilosophyProvider);
+    final featured = philosophy.featuredCoreValue();
+
     return Scaffold(
       backgroundColor: context.colors.bgPrimary,
       body: SingleChildScrollView(
@@ -23,15 +28,15 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             // ── 🌟 HERO MANIFESTO (목적) ─────────────────────────────────
-            _buildHeroManifesto(context),
+            _buildHeroManifesto(context, philosophy),
             const SizedBox(height: 52),
 
             // ── 🎯 BHAG 2035 (사명) ──────────────────────────────────────
-            _buildMissionHero(context),
+            _buildMissionHero(context, philosophy),
             const SizedBox(height: 64),
 
             // ── 💎 5대 핵심 가치관 캠페인 ──────────────────────────────
-            _buildCoreValuesCampaign(context),
+            _buildCoreValuesCampaign(context, philosophy, featured),
             const SizedBox(height: 64),
 
             // ── 👥 조직도 & 부서 ────────────────────────────────────────
@@ -48,7 +53,8 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
   }
 
   // 🌟 [1] HERO MANIFESTO (목적 — 정통 철학 전문과 시각적 클라이맥스)
-  Widget _buildHeroManifesto(BuildContext context) {
+  Widget _buildHeroManifesto(
+      BuildContext context, CompanyPhilosophyModel philosophy) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -61,7 +67,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
             ),
             const SizedBox(width: 8),
             Text(
-              'PURPOSE',
+              philosophy.purposeLabel,
               style: TextStyle(
                 fontSize: 10.5,
                 fontWeight: FontWeight.w800,
@@ -71,7 +77,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
             ),
             const SizedBox(width: 8),
             Text(
-              '·  목적',
+              '·  ${philosophy.purposeTitle}',
               style: TextStyle(
                 fontSize: 13.5,
                 fontWeight: FontWeight.w800,
@@ -83,7 +89,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
         ),
         const SizedBox(height: 20),
         Text(
-          '우리는 삶을 깊이 이해하고,\n사람이 머물고 일하고 쉬는 모든 순간에\n감성과 품격을 담은 공간으로,',
+          philosophy.purposeLead,
           style: TextStyle(
             fontSize: 14,
             fontWeight: FontWeight.w400,
@@ -94,7 +100,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
         ),
         const SizedBox(height: 10),
         Text(
-          '사람과 도시의 가치를 높인다.',
+          philosophy.purposeHeadline,
           style: TextStyle(
             fontSize: 18,
             fontWeight: FontWeight.w800,
@@ -108,7 +114,8 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
   }
 
   // 🎯 [2] BHAG 2035 (사명 — 강렬한 볼드 광고 카피)
-  Widget _buildMissionHero(BuildContext context) {
+  Widget _buildMissionHero(
+      BuildContext context, CompanyPhilosophyModel philosophy) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 22),
@@ -126,7 +133,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
           Row(
             children: [
               Text(
-                'MISSION 2035',
+                philosophy.missionLabel,
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w800,
@@ -136,7 +143,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
               ),
               const SizedBox(width: 8),
               Text(
-                '·  사명 (BHAG)',
+                '·  ${philosophy.missionTitle}',
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w800,
@@ -146,7 +153,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
               ),
               const Spacer(),
               Text(
-                '목표',
+                philosophy.missionBadge,
                 style: TextStyle(
                   fontSize: 10,
                   fontWeight: FontWeight.w700,
@@ -158,7 +165,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
           ),
           const SizedBox(height: 14),
           Text(
-            '2035년,\n고객과 파트너가\n가장 먼저 찾는 이름이 된다.',
+            philosophy.missionHeadline,
             style: TextStyle(
               fontSize: 16,
               fontWeight: FontWeight.w800,
@@ -173,59 +180,12 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
   }
 
   // 💎 [3] 5대 핵심 가치관 (광고 캠페인 에디토리얼 모노그래프)
-  Widget _buildCoreValuesCampaign(BuildContext context) {
-    final values = [
-      {
-        'no': '01',
-        'en': 'RESPECT',
-        'sub': 'Human Experience First',
-        'title': '존중',
-        'copy': '인간의 삶이 모든 판단의 기준이다.',
-        'desc':
-            '공간은 삶을 담는 그릇이다. \n우리는 설계의 첫 줄부터 입주 후 일상까지, \n고객, 파트너, 구성원의 경험과 존엄을 모든 결정의 출발점으로 삼는다.',
-        'quote': null,
-      },
-      {
-        'no': '02',
-        'en': 'INNOVATION',
-        'sub': 'Challenge & Innovation',
-        'title': '혁신',
-        'copy': '우리는 익숙한 기준에 끊임없이 질문한다.',
-        'desc':
-            '좋은 공간은 시대마다 다시 정의되어야 한다. \n공간뿐 아니라, 일하는 방식과 의사결정 과정도 고객에게 전달되는 가치다.\n\n우리는 공간과 일하는 방식을 지속적으로 검토하며, 더 나은 기준을 직접 만든다.',
-        'quote': '더 나은 방식으로 일하는 조직이 더 좋은 공간을 만든다.',
-      },
-      {
-        'no': '03',
-        'en': 'LEGACY',
-        'sub': 'Legacy & Sustainability',
-        'title': '미래가치',
-        'copy': '우리는 오늘을 짓지만, 내일을 생각한다.',
-        'desc':
-            '완공은 끝이 아니라 시작이다. \n우리는 시간이 흘러도 다음 세대에게 가치 있는 커뮤니티와 도시를 남긴다. \n눈앞의 성과보다 시간이 증명하는 가치를 택한다.',
-        'quote': null,
-      },
-      {
-        'no': '04',
-        'en': 'TRUST',
-        'sub': 'Trust & Accountability',
-        'title': '신뢰',
-        'copy': '신뢰는 말이 아니라 결과로 증명된다.',
-        'desc':
-            '우리는 계약서의 문장 하나, 준공일 하루도 가볍게 여기지 않는다. \n고객과 사회에 한 약속은 어떤 상황에서도 끝까지 책임지고 이행한다.',
-        'quote': null,
-      },
-      {
-        'no': '05',
-        'en': 'EXCELLENCE',
-        'sub': 'Design Excellence',
-        'title': '품격',
-        'copy': '아름다움은 선택이 아니라 기준이다.',
-        'desc':
-            '기능을 갖추는 것은 최소한이다. \n우리는 설계, 시공, 디테일의 모든 과정에서 타협하지 않는 원칙을 적용한다. \n설명하지 않아도 차이가 느껴지는 수준을 완성도의 척도로 삼는다.',
-        'quote': null,
-      },
-    ];
+  Widget _buildCoreValuesCampaign(
+    BuildContext context,
+    CompanyPhilosophyModel philosophy,
+    ({CoreValueModel item, bool isPinned, String badge}) featured,
+  ) {
+    final values = philosophy.coreValues;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -239,7 +199,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
             ),
             const SizedBox(width: 8),
             Text(
-              'CORE VALUES',
+              philosophy.valuesLabel,
               style: TextStyle(
                 fontSize: 10.5,
                 fontWeight: FontWeight.w800,
@@ -249,7 +209,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
             ),
             const SizedBox(width: 8),
             Text(
-              '·  5대 핵심 가치관',
+              '·  ${philosophy.valuesTitle}',
               style: TextStyle(
                 fontSize: 13.5,
                 fontWeight: FontWeight.w800,
@@ -263,7 +223,8 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
         ...List.generate(values.length, (idx) {
           final v = values[idx];
           final isLast = idx == values.length - 1;
-          final quote = v['quote'];
+          final quote = v.quote;
+          final isFeatured = v.no == featured.item.no;
 
           return Padding(
             padding: const EdgeInsets.only(bottom: 40),
@@ -275,7 +236,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
                     Text(
-                      v['no']!,
+                      v.no,
                       style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w800,
@@ -285,7 +246,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
                     ),
                     const SizedBox(width: 14),
                     Text(
-                      v['title']!,
+                      v.title,
                       style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w800,
@@ -296,7 +257,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '·  ${(v['sub'] ?? v['en']!).toUpperCase()}',
+                        '·  ${(v.sub ?? v.en).toUpperCase()}',
                         style: TextStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
@@ -306,13 +267,35 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
                         overflow: TextOverflow.ellipsis,
                       ),
                     ),
+                    if (isFeatured) ...[
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: context.colors.accentCorp.withAlpha(22),
+                          border: Border.all(
+                            color: context.colors.accentCorp.withAlpha(110),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Text(
+                          featured.isPinned ? '이달의 가치' : '오늘의 가치',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: context.colors.accentCorp,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
                 const SizedBox(height: 12),
 
                 // 2. 대담한 브랜드 헤드 카피 (Hero Headline)
                 Text(
-                  v['copy']!,
+                  v.copy,
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w800,
@@ -325,7 +308,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
 
                 // 3. 정제된 서브 카피 본문
                 Text(
-                  v['desc']!,
+                  v.desc,
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w400,
@@ -336,7 +319,7 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
                 ),
 
                 // 4. 인용구 풀쿼트 (Pull-Quote)
-                if (quote != null) ...[
+                if (quote != null && quote.trim().isNotEmpty) ...[
                   const SizedBox(height: 14),
                   Container(
                     width: double.infinity,
@@ -545,61 +528,63 @@ class _CompanyIntroTabViewState extends ConsumerState<CompanyIntroTabView> {
           ],
         ),
         const SizedBox(height: 18),
-        Container(
-          decoration: BoxDecoration(
-            color: context.colors.bgCard,
-            borderRadius: BorderRadius.zero,
-            border: Border.all(
-              color: context.colors.border.withAlpha(120),
-              width: 0.8,
+        Material(
+          color: context.colors.bgCard,
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.zero,
+              border: Border.all(
+                color: context.colors.border.withAlpha(120),
+                width: 0.8,
+              ),
             ),
-          ),
-          child: Column(
-            children: List.generate(rules.length, (idx) {
-              final r = rules[idx];
-              final isLast = idx == rules.length - 1;
+            child: Column(
+              children: List.generate(rules.length, (idx) {
+                final r = rules[idx];
+                final isLast = idx == rules.length - 1;
 
-              return Column(
-                children: [
-                  ListTile(
-                    contentPadding:
-                        const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
-                    title: Text(
-                      r['title']!,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w500,
-                        letterSpacing: -0.2,
-                        color: context.colors.textPrimary,
-                      ),
-                    ),
-                    subtitle: Text(
-                      '${r['date']} · ${r['ver']}',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: context.colors.textMuted,
-                      ),
-                    ),
-                    trailing: const Icon(Icons.chevron_right_rounded,
-                        size: 18, color: Colors.grey),
-                    onTap: () {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content:
-                              Text('${r['title']} 규정 문서를 불러옵니다 (공용문서 연동)'),
-                          duration: const Duration(seconds: 1),
+                return Column(
+                  children: [
+                    ListTile(
+                      contentPadding:
+                          const EdgeInsets.symmetric(horizontal: 18, vertical: 2),
+                      title: Text(
+                        r['title']!,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: -0.2,
+                          color: context.colors.textPrimary,
                         ),
-                      );
-                    },
-                  ),
-                  if (!isLast)
-                    Divider(
-                      color: context.colors.border.withAlpha(80),
-                      height: 1,
+                      ),
+                      subtitle: Text(
+                        '${r['date']} · ${r['ver']}',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: context.colors.textMuted,
+                        ),
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded,
+                          size: 18, color: Colors.grey),
+                      onTap: () {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content:
+                                Text('${r['title']} 규정 문서를 불러옵니다 (공용문서 연동)'),
+                            duration: const Duration(seconds: 1),
+                          ),
+                        );
+                      },
                     ),
-                ],
-              );
-            }),
+                    if (!isLast)
+                      Divider(
+                        color: context.colors.border.withAlpha(80),
+                        height: 1,
+                      ),
+                  ],
+                );
+              }),
+            ),
           ),
         ),
       ],

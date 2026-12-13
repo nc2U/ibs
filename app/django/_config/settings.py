@@ -430,6 +430,9 @@ else:
             'LOCATION': REDIS_URL,
             'OPTIONS': {
                 'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+                'IGNORE_EXCEPTIONS': True,
+                'SOCKET_CONNECT_TIMEOUT': 3,
+                'SOCKET_TIMEOUT': 3,
             },
             'KEY_PREFIX': 'ibs',
             'TIMEOUT': 3600,  # 1시간

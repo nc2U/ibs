@@ -7,6 +7,7 @@ import '../../../core/providers/auth_provider.dart';
 import '../../../core/router/app_router.dart';
 import '../../../core/services/biometric_service.dart';
 import '../../../core/theme/app_colors_extension.dart';
+import '../../channel/providers/company_philosophy_provider.dart';
 import '../services/auth_service.dart';
 
 /// 🔐 IBS 워크스페이스 로그인 화면
@@ -295,6 +296,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
   @override
   Widget build(BuildContext context) {
     final isDark = context.isDarkMode;
+    final philosophy = ref.watch(activeCompanyPhilosophyProvider);
 
     return GestureDetector(
       onTap: () => FocusScope.of(context).unfocus(),
@@ -539,6 +541,27 @@ class _LoginPageState extends ConsumerState<LoginPage> {
                         ),
                       ),
                     ),
+                  ),
+                  const SizedBox(height: 24),
+                  Column(
+                    children: [
+                      Text(
+                        '${philosophy.purposeLabel} · ${philosophy.purposeHeadline}',
+                        style: AppTextStyles.caption.copyWith(
+                          color: context.colors.textSecond,
+                          fontWeight: FontWeight.w700,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        philosophy.missionHeadline.replaceAll('\n', ' '),
+                        style: AppTextStyles.caption.copyWith(
+                          color: context.colors.textMuted,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                    ],
                   ),
                 ],
               ),

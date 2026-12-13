@@ -3,7 +3,7 @@ from import_export.admin import ImportExportMixin
 
 from .models import (AccountSort, AccountSubD1, AccountSubD2, AccountSubD3,
                      ProjectAccountD2, ProjectAccountD3, UserWidgetConfig,
-                     CalendarSchedule, WiseSaying)
+                     CalendarSchedule, WiseSaying, CompanyPhilosophy)
 
 
 @admin.register(AccountSort)
@@ -119,3 +119,10 @@ class CalendarScheduleAdmin(ImportExportMixin, admin.ModelAdmin):
 class WiseSayingAdmin(ImportExportMixin, admin.ModelAdmin):
     list_display = ('pk', 'saying_ko', 'spoked_by')
     list_display_links = ('saying_ko',)
+
+
+@admin.register(CompanyPhilosophy)
+class CompanyPhilosophyAdmin(ImportExportMixin, admin.ModelAdmin):
+    list_display = ('id', 'purpose_headline', 'mission_label', 'highlighted_value_no', 'is_active', 'updated_at')
+    list_display_links = ('purpose_headline',)
+    list_editable = ('highlighted_value_no', 'is_active')

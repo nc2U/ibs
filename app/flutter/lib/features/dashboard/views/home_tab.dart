@@ -9,6 +9,8 @@ import '../../../core/router/app_router.dart';
 import '../../../core/theme/app_colors_extension.dart';
 import '../../../core/widgets/notification_sheet.dart';
 import '../../approval/providers/approval_providers.dart';
+import '../../channel/data/models/company_philosophy_model.dart';
+import '../../channel/providers/company_philosophy_provider.dart';
 import '../../chat/providers/chat_provider.dart';
 import '../../project/providers/project_provider.dart';
 import '../../todo/presentation/providers/todo_provider.dart';
@@ -21,6 +23,7 @@ class HomeTab extends ConsumerWidget {
   Future<void> _handleRefresh(BuildContext context, WidgetRef ref) async {
     try {
       ref.invalidate(myProjectsProvider);
+      ref.invalidate(companyPhilosophyProvider);
       ref.invalidate(totalUnreadChatCountProvider);
       ref.invalidate(chatRoomsProvider);
       await Future.wait([
@@ -44,6 +47,8 @@ class HomeTab extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final pendingCount = ref.watch(pendingApprovalCountProvider);
+    final philosophy = ref.watch(activeCompanyPhilosophyProvider);
+    final featured = philosophy.featuredCoreValue();
 
     return RefreshIndicator(
       onRefresh: () => _handleRefresh(context, ref),
@@ -75,6 +80,15 @@ class HomeTab extends ConsumerWidget {
             padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
             sliver: SliverList(
               delegate: SliverChildListDelegate([
+                // ── 오늘의 핵심가치 슬림 스트립 (탭 시 전사라운지 회사소개) ────
+                _DailyValueStrip(
+                  missionLabel: philosophy.missionLabel,
+                  featured: featured,
+                  onTap: () =>
+                      context.go('${AppRoutes.channel}?section=1&tab=0'),
+                ),
+                const SizedBox(height: 12),
+
                 // ── 01. 업무 관리 (Work Core — Azure Blue) ────────────────────
                 _HeroCard(
                   categoryNum: '01',
@@ -177,6 +191,110 @@ class HomeTab extends ConsumerWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 오늘의(또는 이달의) 핵심가치 슬림 스트립
+class _DailyValueStrip extends StatelessWidget {
+  final String missionLabel;
+  final ({CoreValueModel item, bool isPinned, String badge}) featured;
+  final VoidCallback onTap;
+
+  const _DailyValueStrip({
+    required this.missionLabel,
+    required this.featured,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Material(
+      color: c.bgCard,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          decoration: BoxDecoration(
+            border: Border.all(color: c.border, width: 0.8),
+          ),
+          child: IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Container(width: 3, color: c.accentCorp),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 6, vertical: 2),
+                              color: c.accentCorp.withAlpha(22),
+                              child: Text(
+                                featured.badge,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: c.accentCorp,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '${featured.item.no} ${featured.item.title}',
+                              style: AppTextStyles.caption.copyWith(
+                                color: c.textPrimary,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            const Spacer(),
+                            Text(
+                              missionLabel,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.8,
+                                color: c.textMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 5),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                featured.item.copy,
+                                style: AppTextStyles.bodySm.copyWith(
+                                  color: c.textPrimary,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              Icons.chevron_right_rounded,
+                              size: 16,
+                              color: c.textMuted,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -74,6 +74,7 @@ router.register(r'project-account-depth2', ibs.ProjectAccountD2ViewSet)  # only 
 router.register(r'project-account-depth3', ibs.ProjectAccountD3ViewSet)  # only list
 router.register(r'user-widget-config', ibs.UserWidgetConfigViewSet)
 router.register(r'wise-say', ibs.WiseSayViewSet)
+router.register(r'company-philosophy', ibs.CompanyPhilosophyViewSet, basename='company-philosophy')
 
 # work
 router.register(r'issue-project', work.IssueProjectViewSet)

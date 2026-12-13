@@ -8,6 +8,7 @@ export type WidgetType =
   | 'activity-feed'
   | 'contract-log'
   | 'main-carousel'
+  | 'company-philosophy'
   | 'wise-word'
   | 'my-issue'
   | 'notice-list'

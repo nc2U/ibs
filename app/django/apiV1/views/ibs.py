@@ -2,12 +2,14 @@ from django.db import IntegrityError, transaction
 from django_filters import DateFilter, BooleanFilter
 from django_filters.rest_framework import FilterSet
 from rest_framework import viewsets, status
+from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
 from ibs.models import (
     CalendarSchedule, AccountSort, AccountSubD1, AccountSubD2,
-    AccountSubD3, ProjectAccountD2, ProjectAccountD3, UserWidgetConfig, WiseSaying
+    AccountSubD3, ProjectAccountD2, ProjectAccountD3, UserWidgetConfig, WiseSaying,
+    CompanyPhilosophy, DEFAULT_COMPANY_PHILOSOPHY,
 )
 from ..pagination import (
     PageNumberPaginationOneHundred, PageNumberPaginationTwenty,
@@ -19,7 +21,8 @@ from apiV1.permissions.auth_perms import (
 from ..serializers.ibs import (
     CalendarScheduleSerializer, AccountSortSerializer, AccountSubD1Serializer,
     AccountSubD2Serializer, AccountSubD3Serializer, ProjectAccountD2Serializer,
-    ProjectAccountD3Serializer, UserWidgetConfigSerializer, WiseSaySerializer
+    ProjectAccountD3Serializer, UserWidgetConfigSerializer, WiseSaySerializer,
+    CompanyPhilosophySerializer,
 )
 
 
@@ -138,4 +141,30 @@ class WiseSayViewSet(viewsets.ModelViewSet):
     serializer_class = WiseSaySerializer
     pagination_class = PageNumberPaginationThreeHundred
     permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly)
+
+
+class IsSuperUserOrPublicReadOnly(permissions.BasePermission):
+    def has_permission(self, request, view):
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        return bool(request.user and request.user.is_authenticated and request.user.is_superuser)
+
+
+class CompanyPhilosophyViewSet(viewsets.ModelViewSet):
+    queryset = CompanyPhilosophy.objects.all()
+    serializer_class = CompanyPhilosophySerializer
+    permission_classes = (IsSuperUserOrPublicReadOnly,)
+
+    def get_authenticators(self):
+        # 로그인 전 화면에서도 만료 토큰/쿠키로 인한 401 차단 없이 공개 조회 허용
+        if getattr(self, 'request', None) and self.request.method in permissions.SAFE_METHODS:
+            return []
+        return super().get_authenticators()
+
+    @action(detail=False, methods=['get'], url_path='current')
+    def current(self, request):
+        instance = CompanyPhilosophy.objects.filter(is_active=True).first()
+        if instance:
+            return Response(self.get_serializer(instance).data)
+        return Response(DEFAULT_COMPANY_PHILOSOPHY)
 
