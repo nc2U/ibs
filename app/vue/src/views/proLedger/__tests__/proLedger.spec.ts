@@ -361,6 +361,35 @@ describe('proLedger module', () => {
       expect(okDelete).toBe(false)
       expect(mockedErrorHandle).toHaveBeenCalledTimes(3)
     })
+
+    it('fetchProBankTrans clears stale state on error and createProBankTrans honors skipRefresh/silent', async () => {
+      const store = useProLedger()
+      const tx = makeProTrans()
+      store.proBankTrans = tx
+
+      mockedApi.get.mockRejectedValueOnce(new Error('not found'))
+      await store.fetchProBankTrans(999)
+      expect(store.proBankTrans).toBeNull()
+      expect(mockedErrorHandle).toHaveBeenCalledTimes(1)
+
+      mockedApi.post.mockResolvedValueOnce({ data: { pk: 500 } })
+      const ok = await store.createProBankTrans(
+        {
+          project: 10,
+          deal_date: '2026-08-20',
+          bank_account: 5,
+          amount: 50000,
+          sort: 1,
+          content: '입금 테스트',
+          note: '',
+          accounting_entries: [],
+        },
+        { skipRefresh: true, silent: true },
+      )
+      expect(ok).toBe(true)
+      expect(mockedApi.get).toHaveBeenCalledTimes(1)
+      expect(mockedMessage).not.toHaveBeenCalled()
+    })
   })
 
   describe('Auth guards & Page index lifecycles', () => {
@@ -1025,6 +1054,407 @@ describe('proLedger module', () => {
       await wrapper.find('form').trigger('submit.prevent')
       await flushPromises()
       expect(pushSpy).toHaveBeenCalledWith({ name: '거래 내역 관리' })
+    })
+
+    it('computes create-mode summary totals accurately, avoids canceling opposing mismatches, and alerts on submit (isImprest)', async () => {
+      seedProjectPerms([PERM.LEDGER_READ, PERM.LEDGER_CREATE], false, 10)
+      const router = await createProLedgerRouter('/project-ledger/imprest/create')
+      const proLedgerStore = useProLedger()
+      proLedgerStore.proBankList = [
+        {
+          pk: 1,
+          project: 10,
+          bankcode: 3,
+          alias_name: '운영비통장',
+          number: '111',
+          holder: '',
+          open_date: null,
+          note: '',
+          is_hide: false,
+          inactive: false,
+          directpay: false,
+          is_imprest: true,
+        },
+      ]
+      proLedgerStore.proAccountList = [
+        {
+          pk: 30,
+          code: '5110',
+          name: '공사비',
+          description: '',
+          parent: null,
+          depth: 2,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: false,
+          is_active: true,
+          order: 1,
+          is_payment: false,
+          requires_contract: false,
+          is_related_contractor: false,
+          full_path: '비용 > 공사비',
+          children_count: 0,
+        },
+      ]
+
+      const alertSpy = vi.fn()
+      const wrapper = mount(ProTransForm, {
+        props: { project: 10, isImprest: true },
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+            ConfirmModal: ConfirmModalStub,
+            AlertModal: {
+              template: '<div class="alert-modal-stub" />',
+              methods: { callModal: alertSpy, close: vi.fn() },
+            },
+            AccountManage: true,
+            BankAcc: true,
+            ExcelUploadDialog: true,
+            BulkTransUploadDialog: true,
+          },
+        },
+      })
+      await flushPromises()
+
+      // 1번 거래: 은행 30,000 / 분류 20,000 (+10,000)
+      await wrapper.find('select').setValue('1')
+      await wrapper.find('input[placeholder="적요"]').setValue('운영비1')
+      await wrapper.find('input[placeholder="금액"]').setValue('30000')
+      await wrapper.find('.ledger-account-stub').setValue('30')
+      await wrapper.find('input[placeholder="분류 금액"]').setValue('20000')
+      await flushPromises()
+
+      // 2번 거래: 은행 10,000 / 분류 20,000 (-10,000)
+      const addBtn = wrapper.findAll('button').find(b => b.text().includes('은행거래건 추가'))
+      await addBtn!.trigger('click')
+      await flushPromises()
+
+      const rows = wrapper.findAll('tr.sticky-bank-row')
+      await rows[1].find('select').setValue('1')
+      await rows[1].find('input[placeholder="적요"]').setValue('운영비2')
+      await rows[1].find('input[placeholder="금액"]').setValue('10000')
+      await rows[1].find('.ledger-account-stub').setValue('30')
+      await rows[1].find('input[placeholder="분류 금액"]').setValue('20000')
+      await flushPromises()
+
+      // 상단 요약바가 0으로 고정되지 않고 합계 40,000 및 차액 합계 20,000을 표시해야 함
+      expect(wrapper.text()).toContain('거래내역 금액:  40,000')
+      expect(wrapper.text()).toContain('분류 금액 합계:  40,000')
+      expect(wrapper.text()).toContain('차액:  20,000')
+
+      await wrapper.find('form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(alertSpy).toHaveBeenCalledWith(
+        '입력 확인',
+        expect.stringContaining('거래건 1: 거래 금액(30000)과 분류 금액(20000)이 일치하지 않습니다.'),
+        'mdi-alert-circle',
+        'warning',
+      )
+      expect(mockedApi.post).not.toHaveBeenCalled()
+    })
+
+    it('subtracts 500 from current split row amount on insertTransferFeeEntry, rejects below 500, and formats empty trader cleanly', async () => {
+      seedProjectPerms([PERM.LEDGER_READ, PERM.LEDGER_UPDATE], false, 10)
+      const router = await createProLedgerRouter('/project-ledger/manage/101/update')
+      const proLedgerStore = useProLedger()
+      proLedgerStore.proBankList = [
+        {
+          pk: 5,
+          project: 10,
+          bankcode: 3,
+          alias_name: '일반통장',
+          number: '111',
+          holder: '',
+          open_date: null,
+          note: '',
+          is_hide: false,
+          inactive: false,
+          directpay: false,
+          is_imprest: false,
+        },
+      ]
+      proLedgerStore.proAccountList = [
+        {
+          pk: 30,
+          code: '5110',
+          name: '공사비',
+          description: '',
+          parent: null,
+          depth: 2,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: false,
+          is_active: true,
+          order: 1,
+          is_payment: false,
+          requires_contract: false,
+          is_related_contractor: false,
+          full_path: '비용 > 공사비',
+          children_count: 0,
+        },
+        {
+          pk: 99,
+          code: '5299',
+          name: '지급수수료',
+          description: '',
+          parent: null,
+          depth: 2,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: true,
+          is_active: true,
+          order: 2,
+          is_payment: false,
+          requires_contract: false,
+          is_related_contractor: false,
+          full_path: '비용 > 지급수수료',
+          children_count: 0,
+        },
+      ]
+
+      useContract().contractList = []
+      usePayment().payOrderList = [{ pk: 1, alias_name: '1차 계약금' } as never]
+
+      // 1차 분할 분개: 총액 10,000원 중 1행 6,000원(거래처 비어있음), 2행 4,000원 (300원으로 먼저 테스트)
+      mockedApi.get.mockResolvedValue({
+        data: makeProTrans({
+          amount: 10000,
+          accounting_entries: [
+            {
+              pk: 201,
+              transaction_id: 'ptx-101',
+              project: 10,
+              sort: 2,
+              sort_name: '출금',
+              account: 30,
+              account_name: '공사비',
+              account_code: '5110',
+              account_full_path: '비용 > 공사비',
+              contract: null,
+              contract_display: null,
+              contractor: null,
+              contractor_display: null,
+              amount: 300,
+              trader: '',
+              evidence_type: '0',
+              evidence_type_display: '증빙없음',
+              contract_payment: null,
+              created_at: '2026-08-15T10:00:00Z',
+              updated_at: '2026-08-15T10:00:00Z',
+            },
+            {
+              pk: 202,
+              transaction_id: 'ptx-101',
+              project: 10,
+              sort: 2,
+              sort_name: '출금',
+              account: 30,
+              account_name: '공사비',
+              account_code: '5110',
+              account_full_path: '비용 > 공사비',
+              contract: null,
+              contract_display: null,
+              contractor: null,
+              contractor_display: null,
+              amount: 9700,
+              trader: '업체B',
+              evidence_type: '0',
+              evidence_type_display: '증빙없음',
+              contract_payment: null,
+              created_at: '2026-08-15T10:00:00Z',
+              updated_at: '2026-08-15T10:00:00Z',
+            },
+          ],
+        }),
+      })
+
+      const alertSpy = vi.fn()
+      const wrapper = mount(ProTransForm, {
+        props: { project: 10 },
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+            ConfirmModal: ConfirmModalStub,
+            AlertModal: {
+              template: '<div class="alert-modal-stub" />',
+              methods: { callModal: alertSpy, close: vi.fn() },
+            },
+            AccountManage: true,
+            BankAcc: true,
+            ExcelUploadDialog: true,
+            BulkTransUploadDialog: true,
+          },
+        },
+      })
+      await flushPromises()
+
+      // 300원 행에서 이체수수료 분리 시도 -> 거부 및 경고 모달
+      const feeIcons = wrapper.findAll('.mdi-playlist-plus')
+      await feeIcons[0].trigger('click')
+      await flushPromises()
+      expect(alertSpy).toHaveBeenCalledWith(
+        '금액 확인',
+        '이체수수료(500원)를 분리하려면 금액이 500원 이상이어야 합니다.',
+        'mdi-alert-circle',
+        'warning',
+      )
+
+      // 1행 금액을 6000으로 변경 후 이체수수료 분리 -> 총액 10000이 아니라 해당 행 6000 - 500 = 5500이 되어야 함
+      const entryAmountInputs = wrapper.findAll('input[placeholder="분류 금액"]')
+      await entryAmountInputs[0].setValue('6000')
+      await flushPromises()
+      await wrapper.findAll('.mdi-playlist-plus')[0].trigger('click')
+      await flushPromises()
+
+      const updatedAmounts = wrapper.findAll('input[placeholder="분류 금액"]')
+      expect((updatedAmounts[0].element as HTMLInputElement).value).toBe('5500')
+      expect((updatedAmounts[1].element as HTMLInputElement).value).toBe('500')
+
+      const traderInputs = wrapper.findAll('input[placeholder="거래처"]')
+      expect((traderInputs[1].element as HTMLInputElement).value).toBe('이체수수료')
+    })
+
+    it('guards unsaved edit-mode changes on route leave and reloads form when transId changes', async () => {
+      seedProjectPerms([PERM.LEDGER_READ, PERM.LEDGER_UPDATE], false, 10)
+      const proLedgerStore = useProLedger()
+      proLedgerStore.proBankList = [
+        {
+          pk: 5,
+          project: 10,
+          bankcode: 3,
+          alias_name: '일반통장',
+          number: '111',
+          holder: '',
+          open_date: null,
+          note: '',
+          is_hide: false,
+          inactive: false,
+          directpay: false,
+          is_imprest: false,
+        },
+      ]
+      proLedgerStore.proAccountList = [
+        {
+          pk: 30,
+          code: '5110',
+          name: '공사비',
+          description: '',
+          parent: null,
+          depth: 2,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: false,
+          is_active: true,
+          order: 1,
+          is_payment: false,
+          requires_contract: false,
+          is_related_contractor: false,
+          full_path: '비용 > 공사비',
+          children_count: 0,
+        },
+      ]
+      useContract().contractList = []
+      usePayment().payOrderList = [{ pk: 1, alias_name: '1차 계약금' } as never]
+
+      mockedApi.get.mockImplementation(url => {
+        if (url === '/ledger/project-transaction/101/') {
+          return Promise.resolve({ data: makeProTrans({ pk: 101, content: '첫번째 거래' }) })
+        }
+        if (url === '/ledger/project-transaction/102/') {
+          return Promise.resolve({ data: makeProTrans({ pk: 102, content: '두번째 거래' }) })
+        }
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/project-ledger/manage', name: '거래 내역 관리', component: { template: '<div />' } },
+          {
+            path: '/project-ledger/manage/:transId(\\d+)/update',
+            name: '거래 내역 관리 - 수정',
+            component: ProTransForm,
+            props: { project: 10 },
+          },
+        ],
+      })
+      await router.push('/project-ledger/manage/101/update')
+      await router.isReady()
+
+      const Host = defineComponent({ template: '<router-view />' })
+      const wrapper = mount(Host, {
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+            ConfirmModal: ConfirmModalStub,
+            AlertModal: AlertModalStub,
+            AccountManage: true,
+            BankAcc: true,
+            ExcelUploadDialog: true,
+            BulkTransUploadDialog: true,
+          },
+        },
+      })
+      await flushPromises()
+      expect((wrapper.find('input[placeholder="적요"]').element as HTMLInputElement).value).toBe(
+        '첫번째 거래',
+      )
+
+      // 변경 없는 상태에서 다른 transId로 이동 시 102번 거래를 새로 로드해야 함
+      await router.push('/project-ledger/manage/102/update')
+      await flushPromises()
+      expect((wrapper.find('input[placeholder="적요"]').element as HTMLInputElement).value).toBe(
+        '두번째 거래',
+      )
+
+      // 수정 후 이탈 시 leaveConfirmModal이 열려야 함
+      await wrapper.find('input[placeholder="적요"]').setValue('수정된 적요')
+      await flushPromises()
+
+      const navPromise = router.push({ name: '거래 내역 관리' })
+      await flushPromises()
+      expect(wrapper.find('.confirm-modal-stub[data-open="true"]').exists()).toBe(true)
+
+      await wrapper.find('.confirm-modal-stub[data-open="true"] .confirm-ok').trigger('click')
+      await navPromise
+      expect(router.currentRoute.value.name).toBe('거래 내역 관리')
     })
   })
 })

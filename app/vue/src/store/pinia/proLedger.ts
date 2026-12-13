@@ -142,13 +142,18 @@ export const useProLedger = defineStore('proLedger', () => {
 
   const proTransPages = (itemsPerPage: number) => Math.ceil(proBankTransCount.value / itemsPerPage)
 
-  const fetchProBankTrans = async (pk: number) =>
-    await api
+  const fetchProBankTrans = async (pk: number) => {
+    proBankTrans.value = null
+    return await api
       .get(`/ledger/project-transaction/${pk}/`)
       .then(res => {
         proBankTrans.value = res.data
       })
-      .catch(err => errorHandle(err))
+      .catch(err => {
+        proBankTrans.value = null
+        errorHandle(err)
+      })
+  }
 
   const fetchProBankTransList = async (payload: DataFilter = {}) => {
     const params = cleanupParams({
@@ -216,12 +221,19 @@ export const useProLedger = defineStore('proLedger', () => {
     }
   }
 
-  const createProBankTrans = async (payload: CompositeProBankTransPayload): Promise<boolean> =>
+  const createProBankTrans = async (
+    payload: CompositeProBankTransPayload,
+    options?: { skipRefresh?: boolean; silent?: boolean },
+  ): Promise<boolean> =>
     await api
       .post(`/ledger/project-composite-transaction/`, payload)
       .then(async () => {
-        await fetchProBankTransList(proBankTransFilter.value)
-        message()
+        if (!options?.skipRefresh) {
+          await fetchProBankTransList(proBankTransFilter.value)
+        }
+        if (!options?.silent) {
+          message()
+        }
         return true
       })
       .catch(err => {

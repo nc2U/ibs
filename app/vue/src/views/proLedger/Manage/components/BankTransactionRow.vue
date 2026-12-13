@@ -31,10 +31,12 @@ interface Props {
   proAccounts: AccountPicker[]
   getContracts: { value: number; label: string }[]
   getAllContractors: { value: number; label: string }[]
+  canEdit?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   project: null,
+  canEdit: undefined,
 })
 
 interface Emits {
@@ -43,6 +45,7 @@ interface Emits {
   (e: 'detectTransferWithdraw', sourceData: BankTransactionData): void
   (e: 'downloadTemplate'): void
   (e: 'uploadEntries'): void
+  (e: 'alert', title: string, message: string): void
 }
 
 const emit = defineEmits<Emits>()
@@ -55,6 +58,9 @@ const canLedgerManage = computed(() =>
       can(PERM.LEDGER_MANAGE, props.project)
     : can(PERM.LEDGER_CREATE) || can(PERM.LEDGER_UPDATE) || can(PERM.LEDGER_MANAGE)) ||
   canGlobal(PERM.LEDGER_MANAGE),
+)
+const canShowActions = computed(() =>
+  props.canEdit !== undefined ? props.canEdit : canLedgerManage.value,
 )
 
 // 로컬 상태 관리 - props를 직접 수정하지 않고 emit으로 업데이트
@@ -173,21 +179,32 @@ const insertTransferFeeEntry = (index: number) => {
   }
 
   const currentRow = props.transaction.entries[index]
-  const bankTransactionAmount = Number(props.transaction.bankForm.amount) || 0
-  const newCurrentAmount = Math.max(0, bankTransactionAmount - 500)
+  if (!currentRow) return
 
-  const newEntries = [...props.transaction.entries]
+  const baseAmount =
+    currentRow.amount !== undefined && currentRow.amount !== null && currentRow.amount > 0
+      ? Number(currentRow.amount)
+      : Number(props.transaction.bankForm.amount) || 0
+
+  if (baseAmount < 500) {
+    emit('alert', '금액 확인', '이체수수료(500원)를 분리하려면 금액이 500원 이상이어야 합니다.')
+    return
+  }
+
+  const newCurrentAmount = baseAmount - 500
+
+  const newEntries = props.transaction.entries.map(e => ({ ...e }))
   newEntries[index] = {
     ...newEntries[index],
     amount: newCurrentAmount,
   }
 
-  const currentTrader = currentRow.trader?.trim() || '[]'
+  const currentTrader = currentRow.trader?.trim() || ''
 
   const newEntry: NewEntryForm = {
     pk: undefined,
     account: transferFeePk.value,
-    trader: `[${currentTrader}]-이체수수료`,
+    trader: currentTrader ? `[${currentTrader}]-이체수수료` : '이체수수료',
     amount: 500,
     contract: null,
     contractor: null,
@@ -308,12 +325,13 @@ watch(
     </CTableDataCell>
 
     <!-- 분류 내역 (ProAccountEntry) -->
-    <CTableDataCell :colspan="canLedgerManage ? 5 : 4" class="p-0">
+    <CTableDataCell :colspan="canShowActions ? 5 : 4" class="p-0">
       <ProAccountEntry
         :sort="localBankForm.sort"
         :display-rows="displayRows"
         :trans-amount="localBankForm.amount"
         :project="project"
+        :can-edit="canShowActions"
         @update:entries="onEntriesUpdate"
         @remove-entry="removeEntry"
         @insert-transfer-fee="insertTransferFeeEntry"
@@ -323,7 +341,7 @@ watch(
 
   <!-- 금액 일치 여부 표시 행 (차액이 0이 아닐 때만) -->
   <CTableRow v-if="!isBalanced" class="bg-warning-lighten-5">
-    <CTableDataCell :colspan="canLedgerManage ? 10 : 9" class="text-center py-1">
+    <CTableDataCell :colspan="canShowActions ? 10 : 9" class="text-center py-1">
       <small class="text-danger">
         <v-icon icon="mdi-alert" size="16" />
         차액: {{ sortName }} {{ Math.abs(difference).toLocaleString() }}원 (거래 금액과 분류 금액이

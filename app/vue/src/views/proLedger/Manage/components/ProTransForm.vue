@@ -1,7 +1,7 @@
 <script lang="ts" setup>
 import { computed, onBeforeMount, reactive, ref, watch, provide } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { isValidate } from '@/utils/helper.ts'
+import { isValidate, message } from '@/utils/helper.ts'
 import { getToday, numFormat } from '@/utils/baseMixins.ts'
 import { useExcelUpload, type ParseResult } from '@/composables/useExcelUpload'
 import { usePerms } from '@/composables/usePerms.ts'
@@ -28,6 +28,8 @@ import AccountManage from './AccountManage.vue'
 import ProAccountEntry, { type NewEntryForm } from './ProAccountEntry.vue'
 import BankAcc from './BankAcc.vue'
 
+class ClientValidationError extends Error {}
+
 interface Props {
   project?: number | null
   isImprest?: boolean
@@ -53,13 +55,12 @@ const canLedgerUpdate = computed(() =>
 const canLedgerDelete = computed(() =>
   props.project ? can(PERM.LEDGER_DELETE, props.project) : can(PERM.LEDGER_DELETE),
 )
-const canLedgerManage = computed(
+const canLedgerAdmin = computed(
   () =>
-    canLedgerCreate.value ||
-    canLedgerUpdate.value ||
     (props.project ? can(PERM.LEDGER_MANAGE, props.project) : can(PERM.LEDGER_MANAGE)) ||
     canGlobal(PERM.LEDGER_MANAGE),
 )
+const canLedgerRemove = computed(() => canLedgerDelete.value || canLedgerAdmin.value)
 
 const confirmModal = ref()
 const leaveConfirmModal = ref()
@@ -73,7 +74,9 @@ const transId = computed(() => Number(route.params.transId) || null)
 const isCreateMode = computed(() => !transId.value)
 const listRouteName = computed(() => (props.isImprest ? '운영비 내역 관리' : '거래 내역 관리'))
 const canAccessForm = computed(() =>
-  isCreateMode.value ? canLedgerCreate.value : canLedgerUpdate.value,
+  isCreateMode.value
+    ? canLedgerCreate.value || canLedgerAdmin.value
+    : canLedgerUpdate.value || canLedgerAdmin.value,
 )
 const isSaving = ref(false)
 const skipLeaveGuard = ref(false)
@@ -117,16 +120,6 @@ const fetchFormData = async (projId: number) => {
   await Promise.all(tasks)
 }
 
-// Watch transaction data to reinitialize form when loaded
-watch(
-  () => transaction.value,
-  val => {
-    if (val && !isCreateMode.value) {
-      initializeEditForm()
-    }
-  },
-)
-
 // 은행 거래 폼 데이터 (수정 모드용)
 interface ProBankTransForm {
   deal_date: string
@@ -150,6 +143,7 @@ const bankForm = reactive<ProBankTransForm>({
 
 // 수정 가능한 폼 데이터 - 수정 모드용
 const editableEntries = ref<NewEntryForm[]>([])
+const initialEditSnapshot = ref<string>('')
 
 // 신규 생성 모드용: 다수 은행거래건 배열
 const bankTransactions = ref<BankTransactionData[]>([])
@@ -167,7 +161,23 @@ const createNewTransaction = (data?: Partial<BankTransactionData>): BankTransact
   entries: data?.entries || [{}],
 })
 
+const serializeEditState = () =>
+  JSON.stringify({
+    bankForm: { ...bankForm },
+    entries: editableEntries.value.map(e => ({
+      pk: e.pk ?? null,
+      account: e.account ?? null,
+      trader: e.trader ?? '',
+      amount: e.amount ?? null,
+      contract: e.contract ?? null,
+      contractor: e.contractor ?? null,
+      installment_order: e.installment_order ?? null,
+      evidence_type: e.evidence_type ?? '',
+    })),
+  })
+
 const initializeCreateForm = () => {
+  validated.value = false
   bankTransactions.value = [createNewTransaction()]
 
   Object.assign(bankForm, {
@@ -179,34 +189,38 @@ const initializeCreateForm = () => {
     note: '',
   })
   editableEntries.value = [{}]
+  initialEditSnapshot.value = ''
 }
 
 const initializeEditForm = () => {
   if (!transaction.value) return
+  validated.value = false
 
   Object.assign(bankForm, {
     deal_date: transaction.value.deal_date,
-    note: transaction.value.note,
+    note: transaction.value.note ?? '',
     bank_account: transaction.value.bank_account,
-    content: transaction.value.content,
+    content: transaction.value.content ?? '',
     sort: transaction.value.sort,
     amount: transaction.value.amount,
   })
 
-  if (transaction.value.accounting_entries) {
+  if (transaction.value.accounting_entries?.length) {
     editableEntries.value = transaction.value.accounting_entries.map(entry => ({
       pk: entry.pk,
       account: entry.account,
-      trader: entry.trader,
+      trader: entry.trader ?? '',
       amount: entry.amount,
-      contract: entry.contract,
-      contractor: entry.contractor,
-      evidence_type: entry.evidence_type,
+      contract: entry.contract ?? null,
+      contractor: entry.contractor ?? null,
+      evidence_type: entry.evidence_type ?? '',
       installment_order: entry.contract_payment?.installment_order ?? null,
     }))
   } else {
     editableEntries.value = [{}]
   }
+
+  initialEditSnapshot.value = serializeEditState()
 }
 
 watch(
@@ -229,27 +243,41 @@ const onEditableEntriesUpdate = (rows: NewEntryForm[]) => {
   editableEntries.value = rows
 }
 
-// 은행 거래 금액
-const bankAmount = computed(() => bankForm.amount || 0)
+// 은행 거래 금액 (신규 모드: 전체 거래건 합계, 수정 모드: 단일 거래 금액)
+const bankAmount = computed(() => {
+  if (isCreateMode.value) {
+    return bankTransactions.value.reduce((sum, t) => sum + (Number(t.bankForm.amount) || 0), 0)
+  }
+  return bankForm.amount || 0
+})
 
 // 거래 구분 이름
 const sortName = computed(() => {
-  return isCreateMode.value
-    ? bankForm.sort === 1
-      ? '입금'
-      : '출금'
-    : transaction.value?.sort_name || ''
+  if (isCreateMode.value) return ''
+  return transaction.value?.sort_name || (bankForm.sort === 1 ? '입금' : '출금')
 })
 
 // 분류 금액 합계 계산
 const totalEntryAmount = computed(() => {
-  return editableEntries.value.reduce((sum, row) => {
-    const amount = Number(row.amount) || 0
-    return sum + amount
-  }, 0)
+  if (isCreateMode.value) {
+    return bankTransactions.value.reduce(
+      (sum, t) => sum + t.entries.reduce((s, row) => s + (Number(row.amount) || 0), 0),
+      0,
+    )
+  }
+  return editableEntries.value.reduce((sum, row) => sum + (Number(row.amount) || 0), 0)
 })
 
-const difference = computed(() => bankAmount.value - totalEntryAmount.value)
+const difference = computed(() => {
+  if (isCreateMode.value) {
+    return bankTransactions.value.reduce((sum, t) => {
+      const bAmt = Number(t.bankForm.amount) || 0
+      const eAmt = t.entries.reduce((s, row) => s + (Number(row.amount) || 0), 0)
+      return sum + Math.abs(bAmt - eAmt)
+    }, 0)
+  }
+  return bankAmount.value - totalEntryAmount.value
+})
 const isBalanced = computed(() => difference.value === 0)
 
 // 은행 계좌 목록 (Imprest 모드에서는 운영비 계좌 우선, 수정 모드 비활성/타 계좌 폴백 포함)
@@ -319,6 +347,12 @@ const handleDownloadTemplate = (index = 0) => {
   downloadTemplate({ amount: targetAmount.value, entries }, 'project')
 }
 
+const showAlertModal = (title: string, body: string, color = 'warning') => {
+  alertModal.value?.callModal(title, body, 'mdi-alert-circle', color)
+}
+
+const isLegacyXlsFile = (file: File) => file.name.toLowerCase().endsWith('.xls')
+
 const handleUploadClick = (index = 0) => {
   uploadTargetIndex.value = index
   fileInputRef.value?.click()
@@ -328,6 +362,15 @@ const handleFileChange = async (event: Event) => {
   const target = event.target as HTMLInputElement
   const file = target.files?.[0]
   if (!file) return
+
+  if (isLegacyXlsFile(file)) {
+    showAlertModal(
+      '파일 형식 안내',
+      '.xls(구형 엑셀) 파일은 지원되지 않습니다.\nExcel에서 .xlsx 형식으로 다시 저장한 후 업로드해 주세요.',
+    )
+    target.value = ''
+    return
+  }
 
   try {
     const existingEntries = targetEntries.value.map(entry => ({
@@ -418,7 +461,11 @@ const handleUploadConfirm = () => {
       const idx = nextEntries.findIndex(e => e.pk === entryToDelete.pk)
       if (idx !== -1) nextEntries.splice(idx, 1)
     })
-    editableEntries.value = nextEntries
+
+    const nonEmpty = nextEntries.filter(e =>
+      Boolean(e.pk || e.account || (e.amount || 0) > 0 || e.trader?.trim()),
+    )
+    editableEntries.value = nonEmpty.length ? nonEmpty : nextEntries.length ? nextEntries : [{}]
   }
 
   uploadDialogVisible.value = false
@@ -433,7 +480,10 @@ const { downloadBulkTemplate, parseBulkFile, parseBulkText } = useBulkTransExcel
 
 const getExistingForDeduplication = async () => {
   let dbList = proLedgerStore.proBankTransList
-  if (props.project && proLedgerStore.proBankTransCount > dbList.length) {
+  if (
+    props.project &&
+    (dbList.length === 0 || proLedgerStore.proBankTransCount > dbList.length)
+  ) {
     dbList = await proLedgerStore.fetchExistingTransRefs(
       props.project,
       props.isImprest ? 'true' : 'all',
@@ -470,6 +520,15 @@ const handleBulkFileChange = async (event: Event) => {
   const target = event.target as HTMLInputElement
   const file = target.files?.[0]
   if (!file) return
+
+  if (isLegacyXlsFile(file)) {
+    showAlertModal(
+      '파일 형식 안내',
+      '.xls(구형 엑셀) 파일은 지원되지 않습니다.\nExcel에서 .xlsx 또는 .csv 형식으로 저장한 후 업로드해 주세요.',
+    )
+    target.value = ''
+    return
+  }
 
   try {
     const existingTransactions = await getExistingForDeduplication()
@@ -573,8 +632,12 @@ const handleBulkConfirm = ({
       }),
     )
 
-  if (!imported.length) return
-  bankTransactions.value = replace ? imported : [...bankTransactions.value, ...imported]
+  if (imported.length) {
+    bankTransactions.value = replace ? imported : [...bankTransactions.value, ...imported]
+  } else {
+    showAlertModal('반영 안내', '반영 가능한 유효 거래 항목이 없습니다.')
+  }
+  bulkDialogVisible.value = false
   bulkResult.value = null
 }
 
@@ -603,17 +666,27 @@ const insertTransferFeeEntry = (index: number) => {
     return
   }
 
-  const next = [...editableEntries.value]
+  const next = editableEntries.value.map(e => ({ ...e }))
   const currentRow = next[index]
-  const bankTransactionAmount = Number(bankForm.amount) || 0
-  const newCurrentAmount = Math.max(0, bankTransactionAmount - 500)
-  next[index] = { ...currentRow, amount: newCurrentAmount }
+  if (!currentRow) return
 
-  const currentTrader = currentRow.trader?.trim() || '[]'
+  const baseAmount =
+    currentRow.amount !== undefined && currentRow.amount !== null && currentRow.amount > 0
+      ? Number(currentRow.amount)
+      : Number(bankForm.amount) || 0
+
+  if (baseAmount < 500) {
+    showAlertModal('금액 확인', '이체수수료(500원)를 분리하려면 금액이 500원 이상이어야 합니다.')
+    return
+  }
+
+  next[index] = { ...currentRow, amount: baseAmount - 500 }
+
+  const currentTrader = currentRow.trader?.trim() || ''
   const newEntry: NewEntryForm = {
     pk: undefined,
     account: transferFeePk.value,
-    trader: `[${currentTrader}]-이체수수료`,
+    trader: currentTrader ? `[${currentTrader}]-이체수수료` : '이체수수료',
     amount: 500,
     contract: null,
     contractor: null,
@@ -645,7 +718,7 @@ const handleTransferWithdraw = (sourceData: BankTransactionData) => {
   )
 
   if (!depositTransferAccount) {
-    console.warn('대체(입금) 계정을 찾을 수 없습니다.')
+    showAlertModal('계정 안내', '대체(입금) 계정을 찾을 수 없습니다.')
     return
   }
 
@@ -653,7 +726,7 @@ const handleTransferWithdraw = (sourceData: BankTransactionData) => {
     createNewTransaction({
       bankForm: {
         deal_date: sourceData.bankForm.deal_date,
-        bank_account: null,
+        bank_account: '',
         amount: sourceData.bankForm.amount,
         sort: 1,
         content: sourceData.bankForm.content,
@@ -687,28 +760,46 @@ const mapEntriesToPayload = (entries: NewEntryForm[]): CompositeProAccountingEnt
 
 // 유효성 검사 (수정 모드)
 const validateForm = () => {
-  if (!isBalanced.value) {
-    throw new Error('거래 금액과 분류 금액이 일치하지 않습니다.')
+  if (!props.project) {
+    throw new ClientValidationError('프로젝트가 선택되지 않았습니다.')
   }
 
-  if (!bankForm.deal_date || !bankForm.bank_account || !bankForm.amount || !bankForm.content) {
-    throw new Error('거래일자, 거래계좌, 금액, 적요는 필수 입력 항목입니다.')
+  if (
+    !bankForm.deal_date ||
+    !bankForm.bank_account ||
+    !bankForm.amount ||
+    bankForm.amount <= 0 ||
+    !bankForm.content?.trim()
+  ) {
+    throw new ClientValidationError('거래일자, 거래계좌, 금액(0 초과), 적요는 필수 입력 항목입니다.')
+  }
+
+  if (editableEntries.value.some(e => (e.amount ?? 0) < 0)) {
+    throw new ClientValidationError('분류 금액은 0 이상이어야 합니다.')
+  }
+
+  if (editableEntries.value.some(e => (e.amount ?? 0) === 0 && !!e.account)) {
+    throw new ClientValidationError('회계 계정이 선택된 항목의 분류 금액은 0보다 커야 합니다.')
   }
 
   const validEntries = editableEntries.value.filter(e => (e.amount || 0) > 0)
   if (validEntries.length === 0) {
-    throw new Error('최소 하나 이상의 분류 항목이 필요합니다.')
+    throw new ClientValidationError('최소 하나 이상의 분류 항목이 필요합니다.')
   }
 
-  const anyMissingAccount = editableEntries.value.some(e => (e.amount || 0) > 0 && !e.account)
+  const anyMissingAccount = validEntries.some(e => !e.account)
   if (anyMissingAccount) {
-    throw new Error('분류 금액이 입력된 모든 항목에 회계 계정을 선택해야 합니다.')
+    throw new ClientValidationError('분류 금액이 입력된 모든 항목에 회계 계정을 선택해야 합니다.')
+  }
+
+  if (!isBalanced.value) {
+    throw new ClientValidationError('거래 금액과 분류 금액이 일치하지 않습니다.')
   }
 }
 
 const buildUpdatePayload = (): CompositeProBankTransPayload => {
   if (!transaction.value?.pk) {
-    throw new Error('수정할 거래 데이터가 없습니다.')
+    throw new ClientValidationError('수정할 거래 데이터가 없습니다.')
   }
 
   validateForm()
@@ -728,7 +819,7 @@ const buildUpdatePayload = (): CompositeProBankTransPayload => {
 
 const validateCreateList = () => {
   if (!props.project) {
-    throw new Error('프로젝트가 선택되지 않았습니다.')
+    throw new ClientValidationError('프로젝트가 선택되지 않았습니다.')
   }
   for (let i = 0; i < bankTransactions.value.length; i++) {
     const trans = bankTransactions.value[i]
@@ -736,25 +827,40 @@ const validateCreateList = () => {
       !trans.bankForm.deal_date ||
       !trans.bankForm.bank_account ||
       !trans.bankForm.amount ||
-      !trans.bankForm.content
+      trans.bankForm.amount <= 0 ||
+      !trans.bankForm.content?.trim()
     ) {
-      throw new Error(`거래건 ${i + 1}: 거래일자, 거래계좌, 금액, 적요는 필수 입력 항목입니다.`)
+      throw new ClientValidationError(
+        `거래건 ${i + 1}: 거래일자, 거래계좌, 금액(0 초과), 적요는 필수 입력 항목입니다.`,
+      )
     }
 
-    const bankAmt = trans.bankForm.amount || 0
-    const entryTotal = trans.entries.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
-    if (bankAmt !== entryTotal) {
-      throw new Error(
-        `거래건 ${i + 1}: 거래 금액(${bankAmt})과 분류 금액(${entryTotal})이 일치하지 않습니다.`,
+    if (trans.entries.some(e => (e.amount ?? 0) < 0)) {
+      throw new ClientValidationError(`거래건 ${i + 1}: 분류 금액은 0 이상이어야 합니다.`)
+    }
+
+    if (trans.entries.some(e => (e.amount ?? 0) === 0 && !!e.account)) {
+      throw new ClientValidationError(
+        `거래건 ${i + 1}: 회계 계정이 선택된 항목의 분류 금액은 0보다 커야 합니다.`,
       )
     }
 
     const validEntries = trans.entries.filter(e => (e.amount || 0) > 0)
     if (validEntries.length === 0) {
-      throw new Error(`거래건 ${i + 1}: 최소 하나 이상의 분류 항목이 필요합니다.`)
+      throw new ClientValidationError(`거래건 ${i + 1}: 최소 하나 이상의 분류 항목이 필요합니다.`)
     }
     if (validEntries.some(e => !e.account)) {
-      throw new Error(`거래건 ${i + 1}: 분류 금액이 입력된 모든 항목에 회계 계정을 선택해야 합니다.`)
+      throw new ClientValidationError(
+        `거래건 ${i + 1}: 분류 금액이 입력된 모든 항목에 회계 계정을 선택해야 합니다.`,
+      )
+    }
+
+    const bankAmt = trans.bankForm.amount || 0
+    const entryTotal = trans.entries.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)
+    if (bankAmt !== entryTotal) {
+      throw new ClientValidationError(
+        `거래건 ${i + 1}: 거래 금액(${bankAmt})과 분류 금액(${entryTotal})이 일치하지 않습니다.`,
+      )
     }
   }
 }
@@ -775,16 +881,27 @@ const saveMultipleTransactions = async (): Promise<boolean> => {
       accounting_entries: mapEntriesToPayload(trans.entries),
     }
 
-    const ok = await proLedgerStore.createProBankTrans(payload)
+    const ok = await proLedgerStore.createProBankTrans(payload, {
+      skipRefresh: true,
+      silent: true,
+    })
     if (!ok) {
       if (savedCount > 0) {
         bankTransactions.value = bankTransactions.value.slice(savedCount)
+        await proLedgerStore.fetchProBankTransList(proLedgerStore.proBankTransFilter)
+        showAlertModal(
+          '부분 저장 안내',
+          `${savedCount}건은 이미 저장되었으며, 남은 ${bankTransactions.value.length}건 저장 중 오류가 발생했습니다. 남은 항목을 확인 후 다시 시도해 주세요.`,
+          'warning',
+        )
       }
       return false
     }
     savedCount++
   }
 
+  await proLedgerStore.fetchProBankTransList(proLedgerStore.proBankTransFilter)
+  message()
   return true
 }
 
@@ -795,6 +912,23 @@ const saveTransaction = async (event: Event) => {
     validated.value = true
     event.preventDefault()
     event.stopPropagation()
+
+    try {
+      if (isCreateMode.value) {
+        validateCreateList()
+      } else {
+        validateForm()
+      }
+      showAlertModal(
+        '입력 확인',
+        '필수 입력 항목(거래일자, 계좌, 적요, 지출증빙 등)을 확인해 주세요.',
+        'warning',
+      )
+    } catch (err: unknown) {
+      if (err instanceof ClientValidationError) {
+        showAlertModal('입력 확인', err.message, 'warning')
+      }
+    }
     return
   }
 
@@ -816,6 +950,7 @@ const saveTransaction = async (event: Event) => {
     skipLeaveGuard.value = true
     await router.push({ name: listRouteName.value })
   } catch (error: unknown) {
+    skipLeaveGuard.value = false
     console.error('저장 실패:', error)
     const msg = error instanceof Error ? error.message : '저장 중 오류가 발생했습니다.'
     alertModal.value?.callModal('저장 오류', msg, 'mdi-alert-circle', 'danger')
@@ -826,7 +961,7 @@ const saveTransaction = async (event: Event) => {
 
 const delTransaction = async () => {
   const pk = transaction.value?.pk
-  if (!pk || !canLedgerDelete.value) return
+  if (!pk || !canLedgerRemove.value) return
   confirmModal.value?.close()
   const ok = await proLedgerStore.deleteProBankTrans(pk)
   if (!ok) return
@@ -869,12 +1004,15 @@ const isFormValid = computed(() => {
         trans.bankForm.deal_date &&
         trans.bankForm.bank_account &&
         trans.bankForm.amount &&
-        trans.bankForm.content
+        trans.bankForm.amount > 0 &&
+        trans.bankForm.content?.trim()
       )
       const hasValidEntries =
         trans.entries.length > 0 &&
         trans.entries.every(e => {
-          const hasAmount = (e.amount || 0) > 0
+          const amount = e.amount ?? 0
+          if (amount < 0) return false
+          const hasAmount = amount > 0
           const hasAccount = !!e.account
           return (hasAmount && hasAccount) || (!hasAmount && !hasAccount)
         }) &&
@@ -888,12 +1026,15 @@ const isFormValid = computed(() => {
       bankForm.deal_date &&
       bankForm.bank_account &&
       bankForm.amount &&
-      bankForm.content
+      bankForm.amount > 0 &&
+      bankForm.content?.trim()
     )
     const hasValidEntries =
       editableEntries.value.length > 0 &&
       editableEntries.value.every(e => {
-        const hasAmount = (e.amount || 0) > 0
+        const amount = e.amount ?? 0
+        if (amount < 0) return false
+        const hasAmount = amount > 0
         const hasAccount = !!e.account
         return (hasAmount && hasAccount) || (!hasAmount && !hasAccount)
       }) &&
@@ -905,14 +1046,11 @@ const isFormValid = computed(() => {
 const isSaveDisabled = computed(() => !canAccessForm.value || isSaving.value)
 
 const hasUnsavedChanges = computed(() => {
-  if (!isCreateMode.value || !canAccessForm.value) return false
-
-  return (
-    hasEnteredTransactions.value ||
-    bankForm.amount !== null ||
-    bankForm.content !== '' ||
-    editableEntries.value.some(e => e.amount)
-  )
+  if (!canAccessForm.value) return false
+  if (isCreateMode.value) {
+    return hasEnteredTransactions.value
+  }
+  return Boolean(initialEditSnapshot.value && serializeEditState() !== initialEditSnapshot.value)
 })
 
 let resolveLeavePrompt: ((allow: boolean) => void) | null = null
@@ -949,6 +1087,13 @@ onBeforeRouteLeave((_to, _from, next) => {
   }).then(allow => next(allow))
 })
 
+const loadEditTransaction = async (id: number) => {
+  await proLedgerStore.fetchProBankTrans(id)
+  if (transaction.value?.pk === id) {
+    initializeEditForm()
+  }
+}
+
 onBeforeMount(async () => {
   if (props.project) {
     const needsLoad =
@@ -962,9 +1107,17 @@ onBeforeMount(async () => {
 
   if (isCreateMode.value) {
     initializeCreateForm()
-  } else if (transId.value && canAccessForm.value) {
-    await proLedgerStore.fetchProBankTrans(transId.value)
-    initializeEditForm()
+  } else if (transId.value && (!accStore.userInfo || canAccessForm.value)) {
+    await loadEditTransaction(transId.value)
+  }
+})
+
+watch(transId, async (newId, oldId) => {
+  if (newId === oldId) return
+  if (!newId) {
+    initializeCreateForm()
+  } else if (!accStore.userInfo || canAccessForm.value) {
+    await loadEditTransaction(newId)
   }
 })
 </script>
@@ -1000,7 +1153,7 @@ onBeforeMount(async () => {
           <span class="ms-2 text-success strong">분할 중...</span>
         </template>
       </CCol>
-      <CCol col="2">
+      <CCol lg="auto">
         <span> 거래내역 금액: {{ sortName }} {{ numFormat(bankAmount, 0, '0') }} </span>
         ∙
         <span>분류 금액 합계: {{ sortName }} {{ numFormat(totalEntryAmount, 0, '0') }}</span> ∙
@@ -1043,7 +1196,7 @@ onBeforeMount(async () => {
         <col style="width: 12%" />
         <col style="width: 8%" />
         <col style="width: 11%" />
-        <col v-if="canLedgerManage" style="width: 3%" />
+        <col v-if="canAccessForm" style="width: 3%" />
       </colgroup>
 
       <CTableHead class="sticky-table-head">
@@ -1089,13 +1242,13 @@ onBeforeMount(async () => {
               <input
                 ref="bulkFileInputRef"
                 type="file"
-                accept=".xlsx,.xls,.csv"
+                accept=".xlsx,.csv"
                 style="display: none"
                 @change="handleBulkFileChange"
               />
             </template>
           </CTableHeaderCell>
-          <CTableHeaderCell class="ps-0" :colspan="canLedgerManage ? 4 : 3">
+          <CTableHeaderCell class="ps-0" :colspan="canAccessForm ? 4 : 3">
             <span class="text-grey me-2">|</span> 분류 내역
             <span v-if="isCreateMode" class="text-caption text-grey ms-1">
               (거래건별 엑셀 입력은 각 행의 아이콘 사용)
@@ -1125,7 +1278,7 @@ onBeforeMount(async () => {
             <input
               ref="fileInputRef"
               type="file"
-              accept=".xlsx,.xls"
+              accept=".xlsx"
               style="display: none"
               @change="handleFileChange"
             />
@@ -1152,7 +1305,7 @@ onBeforeMount(async () => {
           <CTableHeaderCell scope="col">거래처</CTableHeaderCell>
           <CTableHeaderCell scope="col">분류 금액</CTableHeaderCell>
           <CTableHeaderCell scope="col">지출증빙</CTableHeaderCell>
-          <CTableHeaderCell v-if="canLedgerManage" scope="col"></CTableHeaderCell>
+          <CTableHeaderCell v-if="canAccessForm" scope="col"></CTableHeaderCell>
         </CTableRow>
       </CTableHead>
 
@@ -1169,16 +1322,18 @@ onBeforeMount(async () => {
             :pro-accounts="proLedgerStore.proAccounts"
             :get-contracts="contractStore.getContracts"
             :get-all-contractors="contractStore.getAllContractors"
+            :can-edit="canAccessForm"
             @update:transaction="updateBankTransaction(idx, $event)"
             @remove="removeBankTransaction(idx)"
             @detect-transfer-withdraw="handleTransferWithdraw"
             @download-template="handleDownloadTemplate(idx)"
             @upload-entries="handleUploadClick(idx)"
+            @alert="(title, msg) => showAlertModal(title, msg)"
           />
 
           <!-- 거래건 추가 버튼 행 -->
           <CTableRow :class="bgLight">
-            <CTableDataCell colspan="10" class="text-center py-2">
+            <CTableDataCell :colspan="canAccessForm ? 10 : 9" class="text-center py-2">
               <v-btn size="small" color="primary" variant="outlined" @click="addBankTransaction">
                 <v-icon icon="mdi-plus" class="me-1" />
                 은행거래건 추가
@@ -1240,12 +1395,13 @@ onBeforeMount(async () => {
               </div>
             </CTableDataCell>
 
-            <CTableDataCell :colspan="canLedgerManage ? 5 : 4" class="p-0">
+            <CTableDataCell :colspan="canAccessForm ? 5 : 4" class="p-0">
               <ProAccountEntry
                 :sort="bankForm.sort"
                 :display-rows="displayRows"
                 :trans-amount="bankForm.amount"
                 :project="project"
+                :can-edit="canAccessForm"
                 @update:entries="onEditableEntriesUpdate"
                 @remove-entry="removeEntry"
                 @insert-transfer-fee="insertTransferFeeEntry"
@@ -1262,7 +1418,7 @@ onBeforeMount(async () => {
           color="warning"
           size="small"
           @click="confirmModal?.callModal()"
-          :disabled="!canLedgerDelete || isSaving"
+          :disabled="!canLedgerRemove || isSaving"
         >
           삭제
         </v-btn>

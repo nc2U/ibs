@@ -22,10 +22,12 @@ interface Props {
   displayRows: NewEntryForm[]
   transAmount: number | null
   project?: number | null
+  canEdit?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   project: null,
+  canEdit: undefined,
 })
 
 interface Emits {
@@ -77,6 +79,9 @@ const canLedgerManage = computed(() =>
     : can(PERM.LEDGER_CREATE) || can(PERM.LEDGER_UPDATE) || can(PERM.LEDGER_MANAGE)) ||
   canGlobal(PERM.LEDGER_MANAGE),
 )
+const canShowActions = computed(() =>
+  props.canEdit !== undefined ? props.canEdit : canLedgerManage.value,
+)
 
 const getContracts = inject<ComputedRef<{ value: number; label: string }[]>>('getContracts')
 const getContractors = inject<ComputedRef<{ value: number; label: string }[]>>('getAllContractors')
@@ -109,14 +114,16 @@ const removeEntry = (index: number) => {
   emit('removeEntry', index)
 }
 
-const hasInsertedFee = (index: number): boolean => {
-  const nextRow = props.displayRows[index + 1]
+const isTransferFeeRow = (row: NewEntryForm | undefined): boolean => {
+  if (!row) return false
   return Boolean(
-    nextRow &&
-      transferFeePk?.value !== undefined &&
-      nextRow.account === transferFeePk.value &&
-      nextRow.trader?.includes('이체수수료'),
+    (transferFeePk?.value !== undefined && row.account === transferFeePk.value) ||
+      row.trader?.includes('이체수수료'),
   )
+}
+
+const hasInsertedFee = (index: number): boolean => {
+  return isTransferFeeRow(props.displayRows[index]) || isTransferFeeRow(props.displayRows[index + 1])
 }
 
 const insertTransferFee = (index: number) => {
@@ -153,7 +160,7 @@ const isEvidenceRequired = (row: NewEntryForm): boolean => {
       <col style="width: 24%" />
       <col style="width: 16%" />
       <col style="width: 22%" />
-      <col v-if="canLedgerManage" style="width: 6%" />
+      <col v-if="canShowActions" style="width: 6%" />
     </colgroup>
 
     <!-- 모든 행을 수정 가능한 폼으로 렌더링 -->
@@ -230,9 +237,9 @@ const isEvidenceRequired = (row: NewEntryForm): boolean => {
           <option value="6">지로용지 및 청구서</option>
         </CFormSelect>
       </CTableDataCell>
-      <CTableDataCell v-if="canLedgerManage" class="text-end pe-2">
+      <CTableDataCell v-if="canShowActions" class="text-end pe-2">
         <v-icon
-          v-if="sort === 2 && !row.trader?.includes('이체수수료')"
+          v-if="sort === 2 && !isTransferFeeRow(row)"
           icon="mdi-playlist-plus"
           size="small"
           :color="hasInsertedFee(idx) ? 'grey' : 'indigo-lighten-1'"

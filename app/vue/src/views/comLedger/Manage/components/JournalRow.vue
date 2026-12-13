@@ -20,7 +20,9 @@ interface Props {
   canEdit?: boolean
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  canEdit: undefined,
+})
 
 interface Emits {
   (e: 'removeEntry', index: number): void
