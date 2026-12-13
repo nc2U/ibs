@@ -15,21 +15,22 @@ const proAccountList = computed(() => proLedgerStore.proAccountList)
 const computedAccounts = computed(() => {
   if (sort.value === 'both') return proAccountList.value
   return proAccountList.value.filter(
-    acc => acc.direction === sort.value || acc.computed_direction === 'both',
+    acc => acc.computed_direction === sort.value || acc.computed_direction === 'both',
   )
 })
 
-const searchedAccounts = computed(() =>
-  searchQuery.value
-    ? proAccountList.value
-        .filter(acc => acc.depth > 1)
-        .filter(
-          acc =>
-            acc.name.includes(searchQuery.value) ||
-            (acc.description ?? '').includes(searchQuery.value),
-        )
-    : null,
-)
+const searchedAccounts = computed(() => {
+  const q = (searchQuery.value ?? '').trim().toLowerCase()
+  if (!q) return null
+  return proAccountList.value
+    .filter(acc => acc.depth > 1)
+    .filter(
+      acc =>
+        acc.name.toLowerCase().includes(q) ||
+        (acc.code ?? '').toLowerCase().includes(q) ||
+        (acc.description ?? '').toLowerCase().includes(q),
+    )
+})
 
 const callModal = () => refDAccount.value?.callModal()
 
@@ -56,7 +57,7 @@ defineExpose({ callModal })
           style="max-width: 300px"
         />
       </div>
-      <CTable v-if="!searchQuery" small bordered>
+      <CTable v-if="!searchQuery?.trim()" small bordered>
         <colgroup>
           <col style="width: 15%" />
           <col style="width: 60%" />
@@ -86,7 +87,7 @@ defineExpose({ callModal })
               </span>
             </CTableDataCell>
             <CTableDataCell class="ps-2">
-              <span v-if="acc.depth === 3">
+              <span v-if="acc.depth >= 3" :class="{ 'ps-3': acc.depth > 3 }">
                 {{ acc.name }}
                 <span v-if="acc.description" class="text-muted">({{ acc.description }})</span>
               </span>
@@ -95,8 +96,11 @@ defineExpose({ callModal })
         </CTableBody>
       </CTable>
 
-      <div v-else style="min-height: 800px">
+      <div v-else style="min-height: 240px">
         <v-divider class="my-4" />
+        <div v-if="!searchedAccounts?.length" class="text-center text-muted py-5">
+          검색 결과가 없습니다.
+        </div>
         <CRow v-for="acc in searchedAccounts" :key="acc.pk" class="ps-3 my-3">
           <CCol>
             {{ acc.full_path }}

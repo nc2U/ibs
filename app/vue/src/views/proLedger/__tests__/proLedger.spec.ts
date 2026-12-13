@@ -27,6 +27,9 @@ import BankAcc from '../Manage/components/BankAcc.vue'
 import BankAccForm from '../Manage/components/BankAccForm.vue'
 import ListController from '../Manage/components/ListController.vue'
 import ProTransItem from '../Manage/components/ProTransItem.vue'
+import ProTransList from '../Manage/components/ProTransList.vue'
+import AccountManage from '../Manage/components/AccountManage.vue'
+import BaseSelectModal from '../Manage/components/BaseSelectModal.vue'
 import ProAccountEntry from '../Manage/components/ProAccountEntry.vue'
 import BankTransactionRow, {
   type BankTransactionData,
@@ -1455,6 +1458,247 @@ describe('proLedger module', () => {
       await wrapper.find('.confirm-modal-stub[data-open="true"] .confirm-ok').trigger('click')
       await navPromise
       expect(router.currentRoute.value.name).toBe('거래 내역 관리')
+    })
+  })
+
+  describe('proLedger Manage QA regression fixes', () => {
+    it('ProTransList renders empty state when proBankTransList is empty', () => {
+      seedProjectPerms([PERM.LEDGER_READ], false, 10)
+      const wrapper = mount(ProTransList, {
+        props: { project: 10 },
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          provide: {
+            proAccounts: computed(() => []),
+            getContracts: computed(() => []),
+            getAllContractors: computed(() => []),
+          },
+          stubs: {
+            CIcon: CIconStub,
+            Pagination: true,
+            AccountManage: true,
+            BankAcc: true,
+          },
+        },
+      })
+
+      expect(wrapper.text()).toContain('등록된 거래 내역이 없습니다.')
+    })
+
+    it('ListController does not double-emit list-filtering on project switch even with date filters', async () => {
+      const store = useProLedger()
+      store.proBankTransCount = 1
+      const wrapper = mount(ListController, {
+        props: {
+          project: 10,
+          dataFilter: { from_date: '2026-08-01', to_date: '2026-08-31' },
+        },
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          provide: {
+            proAccounts: computed(() => []),
+            allProBankList: computed(() => []),
+            proBankTransCount: computed(() => store.proBankTransCount),
+          },
+          stubs: {
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+          },
+        },
+      })
+
+      await wrapper.setProps({ project: 20 })
+      await flushPromises()
+      expect(wrapper.emitted('list-filtering')).toBeUndefined()
+    })
+
+    it('ProTransItem blocks sort_amount edit for classified tx, allows it & shows (미분류) for unclassified tx, blocks empty content, and guards unlockBodyScroll', async () => {
+      seedProjectPerms([PERM.LEDGER_READ, PERM.LEDGER_UPDATE], false, 10)
+      const router = await createProLedgerRouter()
+      const store = useProLedger()
+      const patchSpy = vi.spyOn(store, 'patchProBankTrans').mockResolvedValue(true)
+      const scrollSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
+
+      // 1) Classified transaction blocks sort_amount inline edit & does not call scrollTo on unmount if not locked
+      const classified = mount(ProTransItem, {
+        props: { proTrans: makeProTrans(), project: 10, calculated: '2026-08-01' },
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          provide: {
+            proAccounts: computed(() => []),
+            getContracts: computed(() => []),
+            getAllContractors: computed(() => []),
+          },
+          stubs: { Teleport: true, BaseSelectModal: true },
+        },
+      })
+
+      await classified.findAll('td')[4].trigger('dblclick')
+      expect(store.sharedEditingState).toBeNull()
+
+      // Empty content is rejected via message() and does not call patchProBankTrans
+      await classified.findAll('td')[3].trigger('dblclick')
+      expect(store.sharedEditingState?.field).toBe('content')
+      const contentInput = classified.find('input')
+      await contentInput.setValue('   ')
+      await contentInput.trigger('keydown.enter')
+      await flushPromises()
+      expect(mockedMessage).toHaveBeenCalledWith('warning', '알림!', '적요는 필수 입력 항목입니다.')
+      expect(patchSpy).not.toHaveBeenCalled()
+
+      // Set sharedEditingState on tran without locking body scroll, then unmount -> scrollTo must not run
+      store.sharedEditingState = { type: 'tran', pk: 101, field: 'note' }
+      document.body.style.position = ''
+      classified.unmount()
+      expect(scrollSpy).not.toHaveBeenCalled()
+
+      // 2) Unclassified transaction shows (미분류) + edit icon and permits sort_amount dblclick
+      const unclassified = mount(ProTransItem, {
+        props: {
+          proTrans: makeProTrans({ accounting_entries: [] }),
+          project: 10,
+          calculated: '2026-08-01',
+        },
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          provide: {
+            proAccounts: computed(() => []),
+            getContracts: computed(() => []),
+            getAllContractors: computed(() => []),
+          },
+          stubs: { Teleport: true, BaseSelectModal: true },
+        },
+      })
+
+      expect(unclassified.text()).toContain('(미분류)')
+      expect(unclassified.find('.mdi-pencil').exists()).toBe(true)
+      await unclassified.findAll('td')[4].trigger('dblclick')
+      expect(store.sharedEditingState).toEqual({
+        type: 'tran',
+        pk: 101,
+        field: 'sort_amount',
+      })
+
+      scrollSpy.mockRestore()
+    })
+
+    it('AccountManage filters by computed_direction, renders depth >= 3 with indent, and ignores whitespace search', async () => {
+      const store = useProLedger()
+      store.proAccountList = [
+        {
+          pk: 1,
+          code: '100',
+          name: '입금대분류',
+          description: '',
+          depth: 1,
+          direction: 'both',
+          computed_direction: 'deposit',
+          full_path: '입금대분류',
+        },
+        {
+          pk: 2,
+          code: '200',
+          name: '출금상세4차',
+          description: '하위',
+          depth: 4,
+          direction: 'both',
+          computed_direction: 'withdraw',
+          full_path: '출금/중/소/출금상세4차',
+        },
+      ] as unknown as typeof store.proAccountList
+
+      const wrapper = mount(AccountManage, {
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          stubs: { AlertModal: AlertModalStub },
+        },
+      })
+
+      // depth 4 is rendered with ps-3 indent in table view
+      expect(wrapper.text()).toContain('출금상세4차')
+      expect(wrapper.find('span.ps-3').exists()).toBe(true)
+
+      // Whitespace-only query keeps table view instead of empty search panel
+      const input = wrapper.find('input')
+      await input.setValue('   ')
+      expect(wrapper.text()).not.toContain('검색 결과가 없습니다.')
+
+      // Searching by code finds match, unmatched query shows empty message
+      await input.setValue('200')
+      expect(wrapper.text()).toContain('출금/중/소/출금상세4차')
+      await input.setValue('not-found-xyz')
+      expect(wrapper.text()).toContain('검색 결과가 없습니다.')
+
+      // Switch toggle to withdraw excludes deposit-only row
+      const btns = wrapper.findAll('.v-btn')
+      await btns[2].trigger('click')
+      await input.setValue('')
+      expect(wrapper.text()).toContain('출금상세4차')
+      expect(wrapper.text()).not.toContain('입금대분류')
+    })
+
+    it('BaseSelectModal resets selectedId when reopened after cancel', async () => {
+      const wrapper = mount(BaseSelectModal, {
+        props: {
+          modelValue: true,
+          type: 'contract',
+          contract: 11,
+        },
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          provide: {
+            getContracts: computed(() => [
+              { value: 11, label: '계약11' },
+              { value: 22, label: '계약22' },
+            ]),
+            getAllContractors: computed(() => []),
+          },
+          stubs: {
+            'v-dialog': {
+              props: ['modelValue'],
+              template: '<div v-if="modelValue"><slot /></div>',
+            },
+            MultiSelect: MultiSelectStub,
+          },
+        },
+      })
+
+      const ms = wrapper.findComponent(MultiSelectStub)
+      ms.vm.$emit('update:modelValue', 22)
+      await flushPromises()
+      await wrapper.findAll('button').find(b => b.text().includes('취소'))!.trigger('click')
+      expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
+
+      await wrapper.setProps({ modelValue: false })
+      await wrapper.setProps({ modelValue: true, contract: 11 })
+      await flushPromises()
+      expect(wrapper.findComponent(MultiSelectStub).props('modelValue')).toBe(11)
+    })
+
+    it('BankAcc hides add-account controls without LEDGER_MANAGE and shows them with it', async () => {
+      seedProjectPerms([PERM.LEDGER_READ, PERM.LEDGER_CREATE], false, 10)
+      const readOnly = mount(BankAcc, {
+        props: { project: 10 },
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          stubs: { AlertModal: AlertModalStub, BankAccForm: true },
+        },
+      })
+      expect(readOnly.text()).not.toContain('계좌 추가')
+
+      seedProjectPerms([PERM.LEDGER_MANAGE], false, 10)
+      const manager = mount(BankAcc, {
+        props: { project: 10 },
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          stubs: { AlertModal: AlertModalStub, BankAccForm: true },
+        },
+      })
+      expect(manager.text()).toContain('계좌 추가')
     })
   })
 })

@@ -76,10 +76,13 @@ const canLedgerEdit = computed(() => canLedgerUpdate.value || canLedgerManage.va
 const router = useRouter()
 const proLedgerStore = useProLedger()
 
-const rowColor = computed(() => (props.isHighlighted ? 'warning' : ''))
+const rowColor = computed(() => (props.isHighlighted ? 'warning' : undefined))
 const editRouteName = computed(() =>
   props.isImprest ? '운영비 내역 관리 - 수정' : '거래 내역 관리 - 수정',
 )
+
+const totalEntryCount = computed(() => props.proTrans?.accounting_entries?.length || 0)
+const canInlineEditAmount = computed(() => allowedPeriod.value && totalEntryCount.value === 0)
 
 // 백엔드 정산 마감 정책과 일치: deal_date <= calculated 이면 관리자/ledger.manage만 전체 수정 가능
 const allowedPeriod = computed(
@@ -115,6 +118,7 @@ const lockBodyScroll = () => {
 }
 
 const unlockBodyScroll = () => {
+  if (document.body.style.position !== 'fixed') return
   const scrollY = document.body.style.top
   const scrollValue = scrollY ? parseInt(scrollY, 10) * -1 : 0
   document.body.style.position = ''
@@ -248,8 +252,10 @@ watch(
         await nextTick()
         const rawRef = Array.isArray(inputRef.value) ? inputRef.value[0] : inputRef.value
         const domInput =
-          rawRef?.$el?.querySelector<HTMLInputElement>('input') ??
           (rawRef?.$el instanceof HTMLInputElement ? rawRef.$el : null) ??
+          (typeof rawRef?.$el?.querySelector === 'function'
+            ? rawRef.$el.querySelector<HTMLInputElement>('input')
+            : null) ??
           (rawRef && typeof rawRef.focus === 'function' ? rawRef : null)
         domInput?.focus?.()
         if (domInput && 'select' in domInput && typeof domInput.select === 'function') {
@@ -265,6 +271,7 @@ watch(
 
 const setEditing = (type: 'tran' | 'entry', pk: number, field: string, value: InlineEditValue) => {
   if (!allowedPeriod.value) return
+  if (field === 'sort_amount' && !canInlineEditAmount.value) return
   proLedgerStore.sharedEditingState = { type, pk, field }
   editValue.value = value
 }
@@ -367,11 +374,20 @@ const handlePickerClose = async () => {
     'account' in val
   ) {
     const selectedAccount = getAccountById(val.account)
+    const origEntry = (props.proTrans?.accounting_entries as ProAccountingEntry[])?.find(
+      e => e.pk === editingState.value?.pk,
+    )
+    const accountChanged = !origEntry || val.account !== origEntry.account
 
-    if (!selectedAccount?.requires_contract && val.contract && allowedPeriod.value) {
+    if (accountChanged && !selectedAccount?.requires_contract && val.contract && allowedPeriod.value) {
       val.contract = null
     }
-    if (!selectedAccount?.is_related_contractor && val.contractor && allowedPeriod.value) {
+    if (
+      accountChanged &&
+      !selectedAccount?.is_related_contractor &&
+      val.contractor &&
+      allowedPeriod.value
+    ) {
       val.contractor = null
     }
 
@@ -418,7 +434,6 @@ const handlePickerClose = async () => {
 const DEFAULT_VISIBLE_COUNT = 3
 const visibleEntryCount = ref<number>(DEFAULT_VISIBLE_COUNT)
 
-const totalEntryCount = computed(() => props.proTrans?.accounting_entries?.length || 0)
 const shouldShowExpand = computed(() => totalEntryCount.value > DEFAULT_VISIBLE_COUNT)
 
 const visibleEntries = computed(() => {
@@ -466,13 +481,26 @@ const handleUpdate = async () => {
       const newSort = currentValue.sort
       const newAmount = Number(currentValue.amount) || 0
 
+      if (newAmount <= 0) {
+        message('warning', '알림!', '금액은 0보다 커야 합니다.')
+        proLedgerStore.sharedEditingState = null
+        return
+      }
+
       if (newSort === originalSort && newAmount === originalAmount) {
         proLedgerStore.sharedEditingState = null
         return
       }
     } else {
       const originalValue = (props.proTrans[field as keyof ProBankTrans] as string) ?? ''
-      if (currentValue === originalValue) {
+      const nextVal =
+        field === 'content' ? String(currentValue ?? '').trim() : String(currentValue ?? '')
+      if (field === 'content' && !nextVal) {
+        message('warning', '알림!', '적요는 필수 입력 항목입니다.')
+        proLedgerStore.sharedEditingState = null
+        return
+      }
+      if (nextVal === originalValue) {
         proLedgerStore.sharedEditingState = null
         return
       }
@@ -520,7 +548,8 @@ const handleUpdate = async () => {
       payload.sort = currentValue.sort
       payload.amount = Number(currentValue.amount) || 0
     } else if (field === 'note' || field === 'content') {
-      payload[field] = String(currentValue ?? '')
+      payload[field] =
+        field === 'content' ? String(currentValue ?? '').trim() : String(currentValue ?? '')
     }
   } else if (
     field === 'account_contract' &&
@@ -586,12 +615,13 @@ onUnmounted(() => {
           v-if="isEditing('tran', proTrans.pk!, 'note')"
           ref="inputRef"
           :model-value="typeof editValue === 'string' ? editValue : ''"
+          maxlength="50"
           @update:model-value="val => (editValue = val)"
           @blur="handleUpdate"
           @keydown.enter="handleUpdate"
           @keydown.esc="cancelEditing"
         />
-        <span v-else>
+        <span v-else :title="proTrans.note || undefined">
           {{ cutString(proTrans.note, 20) }}
           <v-icon
             v-if="allowedPeriod"
@@ -604,7 +634,7 @@ onUnmounted(() => {
       </CTableDataCell>
 
       <CTableDataCell>
-        <span v-if="proTrans.bank_account_name">
+        <span v-if="proTrans.bank_account_name" :title="proTrans.bank_account_name || undefined">
           {{ cutString(proTrans.bank_account_name, 10) }}
         </span>
       </CTableDataCell>
@@ -623,12 +653,13 @@ onUnmounted(() => {
           v-if="isEditing('tran', proTrans.pk!, 'content')"
           ref="inputRef"
           :model-value="typeof editValue === 'string' ? editValue : ''"
+          maxlength="100"
           @update:model-value="val => (editValue = val)"
           @blur="handleUpdate"
           @keydown.enter="handleUpdate"
           @keydown.esc="cancelEditing"
         />
-        <span v-else>
+        <span v-else :title="proTrans.content || undefined">
           {{ cutString(proTrans.content, 15) }}
           <v-icon
             v-if="allowedPeriod"
@@ -643,8 +674,9 @@ onUnmounted(() => {
       <CTableDataCell
         class="text-end"
         :class="{
-          'editable-cell-hint': allowedPeriod && !isEditing('tran', proTrans.pk!, 'sort_amount'),
-          pointer: allowedPeriod && !isEditing('tran', proTrans.pk!, 'sort_amount'),
+          'editable-cell-hint':
+            canInlineEditAmount && !isEditing('tran', proTrans.pk!, 'sort_amount'),
+          pointer: canInlineEditAmount && !isEditing('tran', proTrans.pk!, 'sort_amount'),
           'p-0': isEditing('tran', proTrans.pk!, 'sort_amount'),
         }"
         @dblclick="
@@ -666,6 +698,7 @@ onUnmounted(() => {
             ref="inputRef"
             v-model.number="sortAmountModel"
             type="number"
+            min="0"
             style="width: 120px"
             @blur="handleUpdate"
             @keydown.enter="handleUpdate"
@@ -677,7 +710,7 @@ onUnmounted(() => {
             {{ proTrans.sort === 1 ? '+' : '-' }}{{ numFormat(proTrans.amount || 0) }}
           </span>
           <v-icon
-            v-if="allowedPeriod"
+            v-if="canInlineEditAmount"
             icon="mdi-pencil-outline"
             size="14"
             color="success"
@@ -687,8 +720,8 @@ onUnmounted(() => {
       </CTableDataCell>
 
       <CTableDataCell class="text-center">
-        <v-icon v-if="proTrans.is_balanced" icon="mdi-check-circle" color="success" size="sm" />
-        <v-icon v-else icon="mdi-minus-circle" color="danger" size="sm" />
+        <v-icon v-if="proTrans.is_balanced" icon="mdi-check-circle" color="success" size="small" />
+        <v-icon v-else icon="mdi-minus-circle" color="danger" size="small" />
       </CTableDataCell>
 
       <CTableDataCell :colspan="canLedgerEdit ? 5 : 4" class="p-0">
@@ -725,7 +758,9 @@ onUnmounted(() => {
                 @click="handleAccountClick(entry, $event)"
               >
                 <div class="d-flex align-items-center">
-                  <span>{{ cutString(entry.account_name, 12) }}</span>
+                  <span :title="entry.account_name || undefined">{{
+                    cutString(entry.account_name, 12)
+                  }}</span>
                   <!-- 계약정보 표시 (편집 가능) -->
                   <v-tooltip v-if="entry.contract && allowedPeriod" location="top">
                     <template v-slot:activator="{ props: tooltipProps }">
@@ -874,13 +909,14 @@ onUnmounted(() => {
                 v-if="isEditing('entry', entry.pk, 'trader')"
                 ref="inputRef"
                 :model-value="typeof editValue === 'string' ? editValue : ''"
+                maxlength="50"
                 class="bg-transparent"
                 @update:model-value="val => (editValue = val)"
                 @blur="handleUpdate"
                 @keydown.enter="handleUpdate"
                 @keydown.esc="cancelEditing"
               />
-              <span v-else class="bg-transparent">
+              <span v-else class="bg-transparent" :title="entry.trader || undefined">
                 {{ cutString(entry.trader, 12) }}
                 <v-icon
                   v-if="allowedPeriod"
@@ -897,7 +933,7 @@ onUnmounted(() => {
             >
               {{ proTrans.sort === 1 ? '+' : '-' }}{{ numFormat(entry.amount) }}
             </CTableDataCell>
-            <CTableDataCell class="ps-3">
+            <CTableDataCell class="ps-3" :title="entry.evidence_type_display || undefined">
               {{ cutString(entry.evidence_type_display, 10) }}
             </CTableDataCell>
             <CTableDataCell v-if="canLedgerEdit" class="text-end pe-2">
@@ -912,6 +948,27 @@ onUnmounted(() => {
                   })
                 "
                 class="pointer edit-icon-hover"
+              />
+            </CTableDataCell>
+          </CTableRow>
+
+          <CTableRow
+            v-if="!totalEntryCount"
+            :class="isImprest ? 'bg-amber-lighten-5' : 'bg-lime-lighten-5'"
+          >
+            <CTableDataCell colspan="4" class="text-muted small ps-3">(미분류)</CTableDataCell>
+            <CTableDataCell v-if="canLedgerEdit" class="text-end pe-2">
+              <v-icon
+                v-if="allowedPeriod"
+                icon="mdi-pencil"
+                size="18"
+                class="pointer edit-icon-hover"
+                @click="
+                  router.push({
+                    name: editRouteName,
+                    params: { transId: proTrans.pk },
+                  })
+                "
               />
             </CTableDataCell>
           </CTableRow>
@@ -936,7 +993,7 @@ onUnmounted(() => {
               </v-btn>
 
               <span class="text-caption text-grey ms-3">
-                {{ visibleEntryCount }} / {{ totalEntryCount }} 표시 중
+                {{ Math.min(visibleEntryCount, totalEntryCount) }} / {{ totalEntryCount }} 표시 중
               </span>
             </CTableDataCell>
           </CTableRow>

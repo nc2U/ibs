@@ -1,6 +1,8 @@
 <script lang="ts" setup>
 import { ref, computed } from 'vue'
 import { bgLight } from '@/utils/cssMixins'
+import { usePerms } from '@/composables/usePerms.ts'
+import { useProject } from '@/store/pinia/project'
 import { useProLedger } from '@/store/pinia/proLedger.ts'
 import type { ProjectBank } from '@/store/types/proLedger.ts'
 import BankAccForm from './BankAccForm.vue'
@@ -20,6 +22,13 @@ const emit = defineEmits(['on-bank-create', 'on-bank-update'])
 
 const refComBankAcc = ref()
 const bankAccAdd = ref(false)
+
+const projStore = useProject()
+const { can, canGlobal, PERM } = usePerms()
+const canLedgerManage = computed(() => {
+  const projId = props.project ?? projStore.project?.pk ?? null
+  return (projId ? can(PERM.LEDGER_MANAGE, projId) : can(PERM.LEDGER_MANAGE)) || canGlobal(PERM.LEDGER_MANAGE)
+})
 
 const proLedgerStore = useProLedger()
 const displayBankAccList = computed(() =>
@@ -58,7 +67,7 @@ defineExpose({ callModal })
         </CAccordionItem>
       </CAccordion>
 
-      <CRow v-show="bankAccAdd">
+      <CRow v-if="canLedgerManage" v-show="bankAccAdd">
         <CCol>
           <h5 class="p-3" :class="bgLight">
             <v-icon icon="mdi-plus-circle" color="primary" class="me-1" />
@@ -73,7 +82,7 @@ defineExpose({ callModal })
         </CCol>
       </CRow>
 
-      <CRow>
+      <CRow v-if="canLedgerManage">
         <CCol class="text-end">
           <v-btn
             :prepend-icon="`mdi-${!bankAccAdd ? 'plus' : 'minus'}-circle`"

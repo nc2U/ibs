@@ -23,16 +23,22 @@ import AddProTrans from '@/views/proLedger/Manage/components/AddProTrans.vue'
 import ProTransList from '@/views/proLedger/Manage/components/ProTransList.vue'
 import ProTransForm from '@/views/proLedger/Manage/components/ProTransForm.vue'
 
-const { can, PERM } = usePerms()
+const { can, canGlobal, PERM } = usePerms()
 const proStore = useProject()
 const project = computed(() => proStore.project?.pk)
-const canLedgerCreate = computed(() =>
-  project.value ? can(PERM.LEDGER_CREATE, project.value) : can(PERM.LEDGER_CREATE),
-)
+const canLedgerCreate = computed(() => {
+  const p = project.value
+  return (
+    (p
+      ? can(PERM.LEDGER_CREATE, p) || can(PERM.LEDGER_MANAGE, p)
+      : can(PERM.LEDGER_CREATE) || can(PERM.LEDGER_MANAGE)) ||
+    canGlobal(PERM.LEDGER_MANAGE)
+  )
+})
 const canAccessProject = (projId?: number | null) =>
   projId ? can(PERM.LEDGER_READ, projId) : can(PERM.LEDGER_READ)
 
-const listControl = ref()
+const listControl = ref<InstanceType<typeof ListController> | null>(null)
 const [route, router] = [useRoute() as Loaded & { name: string }, useRouter()]
 
 const highlightId = computed(() => {
@@ -150,7 +156,7 @@ const dataReset = () => {
   proLedgerStore.allProBankList = []
   proLedgerStore.proBankTransList = []
   proLedgerStore.proBankTransCount = 0
-  proLedgerStore.proBankTransFilter.project = null
+  proLedgerStore.proBankTransFilter = { project: null }
 }
 
 const projSelect = async (target: number | null, skipClearQuery = false) => {
@@ -230,7 +236,7 @@ onBeforeRouteLeave(() => {
         <div v-if="route.name === '운영비 내역 관리'">
           <ListController
             ref="listControl"
-            :project="project as number"
+            :project="project ?? null"
             imprest-only
             :data-filter="dataFilter"
             @list-filtering="listFiltering"
@@ -238,7 +244,7 @@ onBeforeRouteLeave(() => {
 
           <AddProTrans
             v-if="canLedgerCreate"
-            :project="project as number"
+            :project="project ?? null"
             route-name="운영비 내역 관리 - 생성"
           />
 
@@ -251,7 +257,7 @@ onBeforeRouteLeave(() => {
             :disabled="!project"
           />
           <ProTransList
-            :project="project as number"
+            :project="project ?? null"
             :highlight-id="highlightId ?? undefined"
             :current-page="dataFilter.page || 1"
             is-imprest
@@ -266,7 +272,7 @@ onBeforeRouteLeave(() => {
             route.name === '운영비 내역 관리 - 수정' || route.name === '운영비 내역 관리 - 생성'
           "
         >
-          <ProTransForm :project="project as number" is-imprest />
+          <ProTransForm :project="project ?? null" is-imprest />
         </div>
       </CCardBody>
     </ContentBody>

@@ -101,6 +101,11 @@ const accCallModal = () => {
     </CTableHead>
 
     <CTableBody>
+      <CTableRow v-if="!proBankTransList.length">
+        <CTableDataCell :colspan="canLedgerEdit ? 11 : 10" class="text-center text-muted py-5">
+          등록된 거래 내역이 없습니다.
+        </CTableDataCell>
+      </CTableRow>
       <ProTransItem
         v-for="proTrans in proBankTransList"
         :key="proTrans.pk as number"

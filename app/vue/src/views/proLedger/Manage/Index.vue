@@ -23,12 +23,18 @@ import AddProTrans from './components/AddProTrans.vue'
 import ProTransList from './components/ProTransList.vue'
 import ProTransForm from './components/ProTransForm.vue'
 
-const { can, PERM } = usePerms()
+const { can, canGlobal, PERM } = usePerms()
 const proStore = useProject()
 const project = computed(() => proStore.project?.pk)
-const canLedgerCreate = computed(() =>
-  project.value ? can(PERM.LEDGER_CREATE, project.value) : can(PERM.LEDGER_CREATE),
-)
+const canLedgerCreate = computed(() => {
+  const p = project.value
+  return (
+    (p
+      ? can(PERM.LEDGER_CREATE, p) || can(PERM.LEDGER_MANAGE, p)
+      : can(PERM.LEDGER_CREATE) || can(PERM.LEDGER_MANAGE)) ||
+    canGlobal(PERM.LEDGER_MANAGE)
+  )
+})
 const canAccessProject = (projId?: number | null) =>
   projId ? can(PERM.LEDGER_READ, projId) : can(PERM.LEDGER_READ)
 
@@ -179,7 +185,7 @@ const dataReset = () => {
   proLedgerStore.allProBankList = []
   proLedgerStore.proBankTransList = []
   proLedgerStore.proBankTransCount = 0
-  proLedgerStore.proBankTransFilter.project = null
+  proLedgerStore.proBankTransFilter = { project: null }
 }
 
 const projSelect = async (target: number | null, skipClearQuery = false) => {

@@ -57,13 +57,14 @@ const options = computed(() =>
 const selectedId = ref<number | null>(props.type === 'contract' ? props.contract : props.contractor)
 
 watch(
-  () => [props.contract, props.contractor, props.type],
+  () => [props.modelValue, props.contract, props.contractor, props.type],
   () => {
     selectedId.value = props.type === 'contract' ? props.contract : props.contractor
   },
 )
 
 const closeModal = () => {
+  selectedId.value = props.type === 'contract' ? props.contract : props.contractor
   emit('update:modelValue', false)
 }
 
@@ -73,7 +74,6 @@ const handleSelect = () => {
 }
 
 const handleCancel = () => {
-  selectedId.value = props.type === 'contract' ? props.contract : props.contractor
   closeModal()
 }
 </script>

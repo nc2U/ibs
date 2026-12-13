@@ -54,11 +54,11 @@ const form = reactive<ProjectBank>({
 
 const formsCheck = computed(() => {
   if (props.bankAcc) {
-    const a = form.bankcode === props.bankAcc.bankcode
+    const a = (form.bankcode || null) === (props.bankAcc.bankcode ?? null)
     const b = form.alias_name === props.bankAcc.alias_name
     const c = form.number === props.bankAcc.number
     const d = form.holder === props.bankAcc.holder
-    const e = form.open_date === props.bankAcc.open_date
+    const e = (form.open_date || null) === (props.bankAcc.open_date ?? null)
     const f = form.note === props.bankAcc.note
     const g = form.is_hide === props.bankAcc.is_hide
     const h = form.inactive === props.bankAcc.inactive
@@ -73,6 +73,9 @@ const bankCodeList = computed(() => proLedgerStore.bankCodeList)
 
 const onSubmit = (event: Event) => {
   if (isValidate(event)) {
+    validated.value = true
+  } else if (!form.alias_name.trim()) {
+    form.alias_name = ''
     validated.value = true
   } else {
     if (!props.bankAcc && !targetProject.value) {
@@ -159,7 +162,11 @@ onMounted(async () => {
             <CRow>
               <CFormLabel class="col-sm-4 col-form-label">거래은행</CFormLabel>
               <CCol sm="8">
-                <CFormSelect v-model.number="form.bankcode" required>
+                <CFormSelect
+                  :model-value="form.bankcode != null ? String(form.bankcode) : ''"
+                  required
+                  @update:model-value="val => (form.bankcode = val ? Number(val) : null)"
+                >
                   <option value="">---------</option>
                   <option v-for="bank in bankCodeList" :key="bank.pk" :value="bank.pk">
                     {{ bank.name }}
@@ -229,13 +236,15 @@ onMounted(async () => {
             <CRow>
               <CFormLabel class="col-sm-4 col-form-label"></CFormLabel>
               <CCol sm="8">
-                <v-switch
-                  v-model="form.is_imprest"
-                  label="운영비용 계좌"
-                  color="success"
-                  hide-details
-                />
-                <v-tooltip activator="parent" location="start">운영비용(전도금) 계좌</v-tooltip>
+                <div class="d-inline-block">
+                  <v-switch
+                    v-model="form.is_imprest"
+                    label="운영비용 계좌"
+                    color="success"
+                    hide-details
+                  />
+                  <v-tooltip activator="parent" location="start">운영비용(전도금) 계좌</v-tooltip>
+                </div>
               </CCol>
             </CRow>
           </CCol>
@@ -244,13 +253,15 @@ onMounted(async () => {
             <CRow>
               <CFormLabel class="col-sm-4 col-form-label"></CFormLabel>
               <CCol sm="8">
-                <v-switch
-                  v-model="form.directpay"
-                  label="용역비 직불 계좌"
-                  color="info"
-                  hide-details
-                />
-                <v-tooltip activator="parent" location="start"> 용역비 직불 계좌</v-tooltip>
+                <div class="d-inline-block">
+                  <v-switch
+                    v-model="form.directpay"
+                    label="용역비 직불 계좌"
+                    color="info"
+                    hide-details
+                  />
+                  <v-tooltip activator="parent" location="start"> 용역비 직불 계좌</v-tooltip>
+                </div>
               </CCol>
             </CRow>
           </CCol>
@@ -261,15 +272,17 @@ onMounted(async () => {
             <CRow>
               <CFormLabel class="col-sm-4 col-form-label"></CFormLabel>
               <CCol sm="8">
-                <v-switch
-                  v-model="form.is_hide"
-                  label="입출금 등록시 숨김"
-                  color="indigo"
-                  hide-details
-                />
-                <v-tooltip activator="parent" location="end">
-                  입출금 등록 시 이 계좌 항목을 숨김.
-                </v-tooltip>
+                <div class="d-inline-block">
+                  <v-switch
+                    v-model="form.is_hide"
+                    label="입출금 등록시 숨김"
+                    color="indigo"
+                    hide-details
+                  />
+                  <v-tooltip activator="parent" location="end">
+                    입출금 등록 시 이 계좌 항목을 숨김.
+                  </v-tooltip>
+                </div>
               </CCol>
             </CRow>
           </CCol>
@@ -278,15 +291,17 @@ onMounted(async () => {
             <CRow>
               <CFormLabel class="col-sm-4 col-form-label"></CFormLabel>
               <CCol sm="8">
-                <v-switch
-                  v-model="form.inactive"
-                  label="사용종료 계좌"
-                  color="danger"
-                  hide-details
-                />
-                <v-tooltip activator="parent" location="start">
-                  해지된 계좌로 내역만 확인 가능.
-                </v-tooltip>
+                <div class="d-inline-block">
+                  <v-switch
+                    v-model="form.inactive"
+                    label="사용종료 계좌"
+                    color="danger"
+                    hide-details
+                  />
+                  <v-tooltip activator="parent" location="start">
+                    해지된 계좌로 내역만 확인 가능.
+                  </v-tooltip>
+                </div>
               </CCol>
             </CRow>
           </CCol>
