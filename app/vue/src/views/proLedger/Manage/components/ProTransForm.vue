@@ -104,20 +104,29 @@ provide(
 )
 provide('transferFeePk', transferFeePk)
 
-const fetchFormData = async (projId: number) => {
-  const tasks: Promise<unknown>[] = [
-    proLedgerStore.fetchProBankAccList(projId),
-    proLedgerStore.fetchAllProBankAccList(projId),
-    contractStore.fetchAllContracts(projId),
-    contractStore.fetchAllContractors(projId),
-  ]
+const fetchFormData = async (projId: number, force = false) => {
+  const tasks: Promise<unknown>[] = []
+  if (force || !proLedgerStore.proBankList.length) {
+    tasks.push(proLedgerStore.fetchProBankAccList(projId))
+  }
+  if (force || !proLedgerStore.allProBankList.length) {
+    tasks.push(proLedgerStore.fetchAllProBankAccList(projId))
+  }
+  if (force || !contractStore.getContracts.length) {
+    tasks.push(contractStore.fetchAllContracts(projId))
+  }
+  if (force || !contractStore.getAllContractors.length) {
+    tasks.push(contractStore.fetchAllContractors(projId))
+  }
   if (!proLedgerStore.proAccountList.length) {
     tasks.push(proLedgerStore.fetchProjectAccounts())
   }
-  if (!props.isImprest) {
+  if (!props.isImprest && (force || !paymentStore.payOrderList.length)) {
     tasks.push(paymentStore.fetchPayOrderList(projId))
   }
-  await Promise.all(tasks)
+  if (tasks.length) {
+    await Promise.all(tasks)
+  }
 }
 
 // 은행 거래 폼 데이터 (수정 모드용)
@@ -223,14 +232,18 @@ const initializeEditForm = () => {
   initialEditSnapshot.value = serializeEditState()
 }
 
+let lastLoadedProject: number | null = props.project ?? null
+
 watch(
   () => props.project,
-  async (val, oldVal) => {
-    if (!val || val === oldVal) return
+  async val => {
+    if (!val || val === lastLoadedProject) return
+    const prevProject = lastLoadedProject
+    lastLoadedProject = val
     if (isCreateMode.value) {
-      await fetchFormData(val)
-      if (oldVal) initializeCreateForm()
-    } else if (oldVal) {
+      await fetchFormData(val, true)
+      if (prevProject !== null) initializeCreateForm()
+    } else if (prevProject !== null) {
       skipLeaveGuard.value = true
       await router.push({ name: listRouteName.value })
     }
@@ -1096,13 +1109,8 @@ const loadEditTransaction = async (id: number) => {
 
 onBeforeMount(async () => {
   if (props.project) {
-    const needsLoad =
-      !proLedgerStore.proBankList.length ||
-      !proLedgerStore.proAccountList.length ||
-      (!props.isImprest && !paymentStore.payOrderList.length)
-    if (needsLoad) {
-      await fetchFormData(props.project)
-    }
+    lastLoadedProject = props.project
+    await fetchFormData(props.project)
   }
 
   if (isCreateMode.value) {

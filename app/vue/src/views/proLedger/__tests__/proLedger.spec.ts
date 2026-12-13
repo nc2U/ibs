@@ -1701,4 +1701,245 @@ describe('proLedger module', () => {
       expect(manager.text()).toContain('계좌 추가')
     })
   })
+
+  describe('proLedger Imprest regression fixes', () => {
+    it('Imprest/Index resets stale Manage filter (bank_account, search, page, is_imprest) on mount', async () => {
+      seedProjectPerms([PERM.LEDGER_READ], false, 10)
+      const store = useProLedger()
+      store.proBankTransFilter = {
+        project: 10,
+        is_imprest: 'false',
+        bank_account: 99,
+        search: '일반검색',
+        page: 3,
+      }
+
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url === '/project/10/') return Promise.resolve({ data: { pk: 10, name: '테스트 프로젝트' } })
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      const router = await createProLedgerRouter('/project-ledger/imprest')
+      mount(ImprestIndex, {
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            Loading: true,
+            ContentHeader: ContentHeaderStub,
+            ContentBody: ContentBodyStub,
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+          },
+        },
+      })
+      await flushPromises()
+
+      const listCall = mockedApi.get.mock.calls.find(c => c[0] === '/ledger/project-transaction/')
+      expect(listCall).toBeTruthy()
+      const listParams = (listCall![1] as { params: Record<string, unknown> }).params
+      expect(listParams).toEqual(
+        expect.objectContaining({
+          project: 10,
+          is_imprest: 'true',
+          page: 1,
+        }),
+      )
+      expect(listParams.bank_account).toBeUndefined()
+      expect(listParams.search).toBeUndefined()
+    })
+
+    it('Manage/Index resets stale Imprest filter on mount', async () => {
+      seedProjectPerms([PERM.LEDGER_READ], false, 10)
+      const store = useProLedger()
+      store.proBankTransFilter = {
+        project: 10,
+        is_imprest: 'true',
+        bank_account: 88,
+        page: 4,
+      }
+
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url === '/project/10/') return Promise.resolve({ data: { pk: 10, name: '테스트 프로젝트' } })
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      const router = await createProLedgerRouter('/project-ledger/manage')
+      mount(ManageIndex, {
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            Loading: true,
+            ContentHeader: ContentHeaderStub,
+            ContentBody: ContentBodyStub,
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+          },
+        },
+      })
+      await flushPromises()
+
+      const listCall = mockedApi.get.mock.calls.find(c => c[0] === '/ledger/project-transaction/')
+      expect(listCall).toBeTruthy()
+      const listParams = (listCall![1] as { params: Record<string, unknown> }).params
+      expect(listParams).toEqual(
+        expect.objectContaining({
+          project: 10,
+          is_imprest: 'false',
+          page: 1,
+        }),
+      )
+      expect(listParams.bank_account).toBeUndefined()
+    })
+
+    it('Imprest/Index clears project URL query param on header proj-select', async () => {
+      seedProjectPerms([PERM.LEDGER_READ], false, 10)
+      useWork().myProjects.push({
+        pk: 20,
+        name: 'PR-20',
+        slug: 'pr-20',
+        type: '2',
+        project: 20,
+        my_perms: [PERM.LEDGER_READ],
+      } as unknown as ReturnType<typeof useWork>['myProjects'][number])
+
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url === '/project/10/') return Promise.resolve({ data: { pk: 10, name: 'PR-10' } })
+        if (url === '/project/20/') return Promise.resolve({ data: { pk: 20, name: 'PR-20' } })
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      const router = await createProLedgerRouter('/project-ledger/imprest?project=10&highlight_id=55')
+      const wrapper = mount(ImprestIndex, {
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            Loading: true,
+            ContentHeader: ContentHeaderStub,
+            ContentBody: ContentBodyStub,
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+          },
+        },
+      })
+      await flushPromises()
+
+      wrapper.findComponent(ContentHeaderStub).vm.$emit('proj-select', 20)
+      await flushPromises()
+      expect(router.currentRoute.value.query.project).toBeUndefined()
+      expect(router.currentRoute.value.query.highlight_id).toBeUndefined()
+    })
+
+    it('ProTransForm in isImprest mode resets create rows and exits edit mode on 10 -> null -> 20 project transition', async () => {
+      seedProjectPerms([PERM.LEDGER_CREATE, PERM.LEDGER_UPDATE], false, 10)
+      useWork().myProjects.push({
+        pk: 20,
+        name: 'PR-20',
+        slug: 'pr-20',
+        type: '2',
+        project: 20,
+        my_perms: [PERM.LEDGER_CREATE, PERM.LEDGER_UPDATE],
+      } as unknown as ReturnType<typeof useWork>['myProjects'][number])
+      const store = useProLedger()
+      store.proBankList = [{ pk: 1, project: 10, alias_name: '전도금', is_imprest: true } as ProjectBank]
+      store.allProBankList = [...store.proBankList]
+      store.proAccountList = [
+        {
+          pk: 30,
+          name: '소모품비',
+          parent: 20,
+          depth: 3,
+          category: 'expense',
+          direction_display: '출금',
+          is_active: true,
+          is_category_only: false,
+          requires_contract: false,
+          is_related_contractor: false,
+        } as unknown as (typeof store.proAccountList)[number],
+      ]
+      useContract().contractList = [{ pk: 1 } as never]
+      useContract().contractorList = [{ pk: 1 } as never]
+
+      mockedApi.get.mockResolvedValue({ data: { results: [] } })
+
+      // 1) Create mode: typing into row then transitioning project 10 -> null -> 20 resets form rows
+      const createRouter = await createProLedgerRouter('/project-ledger/imprest/create')
+      const createHost = defineComponent({
+        components: { ProTransForm },
+        props: { project: { type: Number as () => number | null, default: 10 } },
+        template: '<ProTransForm :project="project" is-imprest />',
+      })
+      const createWrapper = mount(createHost, {
+        props: { project: 10 },
+        global: {
+          plugins: [createRouter, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+            ConfirmModal: ConfirmModalStub,
+            AlertModal: AlertModalStub,
+            AccountManage: true,
+            BankAcc: true,
+            ExcelUploadDialog: true,
+            BulkTransUploadDialog: true,
+          },
+        },
+      })
+      await flushPromises()
+
+      await createWrapper.find('input[placeholder="적요"]').setValue('기존 프로젝트 적요')
+      await createWrapper.setProps({ project: null })
+      await flushPromises()
+      await createWrapper.setProps({ project: 20 })
+      await flushPromises()
+      expect((createWrapper.find('input[placeholder="적요"]').element as HTMLInputElement).value).toBe('')
+
+      // 2) Edit mode: transitioning project 10 -> null -> 20 bypasses leave guard and routes back to list
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url === '/ledger/project-transaction/101/') {
+          return Promise.resolve({ data: makeProTrans({ pk: 101, content: '운영비 수정 대상' }) })
+        }
+        return Promise.resolve({ data: { results: [] } })
+      })
+      const editRouter = await createProLedgerRouter('/project-ledger/imprest/101/update')
+      const editWrapper = mount(createHost, {
+        props: { project: 10 },
+        global: {
+          plugins: [editRouter, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            MultiSelect: MultiSelectStub,
+            ConfirmModal: ConfirmModalStub,
+            AlertModal: AlertModalStub,
+            AccountManage: true,
+            BankAcc: true,
+            ExcelUploadDialog: true,
+            BulkTransUploadDialog: true,
+          },
+        },
+      })
+      await flushPromises()
+
+      await editWrapper.find('input[placeholder="적요"]').setValue('미저장 변경사항')
+      await editWrapper.setProps({ project: null })
+      await flushPromises()
+      await editWrapper.setProps({ project: 20 })
+      await flushPromises()
+      expect(editRouter.currentRoute.value.name).toBe('운영비 내역 관리')
+    })
+  })
 })

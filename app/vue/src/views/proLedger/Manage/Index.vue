@@ -144,7 +144,7 @@ const onBankUpdate = (payload: ProjectBank) =>
 const fetchProBankTransList = (payload: Filter) => proLedgerStore.fetchProBankTransList(payload)
 const findProBankTransPage = (targetHighlightId: number, filters: Filter) =>
   proLedgerStore.findProBankTransPage(targetHighlightId, filters)
-const fetchProLedgerCalculation = (com: number) => proLedgerStore.fetchProLedgerCalculation(com)
+const fetchProLedgerCalculation = (projId: number) => proLedgerStore.fetchProLedgerCalculation(projId)
 
 const pageSelect = (page: number) => listControl.value?.listFiltering(page)
 
@@ -190,7 +190,7 @@ const dataReset = () => {
 
 const projSelect = async (target: number | null, skipClearQuery = false) => {
   if (!skipClearQuery) {
-    clearQueryString()
+    clearQueryString(true)
   }
   dataReset()
   if (target) {
@@ -199,10 +199,13 @@ const projSelect = async (target: number | null, skipClearQuery = false) => {
 }
 
 // Query string 정리 함수
-const clearQueryString = () => {
-  if (route.query.highlight_id) {
+const clearQueryString = (clearProject = false) => {
+  const hasHighlight = Boolean(route.query.highlight_id)
+  const hasProject = clearProject && Boolean(route.query.project)
+  if (hasHighlight || hasProject) {
     const rest = { ...route.query }
     delete rest.highlight_id
+    if (clearProject) delete rest.project
     router
       .replace({
         name: route.name,
@@ -231,6 +234,13 @@ onBeforeMount(async () => {
     imprest.value = loadImprest()
     const targetProjectId = urlProjectId.value || project.value || proStore.currentProject
     if (!canAccessProject(targetProjectId)) return
+
+    if (
+      proLedgerStore.proBankTransFilter.is_imprest === 'true' ||
+      proLedgerStore.proBankTransFilter.project !== targetProjectId
+    ) {
+      proLedgerStore.proBankTransFilter = { project: targetProjectId ?? null }
+    }
 
     await fetchProjectAccounts()
 
@@ -311,7 +321,8 @@ onBeforeRouteLeave(() => {
 
         <div
           v-else-if="
-            route.name === '거래 내역 관리 - 수정' || route.name === '거래 내역 관리 - 생성'
+            !loading &&
+            (route.name === '거래 내역 관리 - 수정' || route.name === '거래 내역 관리 - 생성')
           "
         >
           <ProTransForm :project="project ?? null" />
