@@ -47,10 +47,28 @@ jobs:
             )
 
             if command -v python3 >/dev/null 2>&1; then
-              ENC_USER=$(printf '%s' "$NFS_USER_VAL" | python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.stdin.read(), safe=""))')
-              ENC_PASS=$(printf '%s' "$NFS_PASS_VAL" | python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.stdin.read(), safe=""))')
-              export MC_HOST_minio_s3="https://${ENC_USER}:${ENC_PASS}@s3.dyibs.com"
-            else
+              NFS_USER_VAL="$NFS_USER_VAL" NFS_PASS_VAL="$NFS_PASS_VAL" MC_TMP_DIR="$MC_TMP_DIR" python3 - <<'PY'
+            import json, os
+            cfg_path = os.path.join(os.environ["MC_TMP_DIR"], "config.json")
+            data = {
+                "version": "10",
+                "aliases": {
+                    "minio_s3": {
+                        "url": "https://s3.dyibs.com",
+                        "accessKey": os.environ["NFS_USER_VAL"],
+                        "secretKey": os.environ["NFS_PASS_VAL"],
+                        "api": "S3v4",
+                        "path": "auto",
+                    }
+                },
+            }
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.chmod(cfg_path, 0o600)
+            PY
+            fi
+
+            if ! mc --config-dir "$MC_TMP_DIR" alias list minio_s3 >/dev/null 2>&1; then
               mc --config-dir "$MC_TMP_DIR" alias set minio_s3 https://s3.dyibs.com "$NFS_USER_VAL" "$NFS_PASS_VAL"
             fi
 
