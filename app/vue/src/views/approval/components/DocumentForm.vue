@@ -1011,7 +1011,7 @@ const handleModalConfirm = async () => {
                   </div>
                   <div class="fw-semibold small mb-1">{{ step.role_label }}</div>
                   <div class="text-muted mb-1" style="font-size: 0.72rem">
-                    {{ step.approvers.map(a => getUserDisplayName(a)).join(', ') }}
+                    {{ (step.approvers ?? []).map(a => getUserDisplayName(a)).join(', ') }}
                   </div>
                   <v-chip
                     :color="step.condition === 'AND' ? 'primary' : 'info'"
