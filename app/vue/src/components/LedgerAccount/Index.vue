@@ -36,10 +36,12 @@ const emit = defineEmits<Emits>()
 
 const clearSelection = () => {
   emit('update:modelValue', null)
+  if (dropdownVisible.value) {
+    closeDropdown()
+  }
 }
 
 const searchInputRef = ref<HTMLInputElement | null>(null)
-const dropdownRef = ref<ComponentElRef | null>(null)
 const menuRef = ref<ComponentElRef | null>(null)
 const toggleRef = ref<ComponentElRef | null>(null)
 let focusTimer: ReturnType<typeof setTimeout> | undefined
@@ -102,13 +104,6 @@ const selectableOptions = computed(() => {
 // 드롭다운 닫기 함수
 const closeDropdown = () => {
   dropdownVisible.value = false
-  const dropdownEl = dropdownRef.value?.$el
-  if (dropdownEl) {
-    const toggleButton = dropdownEl.querySelector('.dropdown-toggle') as HTMLElement | null
-    if (toggleButton && toggleButton.getAttribute('aria-expanded') === 'true') {
-      toggleButton.click()
-    }
-  }
 }
 
 // 키보드 네비게이션 처리
@@ -215,29 +210,26 @@ const handleClickOutside = (event: MouseEvent) => {
     return
   }
 
-  if (toggleEl) {
-    toggleEl.click()
-  }
+  closeDropdown()
 }
 
 // 라이프사이클 훅
 onMounted(() => {
-  document.addEventListener('click', handleClickOutside)
+  document.addEventListener('mousedown', handleClickOutside, true)
 })
 
 onUnmounted(() => {
   clearTimeout(focusTimer)
-  document.removeEventListener('click', handleClickOutside)
+  document.removeEventListener('mousedown', handleClickOutside, true)
 })
 </script>
 
 <template>
   <div style="position: relative; width: 100%">
     <CDropdown
-      ref="dropdownRef"
-      v-model="dropdownVisible"
+      :visible="dropdownVisible"
       variant="btn-group"
-      :auto-close="false"
+      auto-close="outside"
       @show="onDropdownShow"
       @hide="onDropdownHide"
       style="width: 100%"
