@@ -382,6 +382,38 @@ helm upgrade ${HELM_RELEASE_NAME:-ibs} "$HELM_CHART_DIR" \
   --reuse-values >/dev/null 2>&1 || true
 echo "✅ Continuous S3 WAL archiving re-enabled successfully!"
 
+# Helm 동기화로 인해 CNPG가 설정 재적용(재시작)을 수행할 수 있으므로 DB 안정화 대기
+echo "⏳ Waiting for PostgreSQL cluster to stabilize after Helm spec sync..."
+sleep 5
+POST_SYNC_READY=false
+for i in $(seq 1 24); do
+  CLUSTER_PHASE=$(kubectl get cluster "$RESTORE_CLUSTER_NAME" -n "$NAMESPACE" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+  POST_PRIMARY_POD=""
+  for LABEL in \
+    "cnpg.io/cluster=${RESTORE_CLUSTER_NAME},cnpg.io/instanceRole=primary" \
+    "cnpg.io/cluster=${RESTORE_CLUSTER_NAME},cnpg.io/role=primary" \
+    "cnpg.io/cluster=${RESTORE_CLUSTER_NAME},role=primary"; do
+    POST_PRIMARY_POD=$(kubectl get pod -n "$NAMESPACE" -l "$LABEL" --field-selector=status.phase=Running -o name 2>/dev/null | head -1 || true)
+    [ -n "$POST_PRIMARY_POD" ] && break
+  done
+  if [ -z "$POST_PRIMARY_POD" ]; then
+    POST_PRIMARY_POD=$(kubectl get pod -n "$NAMESPACE" -l "cnpg.io/cluster=${RESTORE_CLUSTER_NAME}" --field-selector=status.phase=Running -o name 2>/dev/null | head -1 || true)
+  fi
+
+  if [ -n "$POST_PRIMARY_POD" ] && { [ -z "$CLUSTER_PHASE" ] || [ "$CLUSTER_PHASE" = "Cluster in healthy state" ]; }; then
+    if kubectl exec "$POST_PRIMARY_POD" -n "$NAMESPACE" -c postgres -- psql -U postgres -d postgres -c "SELECT 1;" >/dev/null 2>&1; then
+      echo "✅ PostgreSQL cluster stabilized and accepting connections (${POST_PRIMARY_POD})!"
+      POST_SYNC_READY=true
+      break
+    fi
+  fi
+  echo "   [${i}/24] Waiting for PostgreSQL after Helm sync (phase: ${CLUSTER_PHASE:-unknown}, pod: ${POST_PRIMARY_POD:-none})..."
+  sleep 5
+done
+if [ "$POST_SYNC_READY" = "false" ]; then
+  echo "⚠️  Warning: PostgreSQL cluster did not confirm healthy state within 2 minutes after Helm sync."
+fi
+
 # 복원 완료 후 Nginx Maintenance 페이지 해제 (정상 모드 원복)
 if [ "$IS_TEST_MODE" = "false" ]; then
   echo ""

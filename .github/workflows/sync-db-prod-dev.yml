@@ -105,28 +105,40 @@ jobs:
             echo "✅ Database restore to dev completed successfully"
 
             echo "🧹 Sanitizing encrypted RRN table in ibs-dev (removing prod ciphertexts)..."
-            PRIMARY_POD=""
-            for i in $(seq 1 12); do
+            SANITIZED=false
+            LAST_PRIMARY_POD=""
+            LAST_ERR=""
+            for i in $(seq 1 36); do
+              PRIMARY_POD=""
               for LABEL in \
                 "cnpg.io/cluster=postgres,cnpg.io/instanceRole=primary" \
                 "cnpg.io/cluster=postgres,cnpg.io/role=primary" \
                 "cnpg.io/cluster=postgres,role=primary"; do
-                PRIMARY_POD=$(kubectl get pod -n ibs-dev -l "$LABEL" -o name 2>/dev/null | head -1 || true)
+                PRIMARY_POD=$(kubectl get pod -n ibs-dev -l "$LABEL" --field-selector=status.phase=Running -o name 2>/dev/null | head -1 || true)
                 [ -n "$PRIMARY_POD" ] && break
               done
-              [ -n "$PRIMARY_POD" ] && break
-              echo "  [${i}/12] Waiting for ibs-dev primary pod..."
+
+              if [ -n "$PRIMARY_POD" ]; then
+                LAST_PRIMARY_POD="$PRIMARY_POD"
+                if ERR_MSG=$(kubectl exec -n ibs-dev "$PRIMARY_POD" -c postgres -- psql -v ON_ERROR_STOP=1 -U postgres -d ibs -c \
+                  "DO \$\$ BEGIN IF to_regclass('ibs.contract_contractor_sensitive_info') IS NOT NULL THEN TRUNCATE TABLE ibs.contract_contractor_sensitive_info; END IF; END \$\$;" 2>&1); then
+                  SANITIZED=true
+                  break
+                else
+                  LAST_ERR=$(printf '%s' "$ERR_MSG" | tr '\r\n' ' ')
+                fi
+              fi
+
+              echo "  [${i}/36] Waiting for ibs-dev primary pod (${PRIMARY_POD:-none}) to accept PostgreSQL connections... ${LAST_ERR:+($LAST_ERR)}"
               sleep 5
             done
 
-            if [ -z "$PRIMARY_POD" ]; then
-              echo "❌ ERROR: Primary pod not found in ibs-dev; aborting to prevent un-sanitized prod RRN data in dev."
+            if [ "$SANITIZED" != "true" ]; then
+              echo "❌ ERROR: Failed to sanitize RRN table in ibs-dev (last primary pod: ${LAST_PRIMARY_POD:-none}); aborting to prevent un-sanitized prod RRN data in dev."
+              [ -n "$LAST_ERR" ] && echo "   Last error: $LAST_ERR"
               exit 1
             fi
-
-            kubectl exec -n ibs-dev "$PRIMARY_POD" -c postgres -- psql -U postgres -d ibs -c \
-              "DO \$\$ BEGIN IF to_regclass('ibs.contract_contractor_sensitive_info') IS NOT NULL THEN TRUNCATE TABLE ibs.contract_contractor_sensitive_info; END IF; END \$\$;"
-            echo "✅ Dev RRN sanitization completed (${PRIMARY_POD})"
+            echo "✅ Dev RRN sanitization completed (${LAST_PRIMARY_POD})"
 
       # 3. Slack notification on failure
       - name: Send Slack Notification on Failure
