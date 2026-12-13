@@ -17,6 +17,7 @@ interface Props {
   sort: 1 | 2
   displayRows: NewEntryForm[]
   transAmount: number | null
+  canEdit?: boolean
 }
 
 const props = defineProps<Props>()
@@ -76,6 +77,9 @@ const canComLedgerUpdate = computed(
     canGlobal(PERM.HQ_LEDGER_UPDATE) ||
     canGlobal(PERM.HQ_LEDGER_CREATE) ||
     canGlobal(PERM.HQ_LEDGER_MANAGE),
+)
+const canShowActions = computed(() =>
+  props.canEdit !== undefined ? props.canEdit : canComLedgerUpdate.value,
 )
 
 const affiliates = inject<ComputedRef<{ value: number; label: string }[]>>('affiliates')
@@ -170,7 +174,7 @@ const isEvidenceRequired = (row: NewEntryForm): boolean => {
       <col style="width: 24%" />
       <col style="width: 16%" />
       <col style="width: 22%" />
-      <col v-if="canComLedgerUpdate" style="width: 6%" />
+      <col v-if="canShowActions" style="width: 6%" />
     </colgroup>
 
     <!-- 모든 행을 수정 가능한 폼으로 렌더링 -->
@@ -242,7 +246,7 @@ const isEvidenceRequired = (row: NewEntryForm): boolean => {
           <option value="6">지로용지 및 청구서</option>
         </CFormSelect>
       </CTableDataCell>
-      <CTableDataCell v-if="canComLedgerUpdate" class="text-end pe-2">
+      <CTableDataCell v-if="canShowActions" class="text-end pe-2">
         <v-icon
           v-if="sort === 2 && !isTransferFeeRow(row)"
           icon="mdi-playlist-plus"

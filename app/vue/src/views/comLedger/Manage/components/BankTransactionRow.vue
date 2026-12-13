@@ -27,9 +27,12 @@ interface Props {
   bankAccounts: { value: number | null | undefined; label: string }[]
   comAccounts: AccountPicker[]
   affiliates: { value: number; label: string }[]
+  canEdit?: boolean
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  canEdit: true,
+})
 
 interface Emits {
   (e: 'update:transaction', value: BankTransactionData): void
@@ -148,7 +151,12 @@ const insertTransferFeeEntry = (index: number) => {
       ? Number(currentRow.amount)
       : Number(props.transaction.bankForm.amount) || 0
 
-  const newCurrentAmount = Math.max(0, baseAmount - 500)
+  if (baseAmount < 500) {
+    emit('alert', '금액 확인', '이체수수료(500원)를 분리하려면 금액이 500원 이상이어야 합니다.')
+    return
+  }
+
+  const newCurrentAmount = baseAmount - 500
 
   const newEntries = props.transaction.entries.map(e => ({ ...e }))
   newEntries[index] = {
@@ -161,7 +169,7 @@ const insertTransferFeeEntry = (index: number) => {
   const newEntry: NewEntryForm = {
     pk: undefined,
     account: transferFeePk.value,
-    trader: `[${currentTrader}]-이체수수료`,
+    trader: currentTrader ? `[${currentTrader}]-이체수수료` : '이체수수료',
     amount: 500,
     affiliate: null,
     evidence_type: '0',
@@ -286,11 +294,12 @@ watch(
     </CTableDataCell>
 
     <!-- 분류 내역 (JournalRow) -->
-    <CTableDataCell colspan="5" class="p-0">
+    <CTableDataCell :colspan="canEdit ? 5 : 4" class="p-0">
       <JournalRow
         :sort="localBankForm.sort"
         :display-rows="displayRows"
         :trans-amount="localBankForm.amount"
+        :can-edit="canEdit"
         @update:entries="updateEntries"
         @remove-entry="removeEntry"
         @insert-transfer-fee="insertTransferFeeEntry"
@@ -301,7 +310,7 @@ watch(
 
   <!-- 금액 일치 여부 표시 행 (차액이 0이 아닐 때만) -->
   <CTableRow v-if="!isBalanced" class="bg-warning-lighten-5">
-    <CTableDataCell colspan="10" class="text-center py-1">
+    <CTableDataCell :colspan="canEdit ? 10 : 9" class="text-center py-1">
       <small class="text-danger">
         <v-icon icon="mdi-alert" size="16" />
         차액: {{ sortName }} {{ Math.abs(difference).toLocaleString() }}원 (거래 금액과 분류 금액이

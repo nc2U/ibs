@@ -177,13 +177,18 @@ export const useComLedger = defineStore('comLedger', () => {
 
   const transPages = (itemsPerPage: number) => Math.ceil(bankTransactionCount.value / itemsPerPage)
 
-  const fetchBankTransaction = async (pk: number) =>
-    await api
+  const fetchBankTransaction = async (pk: number) => {
+    bankTransaction.value = null
+    return await api
       .get(`/ledger/company-transaction/${pk}/`)
       .then(res => {
         bankTransaction.value = res.data
       })
-      .catch(err => errorHandle(err))
+      .catch(err => {
+        bankTransaction.value = null
+        errorHandle(err)
+      })
+  }
 
   const fetchBankTransactionList = async (payload: DataFilter = {}) => {
     const params = cleanupParams({
@@ -207,6 +212,17 @@ export const useComLedger = defineStore('comLedger', () => {
         bankTransactionCount.value = res.data.count
       })
       .catch(err => errorHandle(err))
+  }
+
+  const fetchExistingTransRefs = async (company: number): Promise<BankTransaction[]> => {
+    try {
+      const res = await api.get('/ledger/company-transaction/', {
+        params: cleanupParams({ company, limit: 200 }),
+      })
+      return res.data.results ?? res.data ?? []
+    } catch {
+      return bankTransactionList.value
+    }
   }
 
   const findBankTransactionPage = async (highlightId: number, filters: DataFilter) => {
@@ -464,6 +480,7 @@ export const useComLedger = defineStore('comLedger', () => {
     fetchBankTransaction,
     fetchComMonthlyDrilldown,
     fetchBankTransactionList,
+    fetchExistingTransRefs,
     findBankTransactionPage,
     createBankTransaction,
     updateBankTransaction,

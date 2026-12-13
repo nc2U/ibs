@@ -255,6 +255,24 @@ describe('comLedger module', () => {
       expect(mockedApi.get).not.toHaveBeenCalled()
       expect(mockedMessage).not.toHaveBeenCalled()
     })
+
+    it('fetchExistingTransRefs requests up to 200 transactions and fetchBankTransaction clears stale state on error', async () => {
+      const store = useComLedger()
+      const tx = makeTransaction()
+      store.bankTransaction = tx
+      mockedApi.get.mockResolvedValueOnce({ data: { results: [tx] } })
+
+      const refs = await store.fetchExistingTransRefs(3)
+      expect(refs).toEqual([tx])
+      expect(mockedApi.get).toHaveBeenCalledWith('/ledger/company-transaction/', {
+        params: { company: 3, limit: 200 },
+      })
+
+      mockedApi.get.mockRejectedValueOnce(new Error('not found'))
+      await store.fetchBankTransaction(999)
+      expect(store.bankTransaction).toBeNull()
+      expect(mockedErrorHandle).toHaveBeenCalledTimes(1)
+    })
   })
 
   describe('AccountManage', () => {
@@ -547,6 +565,354 @@ describe('comLedger module', () => {
       await wrapper.setProps({ company: 2 })
       await flushPromises()
       expect(pushSpy).toHaveBeenCalledWith({ name: '본사 거래 내역' })
+    })
+
+    it('renders NoAuth for read-only users without edit permissions', async () => {
+      seedPermissions([PERM.HQ_LEDGER_READ])
+      const router = await createComLedgerRouter('/com-ledger/manage/create')
+
+      const wrapper = mount(TransForm, {
+        props: { company: 1 },
+        global: {
+          plugins: [vuetify, CoreuiVue, router],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            NoAuth: { template: '<div class="no-auth-stub">NoAuth</div>' },
+            BulkTransUploadDialog: { template: '<div />' },
+            ExcelUploadDialog: { template: '<div />' },
+            AccountManage: { template: '<div />', methods: { callModal: vi.fn() } },
+            BankAcc: { template: '<div />', methods: { callModal: vi.fn() } },
+          },
+        },
+      })
+
+      await flushPromises()
+      expect(wrapper.find('.no-auth-stub').exists()).toBe(true)
+      expect(wrapper.find('form').exists()).toBe(false)
+    })
+
+    it('redirects on company switch in edit mode even when unsaved changes exist', async () => {
+      seedPermissions([PERM.HQ_LEDGER_UPDATE])
+      const tx = makeTransaction()
+      mockedApi.get.mockResolvedValue({ data: tx })
+
+      const ledgerStore = useComLedger()
+      ledgerStore.comAccountList = [
+        {
+          pk: 30,
+          code: '5210',
+          name: '소모품비',
+          description: '',
+          parent: null,
+          depth: 3,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: false,
+          is_active: true,
+          requires_affiliate: false,
+          order: 1,
+          full_path: '소모품비',
+          children_count: 0,
+        },
+      ]
+      ledgerStore.comBankList = [
+        {
+          pk: 5,
+          company: 1,
+          depart: null,
+          bankcode: 1,
+          alias_name: '국민은행 주계좌',
+          number: '111',
+          holder: '회사',
+          open_date: null,
+          note: '',
+          is_hide: false,
+          inactive: false,
+        } as CompanyBank,
+      ]
+
+      const router = await createComLedgerRouter('/com-ledger/manage/edit/101')
+      const leaveModalSpy = vi.fn()
+
+      const wrapper = mount(TransForm, {
+        props: { company: 1 },
+        global: {
+          plugins: [vuetify, CoreuiVue, router],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            ConfirmModal: {
+              template: '<div class="confirm-stub" />',
+              methods: { callModal: leaveModalSpy, close: vi.fn() },
+            },
+            BulkTransUploadDialog: { template: '<div />' },
+            ExcelUploadDialog: { template: '<div />' },
+            AccountManage: { template: '<div />', methods: { callModal: vi.fn() } },
+            BankAcc: { template: '<div />', methods: { callModal: vi.fn() } },
+          },
+        },
+      })
+
+      await flushPromises()
+      // 미저장 변경 생성
+      await wrapper.find('input[placeholder="적요"]').setValue('수정된 적요')
+      await flushPromises()
+
+      // 회사 전환 시 leave guard 모달에 가로막히지 않고 목록으로 이동해야 함
+      await wrapper.setProps({ company: 2 })
+      await flushPromises()
+      expect(leaveModalSpy).not.toHaveBeenCalled()
+      expect(router.currentRoute.value.name).toBe('본사 거래 내역')
+    })
+
+    it('shows AlertModal when submitting an unbalanced transaction and avoids canceling opposing create-mode mismatches', async () => {
+      seedPermissions([PERM.HQ_LEDGER_CREATE])
+      const ledgerStore = useComLedger()
+      ledgerStore.comAccountList = [
+        {
+          pk: 30,
+          code: '5210',
+          name: '소모품비',
+          description: '',
+          parent: null,
+          depth: 3,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: false,
+          is_active: true,
+          requires_affiliate: false,
+          order: 1,
+          full_path: '소모품비',
+          children_count: 0,
+        },
+      ]
+      ledgerStore.comBankList = [
+        {
+          pk: 5,
+          company: 1,
+          depart: null,
+          bankcode: 1,
+          alias_name: '국민은행 주계좌',
+          number: '111',
+          holder: '회사',
+          open_date: null,
+          note: '',
+          is_hide: false,
+          inactive: false,
+        } as CompanyBank,
+      ]
+
+      const alertSpy = vi.fn()
+      const router = await createComLedgerRouter('/com-ledger/manage/create')
+
+      const wrapper = mount(TransForm, {
+        props: { company: 1 },
+        global: {
+          plugins: [vuetify, CoreuiVue, router],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            AlertModal: {
+              template: '<div class="alert-stub" />',
+              methods: { callModal: alertSpy, close: vi.fn() },
+            },
+            BulkTransUploadDialog: { template: '<div />' },
+            ExcelUploadDialog: { template: '<div />' },
+            AccountManage: { template: '<div />', methods: { callModal: vi.fn() } },
+            BankAcc: { template: '<div />', methods: { callModal: vi.fn() } },
+          },
+        },
+      })
+
+      await flushPromises()
+      // 1번 거래: 은행 30,000 / 분류 20,000 (+10,000)
+      await wrapper.find('select').setValue('5')
+      await wrapper.find('input[placeholder="적요"]').setValue('거래1')
+      await wrapper.find('input[placeholder="금액"]').setValue('30000')
+      await wrapper.find('.ledger-account-stub').setValue('30')
+      await wrapper.find('input[placeholder="분류 금액"]').setValue('20000')
+      await flushPromises()
+
+      // 2번 거래 추가: 은행 10,000 / 분류 20,000 (-10,000)
+      const addBtn = wrapper.findAll('button').find(b => b.text().includes('은행거래건 추가'))
+      await addBtn!.trigger('click')
+      await flushPromises()
+
+      const rows = wrapper.findAll('tr.sticky-bank-row')
+      await rows[1].find('select').setValue('5')
+      await rows[1].find('input[placeholder="적요"]').setValue('거래2')
+      await rows[1].find('input[placeholder="금액"]').setValue('10000')
+      await rows[1].find('.ledger-account-stub').setValue('30')
+      await rows[1].find('input[placeholder="분류 금액"]').setValue('20000')
+      await flushPromises()
+
+      // +10,000과 -10,000이 상쇄되지 않고 총 차액 20,000으로 표시되어야 함
+      expect(wrapper.text()).toContain('차액:  20,000')
+
+      await wrapper.find('form').trigger('submit')
+      await flushPromises()
+
+      expect(alertSpy).toHaveBeenCalledWith(
+        '입력 확인',
+        expect.stringContaining('1번째 거래: 거래 금액과 분류 금액이 일치하지 않습니다.'),
+        'mdi-alert-circle',
+        'warning',
+      )
+      expect(mockedApi.post).not.toHaveBeenCalled()
+    })
+
+    it('rejects transfer fee separation below 500 and omits empty trader brackets', async () => {
+      seedPermissions([PERM.HQ_LEDGER_UPDATE])
+      const tx = makeTransaction({
+        amount: 300,
+        accounting_entries: [
+          {
+            pk: 201,
+            transaction_id: 'tx-101',
+            company: 1,
+            sort: 2,
+            sort_name: '출금',
+            account: 30,
+            account_name: '소모품비',
+            account_code: '5210',
+            account_full_path: '소모품비',
+            affiliate: null,
+            affiliate_display: null,
+            amount: 300,
+            trader: '',
+            evidence_type: '0',
+            evidence_type_display: '증빙없음',
+            created_at: '2026-08-15T10:00:00Z',
+            updated_at: '2026-08-15T10:00:00Z',
+          },
+        ],
+      })
+      mockedApi.get.mockResolvedValue({ data: tx })
+
+      const ledgerStore = useComLedger()
+      ledgerStore.comAccountList = [
+        {
+          pk: 30,
+          code: '5210',
+          name: '소모품비',
+          description: '',
+          parent: null,
+          depth: 3,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: false,
+          is_active: true,
+          requires_affiliate: false,
+          order: 1,
+          full_path: '소모품비',
+          children_count: 0,
+        },
+        {
+          pk: 99,
+          code: '5299',
+          name: '지급수수료',
+          description: '',
+          parent: null,
+          depth: 3,
+          category: 'expense',
+          category_display: '비용',
+          direction: 'withdraw',
+          direction_display: '출금',
+          computed_direction: 'withdraw',
+          computed_direction_display: '출금',
+          is_category_only: false,
+          is_transfer_fee: true,
+          is_active: true,
+          requires_affiliate: false,
+          order: 2,
+          full_path: '지급수수료',
+          children_count: 0,
+        },
+      ]
+      ledgerStore.comBankList = [
+        {
+          pk: 5,
+          company: 1,
+          depart: null,
+          bankcode: 1,
+          alias_name: '국민은행 주계좌',
+          number: '111',
+          holder: '회사',
+          open_date: null,
+          note: '',
+          is_hide: false,
+          inactive: false,
+        } as CompanyBank,
+      ]
+
+      const alertSpy = vi.fn()
+      const router = await createComLedgerRouter('/com-ledger/manage/edit/101')
+
+      const wrapper = mount(TransForm, {
+        props: { company: 1 },
+        global: {
+          plugins: [vuetify, CoreuiVue, router],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+            LedgerAccount: LedgerAccountStub,
+            AlertModal: {
+              template: '<div class="alert-stub" />',
+              methods: { callModal: alertSpy, close: vi.fn() },
+            },
+            BulkTransUploadDialog: { template: '<div />' },
+            ExcelUploadDialog: { template: '<div />' },
+            AccountManage: { template: '<div />', methods: { callModal: vi.fn() } },
+            BankAcc: { template: '<div />', methods: { callModal: vi.fn() } },
+          },
+        },
+      })
+
+      await flushPromises()
+      const feeIcon = wrapper.find('.mdi-playlist-plus')
+      await feeIcon.trigger('click')
+      await flushPromises()
+
+      expect(alertSpy).toHaveBeenCalledWith(
+        '금액 확인',
+        '이체수수료(500원)를 분리하려면 금액이 500원 이상이어야 합니다.',
+        'mdi-alert-circle',
+        'warning',
+      )
+
+      // 500원 이상 & 거래처명 비어있는 경우 '이체수수료'만 들어가야 함 ('[]-이체수수료' 금지)
+      await wrapper.find('input[placeholder="금액"]').setValue('1000')
+      await wrapper.find('input[placeholder="분류 금액"]').setValue('1000')
+      await flushPromises()
+      await wrapper.find('.mdi-playlist-plus').trigger('click')
+      await flushPromises()
+
+      const traderInputs = wrapper.findAll('input[placeholder="거래처"]')
+      expect(traderInputs.length).toBe(2)
+      expect((traderInputs[1].element as HTMLInputElement).value).toBe('이체수수료')
     })
   })
 

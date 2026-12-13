@@ -2,7 +2,8 @@
 import { computed, onBeforeMount, provide, reactive, ref, watch } from 'vue'
 import { isValidate, message } from '@/utils/helper.ts'
 import { getToday, numFormat } from '@/utils/baseMixins.ts'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
+import { useAccount } from '@/store/pinia/account'
 import { useComLedger } from '@/store/pinia/comLedger.ts'
 import { usePerms } from '@/composables/usePerms'
 import type { ParseResult } from '@/composables/useExcelUpload'
@@ -21,6 +22,7 @@ import ExcelUploadDialog from '@/components/LedgerAccount/ExcelUploadDialog.vue'
 import DatePicker from '@/components/DatePicker/DatePicker.vue'
 import ConfirmModal from '@/components/Modals/ConfirmModal.vue'
 import AlertModal from '@/components/Modals/AlertModal.vue'
+import NoAuth from '@/views/_Accounts/NoAuth.vue'
 import AccountManage from './AccountManage.vue'
 import JournalRow, { type NewEntryForm } from './JournalRow.vue'
 import BankAcc from './BankAcc.vue'
@@ -31,6 +33,7 @@ const props = defineProps({
   company: { type: Number, default: null },
 })
 
+const accStore = useAccount()
 const { canGlobal, PERM } = usePerms()
 const canComLedgerCreate = computed(() => canGlobal(PERM.HQ_LEDGER_CREATE))
 const canComLedgerUpdate = computed(() => canGlobal(PERM.HQ_LEDGER_UPDATE))
@@ -83,7 +86,10 @@ watch(
   async (newVal, oldVal) => {
     if (!oldVal || newVal === oldVal) return
     if (isCreateMode.value) initializeCreateForm()
-    else await router.push({ name: '본사 거래 내역' })
+    else {
+      skipLeaveGuard.value = true
+      await router.push({ name: '본사 거래 내역' })
+    }
   },
 )
 
@@ -143,6 +149,7 @@ const serializeEditState = () =>
 
 // 폼 초기화 함수들
 const initializeCreateForm = () => {
+  validated.value = false
   Object.assign(bankForm, {
     deal_date: getToday(),
     bank_account: '',
@@ -158,6 +165,7 @@ const initializeCreateForm = () => {
 
 const initializeEditForm = () => {
   if (!transaction.value) return
+  validated.value = false
 
   Object.assign(bankForm, {
     deal_date: transaction.value.deal_date,
@@ -183,16 +191,6 @@ const initializeEditForm = () => {
 
   initialEditSnapshot.value = serializeEditState()
 }
-
-// Watch transaction data to reinitialize form when loaded
-watch(
-  () => transaction.value,
-  val => {
-    if (val && !isCreateMode.value) {
-      initializeEditForm()
-    }
-  },
-)
 
 // 표시할 행 목록
 const displayRows = computed(() => editableEntries.value)
@@ -222,8 +220,17 @@ const totalEntryAmount = computed(() => {
   return editableEntries.value.reduce((sum, row) => sum + (Number(row.amount) || 0), 0)
 })
 
-// 차액 계산 - bankAmount 사용
-const difference = computed(() => bankAmount.value - totalEntryAmount.value)
+// 차액 계산 - 신규 모드에서는 거래건별 차액 절대값 합계 사용
+const difference = computed(() => {
+  if (isCreateMode.value) {
+    return bankTransactions.value.reduce((sum, t) => {
+      const bAmt = Number(t.bankForm.amount) || 0
+      const eAmt = t.entries.reduce((s, row) => s + (Number(row.amount) || 0), 0)
+      return sum + Math.abs(bAmt - eAmt)
+    }, 0)
+  }
+  return bankAmount.value - totalEntryAmount.value
+})
 
 // 금액 일치 여부
 const isBalanced = computed(() => difference.value === 0)
@@ -380,18 +387,31 @@ const handleUploadConfirm = () => {
 
   if (isCreateMode.value) {
     // 신규 모드: 저장된 항목(pk)이 없으므로 업로드된 유효 항목으로 전체 교체
-    const list = targetEntries.value
+    const targetTrans = bankTransactions.value[uploadTargetIndex.value]
+    if (!targetTrans) {
+      showAlertModal('업로드 안내', '대상 거래 행을 찾을 수 없습니다.')
+      uploadDialogVisible.value = false
+      parseResult.value = null
+      return
+    }
     const uploaded = [...parseResult.value.entriesToUpdate, ...parseResult.value.entriesToCreate]
       .filter(p => p.isValid)
       .sort((a, b) => a.rowNumber - b.rowNumber)
       .map(toEntry)
-    if (uploaded.length) list.splice(0, list.length, ...uploaded)
+    if (uploaded.length) {
+      bankTransactions.value[uploadTargetIndex.value] = {
+        ...targetTrans,
+        entries: uploaded,
+      }
+    }
   } else {
+    const nextEntries = editableEntries.value.map(e => ({ ...e }))
+
     // Step 1: Update existing entries (preserve pk)
     parseResult.value.entriesToUpdate.forEach(parsedEntry => {
       if (!parsedEntry.isValid) return // Skip invalid
 
-      const existingEntry = editableEntries.value.find(e => e.pk === parsedEntry.existingPk)
+      const existingEntry = nextEntries.find(e => e.pk === parsedEntry.existingPk)
 
       if (existingEntry) {
         // Update fields (keep pk)
@@ -406,16 +426,21 @@ const handleUploadConfirm = () => {
     // Step 2: Create new entries (no pk)
     parseResult.value.entriesToCreate.forEach(parsedEntry => {
       if (!parsedEntry.isValid) return // Skip invalid
-      editableEntries.value.push(toEntry(parsedEntry))
+      nextEntries.push(toEntry(parsedEntry))
     })
 
     // Step 3: Delete entries (remove from array)
     parseResult.value.entriesToDelete.forEach(entryToDelete => {
-      const index = editableEntries.value.findIndex(e => e.pk === entryToDelete.pk)
+      const index = nextEntries.findIndex(e => e.pk === entryToDelete.pk)
       if (index !== -1) {
-        editableEntries.value.splice(index, 1)
+        nextEntries.splice(index, 1)
       }
     })
+
+    const nonEmpty = nextEntries.filter(e =>
+      Boolean(e.pk || e.account || (e.amount || 0) > 0 || e.trader?.trim()),
+    )
+    editableEntries.value = nonEmpty.length ? nonEmpty : nextEntries.length ? nextEntries : [{}]
   }
 
   uploadDialogVisible.value = false
@@ -428,8 +453,15 @@ const bulkDialogVisible = ref(false)
 const bulkResult = ref<BulkParseResult | null>(null)
 const { downloadBulkTemplate, parseBulkFile, parseBulkText } = useBulkTransExcel()
 
-const getExistingForDeduplication = () => {
-  const dbExisting = ledgerStore.bankTransactionList.map(t => ({
+const getExistingForDeduplication = async () => {
+  let dbList = ledgerStore.bankTransactionList
+  if (
+    props.company &&
+    (dbList.length === 0 || ledgerStore.bankTransactionCount > dbList.length)
+  ) {
+    dbList = await ledgerStore.fetchExistingTransRefs(props.company)
+  }
+  const dbExisting = dbList.map(t => ({
     deal_date: t.deal_date,
     amount: t.amount,
     sort: t.sort,
@@ -470,12 +502,13 @@ const handleBulkFileChange = async (event: Event) => {
   }
 
   try {
+    const existingTransactions = await getExistingForDeduplication()
     bulkResult.value = await parseBulkFile(file, {
       bankAccounts: formBankAccounts.value,
       accounts: ledgerStore.comAccounts,
       contracts: ledgerStore.affiliates,
       systemType: 'company',
-      existingTransactions: getExistingForDeduplication(),
+      existingTransactions,
     })
     bulkDialogVisible.value = true
   } catch (error) {
@@ -502,12 +535,13 @@ const handleBulkPaste = async () => {
       )
       return
     }
+    const existingTransactions = await getExistingForDeduplication()
     bulkResult.value = await parseBulkText(text, {
       bankAccounts: formBankAccounts.value,
       accounts: ledgerStore.comAccounts,
       contracts: ledgerStore.affiliates,
       systemType: 'company',
-      existingTransactions: getExistingForDeduplication(),
+      existingTransactions,
     })
     bulkDialogVisible.value = true
   } catch (error) {
@@ -533,10 +567,17 @@ const hasEnteredTransactions = computed(() =>
   ),
 )
 
-const handleBulkConfirm = ({ replace }: { replace: boolean }) => {
-  if (!bulkResult.value) return
+const handleBulkConfirm = ({
+  replace,
+  result,
+}: {
+  replace: boolean
+  result?: BulkParseResult | null
+}) => {
+  const source = result ?? bulkResult.value
+  if (!source) return
 
-  const imported: BankTransactionData[] = bulkResult.value.transactions
+  const imported: BankTransactionData[] = source.transactions
     .filter(t => t.isValid)
     .map(t =>
       createNewTransaction({
@@ -560,6 +601,8 @@ const handleBulkConfirm = ({ replace }: { replace: boolean }) => {
 
   if (imported.length) {
     bankTransactions.value = replace ? imported : [...bankTransactions.value, ...imported]
+  } else {
+    showAlertModal('반영 안내', '반영 가능한 유효 거래 항목이 없습니다.')
   }
   bulkDialogVisible.value = false
   bulkResult.value = null
@@ -584,25 +627,37 @@ const insertTransferFeeEntry = (index: number) => {
   }
 
   const currentRow = editableEntries.value[index]
+  if (!currentRow) return
+
   const baseAmount =
     currentRow.amount !== undefined && currentRow.amount !== null && currentRow.amount > 0
       ? Number(currentRow.amount)
       : Number(bankForm.amount) || 0
 
-  currentRow.amount = Math.max(0, baseAmount - 500)
+  if (baseAmount < 500) {
+    showAlertModal('금액 확인', '이체수수료(500원)를 분리하려면 금액이 500원 이상이어야 합니다.')
+    return
+  }
+
+  const nextEntries = editableEntries.value.map(e => ({ ...e }))
+  nextEntries[index] = {
+    ...nextEntries[index],
+    amount: baseAmount - 500,
+  }
 
   const currentTrader = currentRow.trader?.trim() || ''
 
   const newEntry: NewEntryForm = {
     pk: undefined,
     account: transferFeePk.value,
-    trader: `[${currentTrader}]-이체수수료`,
+    trader: currentTrader ? `[${currentTrader}]-이체수수료` : '이체수수료',
     amount: 500,
     affiliate: null,
     evidence_type: '0',
   }
 
-  editableEntries.value.splice(index + 1, 0, newEntry)
+  nextEntries.splice(index + 1, 0, newEntry)
+  editableEntries.value = nextEntries
 }
 
 // ========== 다중 거래건 관련 메서드 ==========
@@ -622,9 +677,10 @@ const updateBankTransaction = (index: number, newData: BankTransactionData) => {
 
 // 대체(출금) 거래 자동 추가
 const handleTransferWithdraw = (sourceData: BankTransactionData) => {
-  const sourceAccount = ledgerStore.comAccounts.find(
-    acc => acc.value === sourceData.entries[0].account,
-  )
+  const firstEntry = sourceData.entries[0]
+  if (!firstEntry?.account) return
+
+  const sourceAccount = ledgerStore.comAccounts.find(acc => acc.value === firstEntry.account)
 
   if (!sourceAccount || sourceAccount.category !== 'transfer') return
 
@@ -642,7 +698,7 @@ const handleTransferWithdraw = (sourceData: BankTransactionData) => {
       bankForm: {
         deal_date: sourceData.bankForm.deal_date,
         note: sourceData.bankForm.note,
-        bank_account: null,
+        bank_account: '',
         content: sourceData.bankForm.content,
         sort: 1,
         amount: sourceData.bankForm.amount,
@@ -650,7 +706,7 @@ const handleTransferWithdraw = (sourceData: BankTransactionData) => {
       entries: [
         {
           account: depositTransferAccount.value,
-          trader: sourceData.entries[0].trader || '',
+          trader: firstEntry.trader || '',
           amount: sourceData.bankForm.amount || undefined,
           affiliate: null,
           evidence_type: '',
@@ -714,6 +770,12 @@ const validateTransactionSet = (
     throw new ClientValidationError(`${labelPrefix}분류 금액은 0 이상이어야 합니다.`)
   }
 
+  if (entries.some(e => (e.amount ?? 0) === 0 && !!e.account)) {
+    throw new ClientValidationError(
+      `${labelPrefix}회계 계정이 선택된 항목의 분류 금액은 0보다 커야 합니다.`,
+    )
+  }
+
   const positiveEntries = entries.filter(e => (e.amount || 0) > 0)
   if (positiveEntries.length === 0) {
     throw new ClientValidationError(`${labelPrefix}최소 하나 이상의 분류 항목이 필요합니다.`)
@@ -745,22 +807,6 @@ const validateTransactionSet = (
 // 유효성 검사 (단일/수정 모드)
 const validateForm = () => {
   validateTransactionSet(bankForm, editableEntries.value)
-}
-
-// 신규 거래 데이터 생성
-const buildCreatePayload = (): CompositeTransactionPayload => {
-  validateForm()
-
-  return {
-    company: props.company,
-    deal_date: bankForm.deal_date,
-    bank_account: Number(bankForm.bank_account),
-    amount: Number(bankForm.amount),
-    sort: bankForm.sort,
-    content: bankForm.content,
-    note: bankForm.note,
-    accounting_entries: mapEntriesToPayload(editableEntries.value),
-  }
 }
 
 // 수정 거래 데이터 생성
@@ -817,6 +863,11 @@ const saveMultipleTransactions = async () => {
     if (savedCount > 0) {
       bankTransactions.value.splice(0, savedCount)
       await ledgerStore.fetchBankTransactionList(ledgerStore.bankTransactionFilter)
+      showAlertModal(
+        '부분 저장 안내',
+        `${savedCount}건은 이미 저장되었으며, 남은 ${bankTransactions.value.length}건 저장 중 오류가 발생했습니다. 남은 항목을 확인 후 다시 시도해 주세요.`,
+        'warning',
+      )
     }
     throw err
   }
@@ -829,35 +880,51 @@ const saveTransaction = async (event: Event) => {
     validated.value = true
     event.preventDefault()
     event.stopPropagation()
-  } else {
-    if (isSaving.value) return
 
     try {
-      isSaving.value = true
-
       if (isCreateMode.value) {
-        if (bankTransactions.value.length > 0) {
-          await saveMultipleTransactions()
-        } else {
-          const payload = buildCreatePayload()
-          await ledgerStore.createBankTransaction(payload)
+        for (let i = 0; i < bankTransactions.value.length; i++) {
+          const trans = bankTransactions.value[i]
+          validateTransactionSet(trans.bankForm, trans.entries, `${i + 1}번째 거래: `)
         }
       } else {
-        const payload = buildUpdatePayload()
-        await ledgerStore.updateBankTransaction(payload)
+        validateForm()
       }
-
-      skipLeaveGuard.value = true
-      await router.push({ name: '본사 거래 내역' })
-    } catch (error: unknown) {
-      skipLeaveGuard.value = false
-      console.error('저장 실패:', error)
-      if (error instanceof ClientValidationError) {
-        showAlertModal('저장 오류', error.message, 'danger')
+      showAlertModal(
+        '입력 확인',
+        '필수 입력 항목(거래일자, 계좌, 적요, 지출증빙 등)을 확인해 주세요.',
+        'warning',
+      )
+    } catch (err: unknown) {
+      if (err instanceof ClientValidationError) {
+        showAlertModal('입력 확인', err.message, 'warning')
       }
-    } finally {
-      isSaving.value = false
     }
+    return
+  }
+
+  if (isSaving.value) return
+
+  try {
+    isSaving.value = true
+
+    if (isCreateMode.value) {
+      await saveMultipleTransactions()
+    } else {
+      const payload = buildUpdatePayload()
+      await ledgerStore.updateBankTransaction(payload)
+    }
+
+    skipLeaveGuard.value = true
+    await router.push({ name: '본사 거래 내역' })
+  } catch (error: unknown) {
+    skipLeaveGuard.value = false
+    console.error('저장 실패:', error)
+    if (error instanceof ClientValidationError) {
+      showAlertModal('저장 오류', error.message, 'danger')
+    }
+  } finally {
+    isSaving.value = false
   }
 }
 
@@ -881,13 +948,15 @@ const accCallModal = () => {
 
 const loadEditTransaction = async (id: number) => {
   await ledgerStore.fetchBankTransaction(id)
-  initializeEditForm()
+  if (transaction.value?.pk === id) {
+    initializeEditForm()
+  }
 }
 
 onBeforeMount(async () => {
   if (isCreateMode.value) {
     initializeCreateForm()
-  } else if (transId.value) {
+  } else if (transId.value && (!accStore.userInfo || canComLedgerEdit.value)) {
     await loadEditTransaction(transId.value)
   }
 })
@@ -896,7 +965,7 @@ watch(transId, async (newId, oldId) => {
   if (newId === oldId) return
   if (!newId) {
     initializeCreateForm()
-  } else {
+  } else if (!accStore.userInfo || canComLedgerEdit.value) {
     await loadEditTransaction(newId)
   }
 })
@@ -945,17 +1014,13 @@ const isFormValid = computed(() => {
 })
 
 // 저장 버튼 비활성화 상태
-const isSaveDisabled = computed(() => isSaving.value)
+const isSaveDisabled = computed(() => !canComLedgerEdit.value || isSaving.value)
 
 // 네비게이션 가드
 const hasUnsavedChanges = computed(() => {
+  if (!canComLedgerEdit.value) return false
   if (isCreateMode.value) {
-    return (
-      hasEnteredTransactions.value ||
-      bankForm.amount !== null ||
-      bankForm.content !== '' ||
-      editableEntries.value.some(e => e.amount)
-    )
+    return hasEnteredTransactions.value
   }
   return Boolean(initialEditSnapshot.value && serializeEditState() !== initialEditSnapshot.value)
 })
@@ -984,7 +1049,9 @@ onBeforeRouteLeave(async () => {
 </script>
 
 <template>
+  <NoAuth v-if="accStore.userInfo && !canComLedgerEdit" />
   <CForm
+    v-else
     class="needs-validation"
     novalidate
     :validated="validated"
@@ -1175,6 +1242,7 @@ onBeforeRouteLeave(async () => {
             :bank-accounts="formBankAccounts"
             :com-accounts="ledgerStore.comAccounts"
             :affiliates="ledgerStore.affiliates"
+            :can-edit="canComLedgerEdit"
             @update:transaction="updateBankTransaction(idx, $event)"
             @remove="removeBankTransaction(idx)"
             @detect-transfer-withdraw="handleTransferWithdraw"
@@ -1185,7 +1253,7 @@ onBeforeRouteLeave(async () => {
 
           <!-- 거래건 추가 버튼 행 -->
           <CTableRow :class="bgLight">
-            <CTableDataCell colspan="10" class="text-center py-2">
+            <CTableDataCell :colspan="canComLedgerEdit ? 10 : 9" class="text-center py-2">
               <v-btn size="small" color="primary" variant="outlined" @click="addBankTransaction">
                 <v-icon icon="mdi-plus" class="me-1" />
                 은행거래건 추가
@@ -1215,7 +1283,7 @@ onBeforeRouteLeave(async () => {
               <CFormSelect
                 :model-value="bankForm.bank_account ? String(bankForm.bank_account) : ''"
                 required
-                @update:model-value="val => (bankForm.bank_account = val ? Number(val) : '')"
+                @update:model-value="(val: any) => (bankForm.bank_account = val ? Number(val) : '')"
               >
                 <option value="">---------</option>
                 <option v-for="ba in formBankAccounts" :key="ba.value" :value="ba.value">
@@ -1237,7 +1305,7 @@ onBeforeRouteLeave(async () => {
                   style="width: 70px"
                   required
                   class="me-2"
-                  @update:model-value="val => (bankForm.sort = Number(val) as 1 | 2)"
+                  @update:model-value="(val: any) => (bankForm.sort = Number(val) as 1 | 2)"
                 >
                   <option :value="1">입금</option>
                   <option :value="2">출금</option>
@@ -1262,6 +1330,7 @@ onBeforeRouteLeave(async () => {
                 :sort="bankForm.sort"
                 :display-rows="displayRows"
                 :trans-amount="bankForm.amount"
+                :can-edit="canComLedgerEdit"
                 @update:entries="val => (editableEntries = val)"
                 @remove-entry="removeEntry"
                 @insert-transfer-fee="insertTransferFeeEntry"
