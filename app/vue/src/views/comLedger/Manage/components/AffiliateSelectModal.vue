@@ -1,14 +1,23 @@
 <script lang="ts" setup>
-import { ref, watch, type ComputedRef, inject } from 'vue'
+import { computed, inject, ref, watch, type ComputedRef } from 'vue'
+
+interface AffiliateOption {
+  value: number
+  label: string
+  sort?: 'company' | 'project'
+  id?: number | null
+}
 
 interface Props {
   modelValue: boolean
+  company?: number | null
   affiliate?: number | null
   accountName?: string
   required?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  company: null,
   affiliate: null,
   accountName: '',
   required: false,
@@ -21,17 +30,28 @@ interface Emits {
 
 const emit = defineEmits<Emits>()
 
-const affiliates = inject<ComputedRef<{ value: number; label: string }[]>>('affiliates')
+const affiliates = inject<ComputedRef<AffiliateOption[]>>('affiliates')
+const filteredAffiliates = computed(
+  () =>
+    affiliates?.value?.filter(
+      it => !(props.company && it.sort === 'company' && it.id === props.company),
+    ) ?? [],
+)
 const selectedAffiliate = ref<number | null>(props.affiliate)
 
 watch(
-  () => props.affiliate,
-  newValue => {
-    selectedAffiliate.value = newValue
+  [() => props.modelValue, () => props.affiliate],
+  ([open, newAffiliate]) => {
+    if (open) {
+      selectedAffiliate.value = newAffiliate
+    } else {
+      selectedAffiliate.value = newAffiliate
+    }
   },
 )
 
 const closeModal = () => {
+  selectedAffiliate.value = props.affiliate
   emit('update:modelValue', false)
 }
 
@@ -76,7 +96,7 @@ const handleCancel = () => {
             @update:model-value="val => (selectedAffiliate = val ? Number(val) : null)"
           >
             <option value="">선택 안 함</option>
-            <option v-for="aff in affiliates" :value="aff.value" :key="aff.value">
+            <option v-for="aff in filteredAffiliates" :value="aff.value" :key="aff.value">
               {{ aff.label }}
             </option>
           </CFormSelect>

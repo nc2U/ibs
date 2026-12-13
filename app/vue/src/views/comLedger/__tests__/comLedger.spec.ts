@@ -20,6 +20,7 @@ import type {
 } from '@/store/types/comLedger'
 import { PERM, type PermissionCode } from '@/store/constants/permissions'
 import AccountManage from '../Manage/components/AccountManage.vue'
+import AffiliateSelectModal from '../Manage/components/AffiliateSelectModal.vue'
 import BankAccForm from '../Manage/components/BankAccForm.vue'
 import TransactionItem from '../Manage/components/TransactionItem.vue'
 import TransForm from '../Manage/components/TransForm.vue'
@@ -350,6 +351,57 @@ describe('comLedger module', () => {
       expect(wrapper.text()).toContain('자산')
       expect(wrapper.text()).toContain('세부항목')
       expect(wrapper.text()).not.toContain('()')
+
+      // 공백 검색어 입력 시 빈 검색 결과 화면 대신 계층 테이블이 유지되어야 함
+      const searchInput = wrapper.find('input[placeholder="계정 검색..."]')
+      await searchInput.setValue('   ')
+      await flushPromises()
+      expect(wrapper.find('table').exists()).toBe(true)
+      expect(wrapper.text()).not.toContain('검색 결과가 없습니다.')
+    })
+  })
+
+  describe('AffiliateSelectModal', () => {
+    it('excludes current company from affiliate options and resets selection on reopen', async () => {
+      const wrapper = mount(AffiliateSelectModal, {
+        props: {
+          modelValue: true,
+          company: 1,
+          affiliate: 2,
+          accountName: '관계회사대여금',
+        },
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          provide: {
+            affiliates: computed(() => [
+              { value: 1, label: '[CO]자기회사', sort: 'company' as const, id: 1 },
+              { value: 2, label: '[CO]타관계사', sort: 'company' as const, id: 2 },
+              { value: 3, label: '[PR]프로젝트A', sort: 'project' as const, id: 10 },
+            ]),
+          },
+          stubs: {
+            VDialog: {
+              template: '<div v-if="modelValue"><slot /></div>',
+              props: ['modelValue'],
+            },
+          },
+        },
+      })
+
+      const optionTexts = wrapper.findAll('option').map(o => o.text())
+      expect(optionTexts).not.toContain('[CO]자기회사')
+      expect(optionTexts).toContain('[CO]타관계사')
+      expect(optionTexts).toContain('[PR]프로젝트A')
+
+      // 선택 변경 후 취소 없이 닫았다가 다시 열면 원래 affiliate 값(2)으로 복원되어야 함
+      const select = wrapper.find('select')
+      await select.setValue('3')
+      expect((select.element as HTMLSelectElement).value).toBe('3')
+
+      await wrapper.setProps({ modelValue: false })
+      await wrapper.setProps({ modelValue: true })
+      await flushPromises()
+      expect((wrapper.find('select').element as HTMLSelectElement).value).toBe('2')
     })
   })
 
@@ -486,6 +538,52 @@ describe('comLedger module', () => {
       expect(document.body.style.overflow).toBe('')
       expect(document.body.style.position).toBe('')
       expect(ledgerStore.sharedEditingState).toBeNull()
+    })
+
+    it('renders (미분류) and edit icon for unclassified transactions, skips scrollTo when unlocked, and blocks empty content PATCH', async () => {
+      seedPermissions([PERM.HQ_LEDGER_UPDATE])
+      const scrollSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => undefined)
+
+      try {
+        const unclassified = makeTransaction({
+          deal_date: '2026-08-25',
+          accounting_entries: [],
+        })
+        const wrapper = mountTransactionItem(unclassified, '2026-08-20')
+
+        // 미강조 행의 CTableRow color prop은 ''가 아닌 undefined 여야 함
+        const rowComp = wrapper.findComponent({ name: 'CTableRow' })
+        expect(rowComp.props('color')).toBeUndefined()
+
+        // 미분류 행에서도 '(미분류)' 및 수정 아이콘이 노출되어야 함
+        expect(wrapper.text()).toContain('(미분류)')
+        expect(wrapper.find('.mdi-pencil').exists()).toBe(true)
+
+        // 적요(content) 인라인 편집에서 공백 입력 후 blur -> PATCH 없이 경고만 표시
+        const cells = wrapper.findAll('td')
+        await cells[3].trigger('dblclick')
+        await flushPromises()
+        const input = cells[3].find('input')
+        expect(input.exists()).toBe(true)
+        await input.setValue('   ')
+        await input.trigger('blur')
+        await flushPromises()
+
+        expect(mockedApi.patch).not.toHaveBeenCalled()
+        expect(mockedMessage).toHaveBeenCalledWith(
+          'warning',
+          '알림!',
+          '적요는 필수 입력 항목입니다.',
+        )
+
+        // 스크롤 락을 걸지 않은 상태에서는 언마운트 시 window.scrollTo(0, 0)를 호출하지 않아야 함
+        await cells[1].trigger('dblclick')
+        await flushPromises()
+        wrapper.unmount()
+        expect(scrollSpy).not.toHaveBeenCalled()
+      } finally {
+        scrollSpy.mockRestore()
+      }
     })
   })
 

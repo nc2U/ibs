@@ -1,9 +1,13 @@
 <script lang="ts" setup>
 import { computed, ref } from 'vue'
 import { useComLedger } from '@/store/pinia/comLedger.ts'
+import { usePerms } from '@/composables/usePerms'
 import { bgLight } from '@/utils/cssMixins'
 import BankAccForm from './BankAccForm.vue'
 import AlertModal from '@/components/Modals/AlertModal.vue'
+
+const { canGlobal, PERM } = usePerms()
+const canComLedgerManage = computed(() => canGlobal(PERM.HQ_LEDGER_MANAGE))
 
 const comBankAcc = ref()
 const bankAccAdd = ref(false)
@@ -31,7 +35,7 @@ defineExpose({ callModal })
         </CAccordionItem>
       </CAccordion>
 
-      <CRow v-show="bankAccAdd">
+      <CRow v-if="canComLedgerManage" v-show="bankAccAdd">
         <CCol>
           <h5 class="p-3" :class="bgLight">
             <v-icon icon="mdi-plus-circle" color="primary" class="me-1" />
@@ -41,7 +45,7 @@ defineExpose({ callModal })
         </CCol>
       </CRow>
 
-      <CRow>
+      <CRow v-if="canComLedgerManage">
         <CCol class="text-end">
           <v-btn
             :prepend-icon="`mdi-${!bankAccAdd ? 'plus' : 'minus'}-circle`"

@@ -73,6 +73,7 @@ const sortType = computed(() => {
 
 const clearFields = () => {
   form.value.page = 1
+  form.value.company = null
   form.value.from_date = ''
   form.value.to_date = ''
   form.value.sort = null
@@ -82,6 +83,26 @@ const clearFields = () => {
   form.value.affiliate = ''
   form.value.search = ''
 }
+
+const syncFromFilter = (filter?: DataFilter) => {
+  if (!filter) return
+  form.value.page = filter.page || 1
+  form.value.company = filter.company ?? null
+  form.value.from_date = filter.from_date ?? ''
+  form.value.to_date = filter.to_date ?? ''
+  form.value.sort = filter.sort ?? null
+  form.value.account_category = filter.account_category ?? ''
+  form.value.account = filter.account ?? null
+  form.value.bank_account = filter.bank_account ?? null
+  form.value.affiliate = filter.affiliate ?? ''
+  form.value.search = filter.search ?? ''
+}
+
+watch(
+  () => props.dataFilter,
+  newFilter => syncFromFilter(newFilter),
+  { deep: true },
+)
 
 watch(
   () => props.company,
@@ -119,17 +140,7 @@ const resetForm = () => {
 }
 
 onBeforeMount(() => {
-  if (props.dataFilter) {
-    form.value.page = props.dataFilter.page || 1
-    form.value.from_date = props.dataFilter.from_date ?? ''
-    form.value.to_date = props.dataFilter.to_date ?? ''
-    form.value.sort = props.dataFilter.sort ?? null
-    form.value.account_category = props.dataFilter.account_category ?? ''
-    form.value.account = props.dataFilter.account ?? null
-    form.value.bank_account = props.dataFilter.bank_account ?? null
-    form.value.affiliate = props.dataFilter.affiliate ?? ''
-    form.value.search = props.dataFilter.search ?? ''
-  }
+  syncFromFilter(props.dataFilter)
 })
 </script>
 
@@ -145,7 +156,6 @@ onBeforeMount(() => {
                   v-model="form.from_date"
                   placeholder="시작일 (From)"
                   @update:model-value="listFiltering(1)"
-                  @keydown.enter="listFiltering(1)"
                 />
               </CCol>
               <CCol md="6" class="mb-3">
@@ -153,7 +163,6 @@ onBeforeMount(() => {
                   v-model="form.to_date"
                   placeholder="종료일 (To)"
                   @update:model-value="listFiltering(1)"
-                  @keydown.enter="listFiltering(1)"
                 />
               </CCol>
             </CRow>

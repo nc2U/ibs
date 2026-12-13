@@ -48,19 +48,15 @@ const props = defineProps({
   isHighlighted: { type: Boolean, default: false },
 })
 
-const { can, canGlobal, PERM } = usePerms()
-const canComLedgerManage = computed(
-  () => can(PERM.HQ_LEDGER_MANAGE) || canGlobal(PERM.HQ_LEDGER_MANAGE),
-)
-const canComLedgerUpdate = computed(
-  () => can(PERM.HQ_LEDGER_UPDATE) || canGlobal(PERM.HQ_LEDGER_UPDATE),
-)
+const { canGlobal, PERM } = usePerms()
+const canComLedgerManage = computed(() => canGlobal(PERM.HQ_LEDGER_MANAGE))
+const canComLedgerUpdate = computed(() => canGlobal(PERM.HQ_LEDGER_UPDATE))
 const canComLedgerEdit = computed(() => canComLedgerUpdate.value || canComLedgerManage.value)
 
 const router = useRouter()
 const ledgerStore = useComLedger()
 
-const rowColor = computed(() => (props.isHighlighted ? 'warning' : ''))
+const rowColor = computed(() => (props.isHighlighted ? 'warning' : undefined))
 
 const accStore = useAccount()
 const superAuth = computed(() => accStore.superAuth)
@@ -97,6 +93,7 @@ const lockBodyScroll = () => {
 }
 
 const unlockBodyScroll = () => {
+  if (document.body.style.position !== 'fixed') return
   const scrollY = document.body.style.top
   const scrollValue = scrollY ? parseInt(scrollY, 10) * -1 : 0
   document.body.style.position = ''
@@ -234,8 +231,10 @@ watch(
         await nextTick()
         const rawRef = Array.isArray(inputRef.value) ? inputRef.value[0] : inputRef.value
         const domInput =
-          rawRef?.$el?.querySelector<HTMLInputElement>('input') ??
           (rawRef?.$el instanceof HTMLInputElement ? rawRef.$el : null) ??
+          (typeof rawRef?.$el?.querySelector === 'function'
+            ? rawRef.$el.querySelector<HTMLInputElement>('input')
+            : null) ??
           (rawRef && typeof rawRef.focus === 'function' ? rawRef : null)
         domInput?.focus?.()
         if (domInput && 'select' in domInput && typeof domInput.select === 'function') {
@@ -324,8 +323,17 @@ const handlePickerClose = async () => {
   const val = editValue.value
   if (editingState.value?.field === 'account_affiliate' && val && typeof val === 'object' && 'account' in val) {
     const selectedAccount = getAccountById(val.account)
+    const origEntry = props.transaction?.accounting_entries?.find(
+      e => e.pk === editingState.value?.pk,
+    )
 
-    if (!selectedAccount?.req_affiliate && val.affiliate && allowedPeriod.value) {
+    if (
+      origEntry &&
+      val.account !== origEntry.account &&
+      !selectedAccount?.req_affiliate &&
+      val.affiliate &&
+      allowedPeriod.value
+    ) {
       val.affiliate = null
     }
 
@@ -383,13 +391,30 @@ const handleUpdate = async () => {
       const newSort = currentValue.sort
       const newAmount = Number(currentValue.amount) || 0
 
+      if (newAmount <= 0) {
+        message('warning', '알림!', '금액은 0보다 커야 합니다.')
+        ledgerStore.sharedEditingState = null
+        return
+      }
+
       if (newSort === originalSort && newAmount === originalAmount) {
         ledgerStore.sharedEditingState = null
         return
       }
     } else {
       const originalValue = (props.transaction[field as keyof BankTransaction] as string) ?? ''
-      if (currentValue === originalValue) {
+      if (field === 'content') {
+        const trimmed = String(currentValue ?? '').trim()
+        if (!trimmed) {
+          message('warning', '알림!', '적요는 필수 입력 항목입니다.')
+          ledgerStore.sharedEditingState = null
+          return
+        }
+        if (trimmed === originalValue) {
+          ledgerStore.sharedEditingState = null
+          return
+        }
+      } else if (currentValue === originalValue) {
         ledgerStore.sharedEditingState = null
         return
       }
@@ -425,8 +450,10 @@ const handleUpdate = async () => {
     if (field === 'sort_amount' && currentValue && typeof currentValue === 'object' && 'amount' in currentValue) {
       payload.sort = currentValue.sort
       payload.amount = Number(currentValue.amount) || 0
-    } else if (field === 'note' || field === 'content') {
-      payload[field] = String(currentValue ?? '')
+    } else if (field === 'note') {
+      payload.note = String(currentValue ?? '')
+    } else if (field === 'content') {
+      payload.content = String(currentValue ?? '').trim()
     }
   } else {
     if (
@@ -524,6 +551,7 @@ const collapseAll = () => {
         <CFormInput
           v-if="isEditing('tran', transaction.pk!, 'note')"
           ref="inputRef"
+          maxlength="50"
           :model-value="typeof editValue === 'string' ? editValue : ''"
           @update:model-value="val => (editValue = val)"
           @blur="handleUpdate"
@@ -561,6 +589,7 @@ const collapseAll = () => {
         <CFormInput
           v-if="isEditing('tran', transaction.pk!, 'content')"
           ref="inputRef"
+          maxlength="100"
           :model-value="typeof editValue === 'string' ? editValue : ''"
           @update:model-value="val => (editValue = val)"
           @blur="handleUpdate"
@@ -806,6 +835,24 @@ const collapseAll = () => {
             </CTableDataCell>
           </CTableRow>
 
+          <CTableRow v-if="!totalEntryCount" class="bg-yellow-lighten-5">
+            <CTableDataCell colspan="4" class="text-muted small ps-3">(미분류)</CTableDataCell>
+            <CTableDataCell v-if="canComLedgerEdit" class="text-end pe-2">
+              <v-icon
+                v-if="allowedPeriod"
+                icon="mdi-pencil"
+                size="18"
+                class="pointer edit-icon-hover"
+                @click="
+                  router.push({
+                    name: '본사 거래 내역 - 수정',
+                    params: { transId: transaction.pk },
+                  })
+                "
+              />
+            </CTableDataCell>
+          </CTableRow>
+
           <!-- Expand/Collapse Controls Row -->
           <CTableRow v-if="shouldShowExpand" class="bg-grey-lighten-4">
             <CTableDataCell :colspan="canComLedgerEdit ? 5 : 4" class="text-center py-2">
@@ -829,7 +876,7 @@ const collapseAll = () => {
 
               <!-- Entry Count Indicator -->
               <span class="text-caption text-grey ms-3">
-                {{ visibleEntryCount }} / {{ totalEntryCount }} 표시 중
+                {{ Math.min(visibleEntryCount, totalEntryCount) }} / {{ totalEntryCount }} 표시 중
               </span>
             </CTableDataCell>
           </CTableRow>
@@ -840,6 +887,7 @@ const collapseAll = () => {
     <!-- 관계회사 선택 모달 -->
     <AffiliateSelectModal
       v-model="affiliateModalVisible"
+      :company="transaction.company"
       :affiliate="(selectedEntryForAffiliate as AccountingEntry)?.affiliate"
       :account-name="(selectedEntryForAffiliate as AccountingEntry)?.account_name"
       :required="isAffiliateModalRequired"

@@ -67,6 +67,11 @@ const onSubmit = (event: Event) => {
   if (isValidate(event)) {
     validated.value = true
   } else {
+    if (!form.alias_name.trim()) {
+      refAlertModal.value?.callModal('입력 확인', '계좌별칭을 입력해 주세요.')
+      validated.value = true
+      return
+    }
     const targetCompany = form.company ?? company.value
     if (!props.bankAcc && !targetCompany) {
       refAlertModal.value?.callModal('오류', '회사 정보가 선택되지 않았습니다.')
@@ -253,15 +258,17 @@ watch(company, val => {
             <CRow>
               <CFormLabel class="col-sm-4 col-form-label"></CFormLabel>
               <CCol sm="8">
-                <v-switch
-                  v-model="form.is_hide"
-                  label="입출금 등록시 숨김"
-                  color="indigo"
-                  hide-details
-                />
-                <v-tooltip activator="parent" location="end">
-                  입출금 등록 시 이 계좌 항목을 숨김.
-                </v-tooltip>
+                <div class="d-inline-block">
+                  <v-switch
+                    v-model="form.is_hide"
+                    label="입출금 등록시 숨김"
+                    color="indigo"
+                    hide-details
+                  />
+                  <v-tooltip activator="parent" location="end">
+                    입출금 등록 시 이 계좌 항목을 숨김.
+                  </v-tooltip>
+                </div>
               </CCol>
             </CRow>
           </CCol>
@@ -270,15 +277,17 @@ watch(company, val => {
             <CRow>
               <CFormLabel class="col-sm-4 col-form-label"></CFormLabel>
               <CCol sm="8">
-                <v-switch
-                  v-model="form.inactive"
-                  label="사용종료 계좌"
-                  color="danger"
-                  hide-details
-                />
-                <v-tooltip activator="parent" location="start">
-                  해지된 계좌로 내역만 확인 가능.
-                </v-tooltip>
+                <div class="d-inline-block">
+                  <v-switch
+                    v-model="form.inactive"
+                    label="사용종료 계좌"
+                    color="danger"
+                    hide-details
+                  />
+                  <v-tooltip activator="parent" location="start">
+                    해지된 계좌로 내역만 확인 가능.
+                  </v-tooltip>
+                </div>
               </CCol>
             </CRow>
           </CCol>

@@ -23,20 +23,26 @@ import TransactionList from './components/TransactionList.vue'
 import TransForm from './components/TransForm.vue'
 
 const { canGlobal, PERM } = usePerms()
-const canComLedgerCreate = computed(() => canGlobal(PERM.HQ_LEDGER_CREATE))
+const canComLedgerCreate = computed(
+  () => canGlobal(PERM.HQ_LEDGER_CREATE) || canGlobal(PERM.HQ_LEDGER_MANAGE),
+)
 
 const listControl = ref()
 const [route, router] = [useRoute() as Loaded & { name: string }, useRouter()]
 
 const highlightId = computed(() => {
   const id = route.query.highlight_id
-  return id ? parseInt(id as string, 10) : null
+  if (!id) return null
+  const parsed = parseInt(String(id), 10)
+  return Number.isNaN(parsed) ? null : parsed
 })
 
 // URL에서 company 파라미터 읽기
 const urlCompanyId = computed(() => {
   const id = route.query.company
-  return id ? parseInt(id as string, 10) : null
+  if (!id) return null
+  const parsed = parseInt(String(id), 10)
+  return Number.isNaN(parsed) ? null : parsed
 })
 
 const PAGE_SIZE = 15 // Django 목록 페이지 크기와 동일하게 유지
@@ -128,7 +134,7 @@ const dataReset = () => {
   ledgerStore.allComBankList = []
   ledgerStore.bankTransactionList = []
   ledgerStore.bankTransactionCount = 0
-  ledgerStore.bankTransactionFilter.company = null
+  ledgerStore.bankTransactionFilter = { company: null }
   listLoadedForCompany.value = null
 }
 
@@ -222,6 +228,19 @@ onBeforeMount(async () => {
     loading.value = false
   }
 })
+
+watch(
+  () => ledgerStore.bankTransactionList,
+  list => {
+    if (
+      company.value &&
+      ledgerStore.bankTransactionFilter.company === company.value &&
+      list.length > 0
+    ) {
+      listLoadedForCompany.value = company.value
+    }
+  },
+)
 
 watch(
   () => route.name,
