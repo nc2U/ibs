@@ -42,6 +42,72 @@ def _safe_int_pk(val):
         return None
 
 
+def _schedule_after_commit(task, *args):
+    """DB 트랜잭션 커밋 완료 후 Celery 태스크 발행 (미커밋 조회/유실 방지)"""
+    def _dispatch():
+        try:
+            task.delay(*args)
+        except Exception:
+            try:
+                task(*args)
+            except Exception:
+                pass
+
+    transaction.on_commit(_dispatch)
+
+
+def _get_user_company_ids(user) -> set[int]:
+    """사용자가 소속된 회사 ID 집합 반환 (보직·Staff·본사 워크스페이스 기준)"""
+    company_ids = set(
+        StaffAssignment.objects.filter(
+            staff__user=user, company_id__isnull=False
+        ).values_list('company_id', flat=True)
+    )
+    staff = getattr(user, 'staff', None)
+    if staff and getattr(staff, 'company_id', None):
+        company_ids.add(staff.company_id)
+    if not company_ids:
+        from work.models.project import IssueProject
+        company_ids.update(
+            IssueProject.objects.filter(
+                type='1', members__user=user, company_id__isnull=False
+            ).values_list('company_id', flat=True)
+        )
+    return company_ids
+
+
+def _get_authorized_official_letter(document: ApprovalDocument, official_letter_id: int | None):
+    """결재 문서와 동일 회사이고 타 문서에 미연결된 공문만 반환 (IDOR 차단)"""
+    if not official_letter_id:
+        return None
+    from docs.models import OfficialLetter
+    letter = OfficialLetter.objects.select_related(
+        'seal__final_approval_duty', 'seal__route_template__doc_type'
+    ).filter(pk=official_letter_id).first()
+    if not letter:
+        return None
+    doc_company = document.company
+    if doc_company and letter.company_id != doc_company.pk:
+        return None
+    if letter.approval_document_id and letter.approval_document_id != document.pk:
+        return None
+    return letter
+
+
+def _is_authorized_inbound_letter(document: ApprovalDocument, inbound, user=None) -> bool:
+    """수신공문 연동 시 회사 일치 및 타 문서 중복 연결 방지"""
+    if not inbound:
+        return False
+    if inbound.approval_document_id and inbound.approval_document_id != document.pk:
+        return False
+    if user and user.is_superuser:
+        return True
+    doc_company = document.company
+    if doc_company and inbound.company_id != doc_company.pk:
+        return False
+    return True
+
+
 def get_active_delegator_ids(user):
     """현재 날짜 기준으로 해당 사용자에게 결재 권한을 위임한 위임자(원 결재자) ID 목록"""
     today = timezone.localdate()
@@ -83,7 +149,11 @@ class ApprovalDelegationViewSet(viewsets.ModelViewSet):
         if not user.is_superuser and instance.delegator != user:
             from rest_framework.exceptions import PermissionDenied
             raise PermissionDenied('위임자 본인만 결재 위임 설정을 수정할 수 있습니다.')
-        serializer.save()
+        # 일반 사용자가 PATCH로 delegator를 타인으로 변조하지 못하도록 고정
+        if not user.is_superuser:
+            serializer.save(delegator=instance.delegator)
+        else:
+            serializer.save()
 
     def perform_destroy(self, instance):
         user = self.request.user
@@ -236,7 +306,7 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
                 'steps__approvers__profile', 'steps__actions__approver__profile',
                 'steps__actions__delegated_from__profile',
             )
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+        if not user.is_superuser:
             # 1. 직접 접근 권한: 기안자, 결재자(본인 또는 위임받은 대결자), 또는 참조자인 문서
             delegator_ids = get_active_delegator_ids(user)
             approver_q = Q(steps__approvers=user)
@@ -245,8 +315,20 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
 
             direct_access_q = Q(drafter=user) | approver_q | Q(observers=user)
 
-            # 2. 3등급 (전사공개): 상신/완료된 문서 전사 열람 허용
-            public_q = Q(security_level=ApprovalDocument.SECURITY_PUBLIC) & ~Q(status=ApprovalDocument.STATUS_DRAFT)
+            # 2. 3등급 (전사공개): 동일 회사 소속 구성원에게만 상신/완료된 문서 열람 허용 (다중 회사 격리)
+            company_ids = _get_user_company_ids(user)
+            if company_ids:
+                company_scope_q = (
+                    Q(drafter_assignment__company_id__in=company_ids) |
+                    Q(drafter_assignment__isnull=True, drafter__staff__company_id__in=company_ids)
+                )
+                public_q = (
+                    Q(security_level=ApprovalDocument.SECURITY_PUBLIC) &
+                    ~Q(status=ApprovalDocument.STATUS_DRAFT) &
+                    company_scope_q
+                )
+            else:
+                public_q = Q(pk__in=[])
 
             # 3. 2등급 (부서공개): 기안자의 소속 부서와 동일한 부서 구성원 열람 허용
             dept_ids = list(
@@ -295,11 +377,12 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         inbound_id = _safe_int_pk((doc.content or {}).get('inbound_letter_id'))
         if not inbound and inbound_id:
             from docs.models import InboundLetter
-            inbound = InboundLetter.objects.filter(pk=inbound_id).first()
-            if inbound:
+            candidate_inbound = InboundLetter.objects.filter(pk=inbound_id).first()
+            if candidate_inbound and _is_authorized_inbound_letter(doc, candidate_inbound, user=user):
+                inbound = candidate_inbound
                 doc.related_inbound_letter = inbound
                 doc.save(update_fields=['related_inbound_letter'])
-        if inbound and inbound.approval_document != doc:
+        if inbound and _is_authorized_inbound_letter(doc, inbound, user=user) and inbound.approval_document != doc:
             inbound.approval_document = doc
             inbound.save(update_fields=['approval_document'])
 
@@ -347,15 +430,17 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         doc = serializer.save()
+        user = self.request.user
         inbound = doc.related_inbound_letter
         inbound_id = _safe_int_pk((doc.content or {}).get('inbound_letter_id'))
         if not inbound and inbound_id:
             from docs.models import InboundLetter
-            inbound = InboundLetter.objects.filter(pk=inbound_id).first()
-            if inbound:
+            candidate_inbound = InboundLetter.objects.filter(pk=inbound_id).first()
+            if candidate_inbound and _is_authorized_inbound_letter(doc, candidate_inbound, user=user):
+                inbound = candidate_inbound
                 doc.related_inbound_letter = inbound
                 doc.save(update_fields=['related_inbound_letter'])
-        if inbound and inbound.approval_document != doc:
+        if inbound and _is_authorized_inbound_letter(doc, inbound, user=user) and inbound.approval_document != doc:
             inbound.approval_document = doc
             inbound.save(update_fields=['approval_document'])
 
@@ -400,9 +485,18 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         seal_id = _safe_int_pk(request.query_params.get('seal'))
         if seal_id:
             from company.models import CompanySeal
-            seal = CompanySeal.objects.select_related(
+            seal_qs = CompanySeal.objects.select_related(
                 'final_approval_duty', 'route_template__doc_type'
-            ).filter(pk=seal_id).first()
+            ).filter(pk=seal_id, is_active=True)
+            if not request.user.is_superuser:
+                company_ids = _get_user_company_ids(request.user)
+                if assignment and assignment.company_id:
+                    seal_qs = seal_qs.filter(company_id=assignment.company_id)
+                elif company_ids:
+                    seal_qs = seal_qs.filter(company_id__in=company_ids)
+                else:
+                    seal_qs = seal_qs.none()
+            seal = seal_qs.first()
 
         content = {'amount': amount} if amount else None
         steps_data = build_dynamic_approval_route(doc_type, request.user, assignment, content, seal=seal)
@@ -441,21 +535,16 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
                 document.drafter_assignment = assignment
                 document.save(update_fields=['drafter_assignment'])
 
-        # 연동된 공문이 있는 경우 공문 및 인장(seal), 단독 결재(is_solo_approval) 여부 확인
+        # 연동된 공문이 있는 경우 공문 및 인장(seal), 단독 결재(is_solo_approval) 여부 확인 (IDOR 검증 포함)
         official_letter_id = _safe_int_pk((document.content or {}).get('official_letter_id'))
-        official_letter = None
+        official_letter = _get_authorized_official_letter(document, official_letter_id)
         seal = None
         is_letter_solo = False
-        if official_letter_id:
-            from docs.models import OfficialLetter
-            official_letter = OfficialLetter.objects.select_related(
-                'seal__final_approval_duty', 'seal__route_template__doc_type'
-            ).filter(pk=official_letter_id).first()
-            if official_letter:
-                seal = official_letter.seal
-                if official_letter.is_solo_approval:
-                    is_letter_solo = True
-        else:
+        if official_letter:
+            seal = official_letter.seal
+            if official_letter.is_solo_approval:
+                is_letter_solo = True
+        elif not official_letter_id:
             seal_id = _safe_int_pk((document.content or {}).get('seal_id'))
             if seal_id:
                 from company.models import CompanySeal
@@ -479,7 +568,7 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
             )
 
             if is_auto or is_letter_solo:
-                # 단독/각자 대표이사 또는 승인(전결)권자 직접 기안인 경우 → 승인된 Step 생성 후 즉시 최종 승인 처리
+                # 단독/각자 대표이사 또는 승인(전결)권자 직접 기안인 경우 → 승인된 Step + Action 생성 후 즉시 최종 승인 처리
                 document.steps.all().delete()
                 drafter_duty = assignment.duty if assignment and assignment.duty else None
                 role_label = auto_role_label or (
@@ -499,11 +588,19 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
                 document.content_hash = document.compute_hash()
                 document.save(update_fields=['submitted_at', 'content_hash'])
 
+                ApprovalAction.objects.create(
+                    step=step,
+                    approver=request.user,
+                    action=ApprovalAction.ACTION_APPROVED,
+                    comment='자동 최종 승인',
+                    content_hash=document.content_hash,
+                )
+
                 # finalize_approval을 통해 채번, 자료실 자동 아카이빙, 휴가 연차 차감(sync_leave_approval) 일원화 처리
                 finalize_approval(document)
 
                 # 연동 수신공문 동기화 (단순 접수/공람인 경우 즉시 종결)
-                if document.related_inbound_letter:
+                if document.related_inbound_letter and _is_authorized_inbound_letter(document, document.related_inbound_letter, user=request.user):
                     inbound = document.related_inbound_letter
                     inbound.approval_document = document
                     action_type = (document.content or {}).get('action_type')
@@ -523,13 +620,7 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
                     except Exception as e:
                         logger.warning('공문 PDF 자동 생성 실패 (letter pk=%s): %s', official_letter.pk, e)
 
-                try:
-                    generate_approval_pdf_task.delay(document.pk)
-                except Exception:
-                    try:
-                        generate_approval_pdf_task(document.pk)
-                    except Exception:
-                        pass
+                _schedule_after_commit(generate_approval_pdf_task, document.pk)
                 serializer = ApprovalDocumentSerializer(document, context={'request': request})
                 return Response(serializer.data)
             else:
@@ -543,21 +634,15 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         submit_document(document, route_steps)
 
         # 연동 수신공문 동기화
-        if document.related_inbound_letter:
+        if document.related_inbound_letter and _is_authorized_inbound_letter(document, document.related_inbound_letter, user=request.user):
             inbound = document.related_inbound_letter
             inbound.approval_document = document
             inbound.status = 'in_progress'
             inbound.save(update_fields=['approval_document', 'status'])
 
-        # 1단계 결재자에게 알림
+        # 1단계 결재자에게 알림 (커밋 완료 후 발송)
         first_step = document.steps.order_by('step_order').first()
-        try:
-            notify_approvers_task.delay(document.pk, first_step.pk)
-        except Exception:
-            try:
-                notify_approvers_task(document.pk, first_step.pk)
-            except Exception:
-                pass
+        _schedule_after_commit(notify_approvers_task, document.pk, first_step.pk)
 
         serializer = ApprovalDocumentSerializer(document, context={'request': request})
         return Response(serializer.data)
@@ -631,13 +716,7 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
 
         # ── 단순 의견(commented) 등록인 경우: 문서 상태를 변경하지 않고 종료 ──
         if act_data['action'] == ApprovalAction.ACTION_COMMENTED:
-            try:
-                notify_drafter_task.delay(document.pk, 'commented', act_data.get('comment', ''))
-            except Exception:
-                try:
-                    notify_drafter_task(document.pk, 'commented', act_data.get('comment', ''))
-                except Exception:
-                    pass
+            _schedule_after_commit(notify_drafter_task, document.pk, 'commented', act_data.get('comment', ''))
             return Response({'detail': '결재 의견이 성공적으로 등록되었습니다.'})
 
         # 승인/반려 행동 시 결재자(및 위임자)의 해당 문서 미확인 결재 요청 알림 읽음 처리
@@ -677,14 +756,15 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
             document.status = ApprovalDocument.STATUS_REJECTED
             document.save(update_fields=['status'])
 
-            # 연동된 공문(OfficialLetter) 상태 동기화
+            # 연동된 공문(OfficialLetter) 상태 동기화 (IDOR 차단)
             official_letter_id = _safe_int_pk((document.content or {}).get('official_letter_id'))
-            if official_letter_id:
-                from docs.models import OfficialLetter
-                OfficialLetter.objects.filter(pk=official_letter_id).update(approval_status='rejected')
+            official_letter = _get_authorized_official_letter(document, official_letter_id)
+            if official_letter:
+                official_letter.approval_status = 'rejected'
+                official_letter.save(update_fields=['approval_status'])
 
             # 연동된 수신공문(InboundLetter) 상태 동기화 (반려 시 접수 상태로 복귀)
-            if document.related_inbound_letter:
+            if document.related_inbound_letter and _is_authorized_inbound_letter(document, document.related_inbound_letter):
                 document.related_inbound_letter.status = 'received'
                 document.related_inbound_letter.save(update_fields=['status'])
 
@@ -694,13 +774,7 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
             except Exception:
                 pass
 
-            try:
-                notify_drafter_task.delay(document.pk, 'rejected', act_data.get('comment', ''))
-            except Exception:
-                try:
-                    notify_drafter_task(document.pk, 'rejected', act_data.get('comment', ''))
-                except Exception:
-                    pass
+            _schedule_after_commit(notify_drafter_task, document.pk, 'rejected', act_data.get('comment', ''))
             return Response({'detail': '반려 처리되었습니다.'})
 
         # 단계 승인
@@ -711,55 +785,35 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         if next_step:
             document.current_step += 1
             document.save(update_fields=['current_step'])
-            try:
-                notify_approvers_task.delay(document.pk, next_step.pk)
-            except Exception:
-                try:
-                    notify_approvers_task(document.pk, next_step.pk)
-                except Exception:
-                    pass
+            _schedule_after_commit(notify_approvers_task, document.pk, next_step.pk)
             return Response({'detail': f'{next_step.role_label} 결재자에게 요청이 전달되었습니다.'})
 
         # 최종 승인 — finalize_approval 서비스로 위임 (원자적 채번 + 상태 전이)
         finalize_approval(document)
 
         # 연동 수신공문 상태 동기화 (단순 접수/공람인 경우 최종 승인 시 종결 처리)
-        if document.related_inbound_letter:
+        if document.related_inbound_letter and _is_authorized_inbound_letter(document, document.related_inbound_letter):
             action_type = (document.content or {}).get('action_type')
             if action_type == 'RECEIPT_ONLY' and document.related_inbound_letter.status != 'closed':
                 document.related_inbound_letter.status = 'closed'
                 document.related_inbound_letter.save(update_fields=['status'])
 
-        # 연동된 공문(OfficialLetter) 상태 동기화 및 최종 승인 공문 PDF 자동 생성
+        # 연동된 공문(OfficialLetter) 상태 동기화 및 최종 승인 공문 PDF 자동 생성 (IDOR 차단)
         official_letter_id = _safe_int_pk((document.content or {}).get('official_letter_id'))
-        if official_letter_id:
-            from docs.models import OfficialLetter
+        official_letter = _get_authorized_official_letter(document, official_letter_id)
+        if official_letter:
             from docs.utils import generate_official_letter_pdf
-            official_letter = OfficialLetter.objects.filter(pk=official_letter_id).first()
-            if official_letter:
-                official_letter.approval_status = 'approved'
-                official_letter.save(update_fields=['approval_status'])
-                try:
-                    pdf_file = generate_official_letter_pdf(official_letter)
-                    official_letter.pdf_file = pdf_file
-                    official_letter.save(update_fields=['pdf_file'])
-                except Exception as e:
-                    logger.warning('공문 PDF 자동 생성 실패 (letter pk=%s): %s', official_letter.pk, e)
+            official_letter.approval_status = 'approved'
+            official_letter.save(update_fields=['approval_status'])
+            try:
+                pdf_file = generate_official_letter_pdf(official_letter)
+                official_letter.pdf_file = pdf_file
+                official_letter.save(update_fields=['pdf_file'])
+            except Exception as e:
+                logger.warning('공문 PDF 자동 생성 실패 (letter pk=%s): %s', official_letter.pk, e)
 
-        try:
-            notify_drafter_task.delay(document.pk, 'approved')
-        except Exception:
-            try:
-                notify_drafter_task(document.pk, 'approved')
-            except Exception:
-                pass
-        try:
-            generate_approval_pdf_task.delay(document.pk)
-        except Exception:
-            try:
-                generate_approval_pdf_task(document.pk)
-            except Exception:
-                pass
+        _schedule_after_commit(notify_drafter_task, document.pk, 'approved')
+        _schedule_after_commit(generate_approval_pdf_task, document.pk)
         return Response({'detail': '최종 승인되었습니다.'})
 
     # ── POST /approval-document/{id}/cancel/ ─────────────────
@@ -809,14 +863,15 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         document.submitted_at = None
         document.save(update_fields=['status', 'current_step', 'submitted_at'])
 
-        # 연동된 공문(OfficialLetter) 상태 동기화 (기안 회수 시 미상신/임시 상태로 복귀)
+        # 연동된 공문(OfficialLetter) 상태 동기화 (기안 회수 시 미상신/임시 상태로 복귀, IDOR 차단)
         official_letter_id = _safe_int_pk((document.content or {}).get('official_letter_id'))
-        if official_letter_id:
-            from docs.models import OfficialLetter
-            OfficialLetter.objects.filter(pk=official_letter_id).update(approval_status='none')
+        official_letter = _get_authorized_official_letter(document, official_letter_id)
+        if official_letter:
+            official_letter.approval_status = 'none'
+            official_letter.save(update_fields=['approval_status'])
 
         # 연동된 수신공문(InboundLetter) 상태 동기화 (기안 회수 시 접수 상태로 복귀)
-        if document.related_inbound_letter:
+        if document.related_inbound_letter and _is_authorized_inbound_letter(document, document.related_inbound_letter):
             inbound = document.related_inbound_letter
             inbound.approval_document = None
             inbound.status = 'received'
@@ -828,15 +883,9 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         except Exception:
             pass
 
-        # 결재자들에게 회수 알림 비동기 발송
+        # 결재자들에게 회수 알림 비동기 발송 (커밋 완료 후)
         if approver_ids:
-            try:
-                notify_cancel_task.delay(document.pk, approver_ids)
-            except Exception:
-                try:
-                    notify_cancel_task(document.pk, approver_ids)
-                except Exception:
-                    pass
+            _schedule_after_commit(notify_cancel_task, document.pk, approver_ids)
 
         return Response({'detail': '기안 문서가 성공적으로 회수되었습니다. 내용을 수정하여 다시 상신할 수 있습니다.'})
 
@@ -850,11 +899,15 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         from urllib.parse import quote
 
         document = self.get_object()
+        filename = f'전자결재_{document.doc_type.name}_{document.doc_number or document.pk}.pdf'
+        encoded_filename = quote(filename.encode('utf-8'))
 
-        # 이미 생성되어 저장된 PDF 파일이 있으면 바로 반환
+        # 이미 생성되어 저장된 PDF 파일이 있으면 파일명 헤더와 함께 바로 반환
         if document.pdf_file:
             try:
-                return FileResponse(document.pdf_file.open('rb'), content_type='application/pdf')
+                response = FileResponse(document.pdf_file.open('rb'), content_type='application/pdf')
+                response['Content-Disposition'] = f"inline; filename*=UTF-8''{encoded_filename}"
+                return response
             except Exception:
                 pass
 
@@ -872,9 +925,6 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         })
         base_url = getattr(settings, 'DOMAIN_HOST', 'http://localhost')
         pdf_bytes = HTML(string=html_string, base_url=base_url).write_pdf()
-
-        filename = f'전자결재_{document.doc_type.name}_{document.doc_number or document.pk}.pdf'
-        encoded_filename = quote(filename.encode('utf-8'))
 
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
         response['Content-Disposition'] = f"inline; filename*=UTF-8''{encoded_filename}"
@@ -976,12 +1026,20 @@ class ApprovalAttachmentViewSet(viewsets.ModelViewSet):
         if getattr(self, 'swagger_fake_view', False):
             return ApprovalAttachment.objects.none()
         user = self.request.user
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             return ApprovalAttachment.objects.all().select_related('document', 'creator')
-        # 열람 권한이 있는 결재 문서의 첨부파일만 반환 (BOLA 취약점 차단)
+        # 열람 권한이 있는 결재 문서의 첨부파일만 반환 (BOLA 취약점 차단 및 본사 보안 격리)
         doc_view = ApprovalDocumentViewSet(request=self.request, action='list')
         accessible_docs = doc_view.get_queryset()
         return ApprovalAttachment.objects.filter(document__in=accessible_docs).select_related('document', 'creator')
+
+    def update(self, request, *args, **kwargs):
+        """결재 첨부파일 임의 수정/교체/문서이동 차단 (무결성 보호)"""
+        return Response({'detail': '결재 첨부파일은 수정할 수 없습니다. 삭제 후 재등록하세요.'}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def partial_update(self, request, *args, **kwargs):
+        """결재 첨부파일 임의 수정/교체/문서이동 차단 (무결성 보호)"""
+        return Response({'detail': '결재 첨부파일은 수정할 수 없습니다. 삭제 후 재등록하세요.'}, status=status.HTTP_405_METHOD_NOT_ALLOWED)
 
     def perform_create(self, serializer):
         document = serializer.validated_data.get('document')

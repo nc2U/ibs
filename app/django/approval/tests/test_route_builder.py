@@ -275,3 +275,55 @@ class ApprovalRouteBuilderTestCase(TestCase):
         ):
             self.assertEqual(extract_amount_from_content({key: '1,234,500원'}), 1234500.0)
         self.assertIsNone(extract_amount_from_content({}))
+
+    def test_high_amount_policy_rule_none_clears_lower_dept_level_and_skips_inactive_manager(self):
+        """고액 규칙(None, None)이 문서 유형 기본 전결 레벨을 해제해 대표이사까지 상신되고, 휴직 부서장은 건너뛰는지 검증"""
+        dept_clean_team = Department.objects.create(
+            company=self.company, name='신규사업팀', level=2, upper_depart=self.dept_division
+        )
+        assign_clean_drafter = StaffAssignment.objects.create(
+            staff=self.staff_drafter, company=self.company, department=dept_clean_team,
+            is_primary=False
+        )
+        user_inactive_tl = User.objects.create_user(username='leave_tl', email='leave_tl@example.com')
+        staff_inactive_tl = Staff.objects.create(
+            company=self.company, user=user_inactive_tl, name='휴직팀장',
+            position=self.pos_manager, id_number='820101-1234567', personal_phone='010-7777-1111',
+            date_join='2022-01-01', status='2'  # 휴직
+        )
+        dept_clean_team.manager = staff_inactive_tl
+        dept_clean_team.save()
+
+        user_head = User.objects.create_user(username='head_mgr', email='head_mgr@example.com')
+        staff_head = Staff.objects.create(
+            company=self.company, user=user_head, name='박본부장',
+            position=self.pos_manager, id_number='770101-1234567', personal_phone='010-7777-2222',
+            date_join='2021-01-01', status='1'
+        )
+        StaffAssignment.objects.create(
+            staff=staff_head, company=self.company, department=self.dept_division,
+            duty=self.duty_division_head, is_primary=True
+        )
+        self.dept_division.manager = staff_head
+        self.dept_division.save()
+
+        doc_type = DocumentType.objects.create(
+            category=self.category, name='전결해제테스트', code='EXP-ESC',
+            route_type=DocumentType.ROUTE_ORGANIZATION,
+            final_dept_level=1,  # 기본: 본부장 전결
+        )
+        ApprovalPolicyRule.objects.create(
+            doc_type=doc_type, name='5천만원 초과 대표이사 결재',
+            min_amount=50_000_000, max_amount=None,
+            final_approval_duty=None, final_dept_level=None, priority=1,
+        )
+
+        routes = build_dynamic_approval_route(
+            doc_type=doc_type,
+            drafter_user=self.user_drafter,
+            drafter_assignment=assign_clean_drafter,
+            content={'amount': 60_000_000},
+        )
+        approver_ids = [r['approver_ids'][0] for r in routes]
+        self.assertNotIn(user_inactive_tl.id, approver_ids)
+        self.assertEqual(approver_ids, [user_head.id, self.user_ceo.id])

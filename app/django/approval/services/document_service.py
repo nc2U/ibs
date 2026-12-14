@@ -8,8 +8,9 @@ View (ApprovalDocumentViewSet)의 submit/act 액션에서 호출되는 핵심 �
 """
 import logging
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
+from django.core.files.base import ContentFile
 from django.db import transaction
 from django.utils import timezone
 
@@ -174,14 +175,18 @@ def sync_leave_approval(document: ApprovalDocument):
     if end_date < start_date:
         end_date = start_date
 
-    # 3. 차감 일수 계산
+    # 3. 차감 일수 계산 (음수/NaN/비정상 과대값 방어)
     raw_days = content.get('days_count')
+    deduction_days = None
     if raw_days is not None and str(raw_days).strip() != '':
         try:
-            deduction_days = Decimal(str(raw_days))
-        except Exception:
-            deduction_days = Decimal('1.00')
-    else:
+            parsed_days = Decimal(str(raw_days))
+            if parsed_days.is_finite() and Decimal('0') <= parsed_days <= Decimal('365'):
+                deduction_days = parsed_days
+        except (InvalidOperation, ValueError, TypeError):
+            deduction_days = None
+
+    if deduction_days is None:
         if leave_type in ('half_am', 'half_pm'):
             deduction_days = Decimal('0.50')
         elif leave_type == 'quarter':
@@ -190,7 +195,7 @@ def sync_leave_approval(document: ApprovalDocument):
             deduction_days = Decimal('0.00')
         else:
             diff_days = (end_date - start_date).days + 1
-            deduction_days = Decimal(str(max(1, diff_days)))
+            deduction_days = Decimal(str(max(1, min(365, diff_days))))
 
     # 사규상 공가나 경조휴가는 명시적으로 0일 차감 보장 (일수 미지정 시)
     if leave_type in ('condolence', 'official') and (raw_days is None or str(raw_days).strip() == ''):
@@ -228,6 +233,20 @@ def cancel_leave_approval(document: ApprovalDocument) -> int:
     return updated_count
 
 
+def _copy_file_field_as_content(file_field, fallback_name: str) -> ContentFile | None:
+    """결재 원본 파일과 스토리지 경로를 공유하지 않도록 바이트 복사본(ContentFile) 생성"""
+    if not file_field or not getattr(file_field, 'name', None):
+        return None
+    try:
+        with file_field.open('rb') as fp:
+            data = fp.read()
+        target_name = fallback_name or file_field.name.split('/')[-1]
+        return ContentFile(data, name=target_name)
+    except Exception as e:
+        logger.warning('결재 파일 복사 실패 (%s): %s', getattr(file_field, 'name', ''), e)
+        return None
+
+
 def archive_to_docs(document: ApprovalDocument):
     """
     최종 승인된 ApprovalDocument의 doc_type에 target_doc_category가 지정되어 있을 경우
@@ -248,42 +267,34 @@ def archive_to_docs(document: ApprovalDocument):
     # 중복 아카이빙 방지: 이미 생성된 문서가 있는지 확인
     existing = Document.objects.filter(description__startswith=identifier).first()
     if existing:
-        # PDF 파일이 뒤늦게 생성되었으나 기존에 파일 등록이 안 된 경우 추가
+        # PDF 파일이 뒤늦게 생성되었으나 기존에 파일 등록이 안 된 경우 복사 저장으로 추가
         if document.pdf_file and document.pdf_file.name:
             if not existing.files.filter(description__contains="전자결재 최종 승인 문서").exists():
-                File.objects.create(
-                    docs=existing,
-                    file=document.pdf_file,
-                    file_name=f"{document.doc_number or document.title}.pdf",
-                    file_type="application/pdf",
-                    creator=document.drafter,
-                    description=f"전자결재 최종 승인 문서 ({document.doc_number})",
-                )
+                pdf_name = f"{document.doc_number or document.title}.pdf"
+                copied_pdf = _copy_file_field_as_content(document.pdf_file, pdf_name)
+                if copied_pdf:
+                    File.objects.create(
+                        docs=existing,
+                        file=copied_pdf,
+                        file_name=pdf_name,
+                        file_type="application/pdf",
+                        creator=document.drafter,
+                        description=f"전자결재 최종 승인 문서 ({document.doc_number})",
+                    )
         return existing
 
-    # 워크스페이스 결정
+    # 워크스페이스 결정 (타 회사 워크스페이스로 폴백 금지)
     workspace = document.workspace
     if not workspace:
-        company = None
-        if document.drafter_assignment and document.drafter_assignment.company:
-            company = document.drafter_assignment.company
-        else:
-            try:
-                drafter_staff = document.drafter.staff
-                if drafter_staff and drafter_staff.company:
-                    company = drafter_staff.company
-            except Exception:
-                pass
-
+        company = document.company
         if company:
             workspace = (
                 IssueProject.objects.filter(company=company, type='1').first() or
                 IssueProject.objects.filter(company=company).first()
             )
-        if not workspace:
-            workspace = IssueProject.objects.first()
 
     if not workspace:
+        logger.warning('결재 문서 자동 아카이빙 건너뜀: 소속 회사 워크스페이스 없음 (doc=%s)', document.pk)
         return None
 
     execution_date = document.completed_at.date() if document.completed_at else timezone.localdate()
@@ -318,28 +329,34 @@ def archive_to_docs(document: ApprovalDocument):
     if allowed_user_ids:
         doc_record.allowed_users.set(allowed_user_ids)
 
-    # 1. 승인된 PDF 파일 등록 (생성되어 있을 경우)
+    # 1. 승인된 PDF 파일 복사 등록 (생성되어 있을 경우)
     if document.pdf_file and document.pdf_file.name:
-        File.objects.create(
-            docs=doc_record,
-            file=document.pdf_file,
-            file_name=f"{document.doc_number or document.title}.pdf",
-            file_type="application/pdf",
-            creator=document.drafter,
-            description=f"전자결재 최종 승인 문서 ({document.doc_number})",
-        )
-
-    # 2. 첨부파일 등록
-    for att in document.attachments.all():
-        if att.file:
+        pdf_name = f"{document.doc_number or document.title}.pdf"
+        copied_pdf = _copy_file_field_as_content(document.pdf_file, pdf_name)
+        if copied_pdf:
             File.objects.create(
                 docs=doc_record,
-                file=att.file,
-                file_name=att.file_name or att.file.name.split('/')[-1],
-                file_type=att.file_type or '',
-                file_size=att.file_size,
-                creator=att.creator or document.drafter,
-                description="결재 첨부파일",
+                file=copied_pdf,
+                file_name=pdf_name,
+                file_type="application/pdf",
+                creator=document.drafter,
+                description=f"전자결재 최종 승인 문서 ({document.doc_number})",
             )
+
+    # 2. 첨부파일 복사 등록 (자료실 삭제 시 결재 원본 보호)
+    for att in document.attachments.all():
+        if att.file and att.file.name:
+            att_name = att.file_name or att.file.name.split('/')[-1]
+            copied_att = _copy_file_field_as_content(att.file, att_name)
+            if copied_att:
+                File.objects.create(
+                    docs=doc_record,
+                    file=copied_att,
+                    file_name=att_name,
+                    file_type=att.file_type or '',
+                    file_size=att.file_size,
+                    creator=att.creator or document.drafter,
+                    description="결재 첨부파일",
+                )
 
     return doc_record

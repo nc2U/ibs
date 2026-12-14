@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 from django.db.models import Q
 from company.models import StaffAssignment, Staff, Department
 from ..models import DocumentType
@@ -44,8 +45,8 @@ AMOUNT_CONTENT_KEYS = (
 )
 
 
-def extract_amount_from_content(content: dict | None) -> float | None:
-    """기안 문서 내용에서 금액 성격의 필드 값을 자동 추출"""
+def extract_amount_from_content(content: dict | None) -> Decimal | None:
+    """기안 문서 내용에서 금액 성격의 필드 값을 안전하게 Decimal로 추출 (NaN/Inf 차단)"""
     if not content or not isinstance(content, dict):
         return None
     for key in AMOUNT_CONTENT_KEYS:
@@ -53,8 +54,10 @@ def extract_amount_from_content(content: dict | None) -> float | None:
         if val is not None and val != '':
             try:
                 clean_val = str(val).replace(',', '').replace(' ', '').replace('원', '')
-                return float(clean_val)
-            except (ValueError, TypeError):
+                dec_val = Decimal(clean_val)
+                if dec_val.is_finite():
+                    return dec_val
+            except (InvalidOperation, ValueError, TypeError):
                 continue
     return None
 
@@ -67,19 +70,26 @@ def _get_department_manager(dept: Department, added_user_ids: set):
 
     added_user_ids: 이미 결재선에 추가된 사용자 ID 집합 (읽기 전용 참조 — 내부에서 갱신하지 않음)
     """
-    # 1. Department.manager 명시된 경우
-    if dept.manager and dept.manager.user and dept.manager.user.id not in added_user_ids:
+    # 1. Department.manager 명시된 경우 (재직 중이고 활성 계정인 경우만 결재선 포함)
+    if (
+        dept.manager
+        and dept.manager.status == '1'
+        and dept.manager.user
+        and dept.manager.user.is_active
+        and dept.manager.user.id not in added_user_ids
+    ):
         manager_staff = dept.manager
         # 해당 부서에서의 보직 또는 주보직에서 직책 추출
         dept_assignment = manager_staff.assignments.filter(department=dept).first()
         duty = dept_assignment.duty if dept_assignment and dept_assignment.duty else manager_staff.duty
         return manager_staff.user, duty
 
-    # 2. StaffAssignment에서 해당 부서의 '관리자' 직책 보유자 탐색 (재직 직원 한정, 팀원/MEMBER 제외)
+    # 2. StaffAssignment에서 해당 부서의 '관리자' 직책 보유자 탐색 (재직 직원 + 활성 계정 한정, 팀원/MEMBER 제외)
     dept_assignments = StaffAssignment.objects.filter(
         department=dept,
         duty__isnull=False,
         staff__status='1',
+        staff__user__is_active=True,
     ).exclude(
         Q(duty__code__iexact='MEMBER') | Q(duty__name__icontains='팀원')
     ).select_related('staff__user', 'duty')
@@ -103,11 +113,12 @@ def _get_company_ceos(company, added_user_ids: set):
     ceo_users = []
     seen_ids = set(added_user_ids)
 
-    # 1. StaffAssignment 기준
+    # 1. StaffAssignment 기준 (재직 + 활성 계정)
     ceo_assignments = StaffAssignment.objects.filter(
         Q(duty__code__iexact='CEO') | Q(duty__name__icontains='대표이사') | Q(duty__name__icontains='대표'),
         company=company,
         staff__status='1',
+        staff__user__is_active=True,
     ).select_related('staff__user')
 
     for a in ceo_assignments:
@@ -115,10 +126,11 @@ def _get_company_ceos(company, added_user_ids: set):
             ceo_users.append(a.staff.user)
             seen_ids.add(a.staff.user.id)
 
-    # 2. Executive 등기 임원 기준
+    # 2. Executive 등기 임원 기준 (재직 + 활성 계정)
     executives = company.executives.filter(
         represent_type__in=['sole', 'joint', 'each'],
         staff__status='1',
+        staff__user__is_active=True,
     ).select_related('staff__user')
 
     for ex in executives:
@@ -126,17 +138,20 @@ def _get_company_ceos(company, added_user_ids: set):
             ceo_users.append(ex.staff.user)
             seen_ids.add(ex.staff.user.id)
 
-    # 3. Company.ceo 이름 일치 기준 (fallback: StaffAssignment/Executive 로 탐색 실패 시에만 사용)
+    # 3. Company.ceo 이름 일치 기준 (공동대표 쉼표/세미콜론 분리 지원, fallback)
     if not ceo_users and company and company.ceo:
-        matched_staffs = Staff.objects.filter(
-            company=company,
-            name=company.ceo.strip(),
-            status='1',
-        ).select_related('user')
-        for s in matched_staffs:
-            if s.user and s.user.id not in seen_ids:
-                ceo_users.append(s.user)
-                seen_ids.add(s.user.id)
+        ceo_names = [n.strip() for n in company.ceo.replace(';', ',').split(',') if n.strip()]
+        if ceo_names:
+            matched_staffs = Staff.objects.filter(
+                company=company,
+                name__in=ceo_names,
+                status='1',
+                user__is_active=True,
+            ).select_related('user')
+            for s in matched_staffs:
+                if s.user and s.user.id not in seen_ids:
+                    ceo_users.append(s.user)
+                    seen_ids.add(s.user.id)
 
     return ceo_users
 
@@ -205,12 +220,10 @@ def resolve_effective_final_authority(doc_type: DocumentType, content: dict = No
     if amount is not None:
         for rule in doc_type.policy_rules.order_by('priority'):
             if rule.is_matched(amount):
-                # 금액 구간에 매칭되는 첫 번째 규칙(최고 우선순위)을 적용하고 탐색 종료
-                # 매칭 규칙이 일부 필드만 지정한 경우 나머지는 doc_type 기본값 유지
-                if rule.final_approval_duty:
-                    effective_final_duty = rule.final_approval_duty
-                if rule.final_dept_level:
-                    effective_final_level = rule.final_dept_level
+                # 금액 구간에 매칭되는 첫 번째 규칙(최고 우선순위)의 전결 기준을 그대로 채택
+                # (고액 규칙이 duty=None, level=None이면 기존 하한 전결 기준을 해제해 대표이사까지 상신)
+                effective_final_duty = rule.final_approval_duty
+                effective_final_level = rule.final_dept_level
                 break
 
     return effective_final_duty, effective_final_level
@@ -227,6 +240,10 @@ def check_drafter_auto_approval(
     기안자가 단독/각자 대표이사 또는 해당 문서(금액별 전결 정책 및 인장 포함)의 최종 전결권자 본인이어서
     상신 즉시 자동 최종 승인 대상인지 판별하고 (is_auto_approvable, role_label)을 반환합니다.
     """
+    # 고정 템플릿 방식(또는 인장에 고정 템플릿 연동)인 경우 자동 전결 생략
+    if (seal and getattr(seal, 'route_template', None)) or doc_type.route_type == DocumentType.ROUTE_TEMPLATE:
+        return False, ''
+
     from company.models import Company
     company = assignment.company if assignment else Company.objects.filter(is_default=True).first()
     ceo_users = _get_company_ceos(company, set()) if company else []
@@ -234,15 +251,23 @@ def check_drafter_auto_approval(
         drafter_user in ceo_users or any(u.id == drafter_user.id for u in ceo_users)
     )
     if not is_ceo and drafter_user:
-        if assignment and assignment.duty and (assignment.duty.code == 'CEO' or '대표' in assignment.duty.name):
+        if assignment and assignment.duty and (
+            (assignment.duty.code or '').upper() == 'CEO' or '대표이사' in assignment.duty.name
+        ):
             is_ceo = True
-        elif StaffAssignment.objects.filter(
-            Q(duty__code='CEO') | Q(duty__name__icontains='대표'),
-            staff__user=drafter_user
+        elif company and StaffAssignment.objects.filter(
+            Q(duty__code__iexact='CEO') | Q(duty__name__icontains='대표이사'),
+            company=company,
+            staff__user=drafter_user,
+            staff__status='1',
+            staff__user__is_active=True,
         ).exists():
             is_ceo = True
 
     if is_ceo:
+        # 공동대표 체제(다른 대표가 존재)라면 자동 승인 불가
+        if any(u.id != drafter_user.id for u in ceo_users):
+            return False, ''
         return True, '대표이사 승인'
 
     _drafter_staff = getattr(drafter_user, 'staff', None) if drafter_user else None

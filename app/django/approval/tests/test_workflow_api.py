@@ -250,7 +250,8 @@ class ApprovalWorkflowAPITestCase(APITestCase):
         )
 
         self.client.force_authenticate(user=self.user_drafter)
-        response = self.client.post(f'/api/v1/approval-document/{doc.id}/submit/')
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(f'/api/v1/approval-document/{doc.id}/submit/')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
         doc.refresh_from_db()
@@ -639,6 +640,7 @@ class ApprovalWorkflowAPITestCase(APITestCase):
         self.assertTrue(len(doc.doc_number) > 0)
         self.assertEqual(doc.steps.count(), 1)
         self.assertEqual(doc.steps.first().status, ApprovalStep.STATUS_APPROVED)
+        self.assertEqual(doc.steps.first().actions.filter(action=ApprovalAction.ACTION_APPROVED).count(), 1)
 
     def test_and_condition_delegation_approval_completes(self):
         """[T-AND] AND(전원 합의) 조건 결재 단계에서 대결자가 원결재자를 대신해 승인 시, 모든 필수 결재자의 승인이 완료되면 단계 및 문서가 정상 승인되는지 검증"""
@@ -918,6 +920,7 @@ class ApprovalWorkflowAPITestCase(APITestCase):
         self.assertIsNotNone(doc.doc_number)
         self.assertEqual(doc.steps.count(), 1)
         self.assertEqual(doc.steps.first().status, ApprovalStep.STATUS_APPROVED)
+        self.assertEqual(doc.steps.first().actions.filter(action=ApprovalAction.ACTION_APPROVED).count(), 1)
 
     def test_drafter_assignment_ownership_and_doc_type_restrictions(self):
         """기안 시 타인의 보직(drafter_assignment) 도용 차단 및 서식별 허용 부서(allowed_departments) 검증"""
@@ -1124,3 +1127,190 @@ class ApprovalWorkflowAPITestCase(APITestCase):
         self.assertEqual(res_i.status_code, status.HTTP_200_OK)
         inbound_internal.refresh_from_db()
         self.assertEqual(inbound_internal.status, 'in_progress')
+
+    # ─────────────────────────────────────────────────────────────
+    # 8. 정밀 점검 회귀 방지 테스트 (보안 격리 / 첨부파일 위변조 / PATCH 무결성)
+    # ─────────────────────────────────────────────────────────────
+    def test_attachment_update_blocked_method_not_allowed(self):
+        """결재 첨부파일 PATCH/PUT으로 승인 완료 문서의 첨부파일 교체·이동 차단 검증"""
+        doc = ApprovalDocument.objects.create(
+            doc_type=self.doc_type,
+            title='첨부 무결성 테스트',
+            drafter=self.user_drafter,
+            drafter_assignment=self.assign_drafter,
+            status=ApprovalDocument.STATUS_APPROVED,
+        )
+        att = ApprovalAttachment.objects.create(
+            document=doc,
+            file=SimpleUploadedFile('orig.pdf', b'original', content_type='application/pdf'),
+            creator=self.user_drafter,
+        )
+        self.client.force_authenticate(user=self.user_drafter)
+        res_patch = self.client.patch(
+            f'/api/v1/approval-attachment/{att.id}/',
+            {'file': SimpleUploadedFile('evil.pdf', b'evil', content_type='application/pdf')},
+            format='multipart',
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_multi_company_public_visibility_and_work_manager_isolated(self):
+        """3등급 전사공개 문서의 타 회사 격리 및 work_manager의 비공개/임시저장 열람 차단 검증"""
+        other_company = Company.objects.create(name='타회사(주)', tax_number='999-99-99999')
+        other_dept = Department.objects.create(company=other_company, name='타사팀', level=1)
+        other_user = User.objects.create_user(username='other_co_user', email='other_co@example.com', password='password123')
+        other_staff = Staff.objects.create(
+            company=other_company, user=other_user, name='타사직원',
+            id_number='900101-1234567', personal_phone='010-9999-8888', date_join='2024-01-01', status='1'
+        )
+        other_assign = StaffAssignment.objects.create(
+            staff=other_staff, company=other_company, department=other_dept, is_primary=True
+        )
+        other_public_doc = ApprovalDocument.objects.create(
+            doc_type=self.doc_type,
+            title='타회사 전사공개 문서',
+            drafter=other_user,
+            drafter_assignment=other_assign,
+            security_level=ApprovalDocument.SECURITY_PUBLIC,
+            status=ApprovalDocument.STATUS_APPROVED,
+        )
+
+        # 1. A회사 사용자는 B회사 전사공개 문서를 열람할 수 없어야 함
+        self.client.force_authenticate(user=self.user_drafter)
+        res_list = self.client.get('/api/v1/approval-document/')
+        doc_ids = [d['id'] for d in res_list.data.get('results', res_list.data)]
+        self.assertNotIn(other_public_doc.id, doc_ids)
+
+        # 2. work_manager라도 비참여 1등급 비공개/임시저장 결재 문서 및 첨부파일 열람 차단
+        work_mgr = User.objects.create_user(
+            username='work_mgr', email='wm@example.com', password='password123', work_manager=True
+        )
+        secret_doc = ApprovalDocument.objects.create(
+            doc_type=self.doc_type,
+            title='1급 기밀 결재',
+            drafter=self.user_drafter,
+            drafter_assignment=self.assign_drafter,
+            security_level=ApprovalDocument.SECURITY_SECRET,
+            status=ApprovalDocument.STATUS_PENDING,
+        )
+        self.client.force_authenticate(user=work_mgr)
+        res_wm = self.client.get(f'/api/v1/approval-document/{secret_doc.id}/')
+        self.assertEqual(res_wm.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_patch_preserves_content_and_rejects_invalid_json(self):
+        """PATCH 시 content 미전달이면 기존 JSON 유지, 잘못된 JSON 문자열 전달 시 500 대신 400 반환"""
+        doc = ApprovalDocument.objects.create(
+            doc_type=self.doc_type,
+            title='초기 제목',
+            content={'amount': 100000, 'reason': '기존 사유'},
+            drafter=self.user_drafter,
+            drafter_assignment=self.assign_drafter,
+            status=ApprovalDocument.STATUS_DRAFT,
+        )
+        self.client.force_authenticate(user=self.user_drafter)
+
+        res_ok = self.client.patch(f'/api/v1/approval-document/{doc.id}/', {'title': '변경 제목'}, format='json')
+        self.assertEqual(res_ok.status_code, status.HTTP_200_OK)
+        doc.refresh_from_db()
+        self.assertEqual(doc.title, '변경 제목')
+        self.assertEqual(doc.content, {'amount': 100000, 'reason': '기존 사유'})
+
+        res_bad = self.client.patch(f'/api/v1/approval-document/{doc.id}/', {'content': '{bad json'})
+        self.assertEqual(res_bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_delegation_patch_locks_delegator_and_validates_partial_dates(self):
+        """결재 위임 PATCH 시 delegator 변조 차단 및 부분 날짜 수정 시 역전 검증"""
+        today = timezone.localdate()
+        delegation = ApprovalDelegation.objects.create(
+            delegator=self.user_leader,
+            delegatee=self.user_delegate,
+            start_date=today,
+            end_date=today + timezone.timedelta(days=3),
+            is_active=True,
+        )
+        self.client.force_authenticate(user=self.user_leader)
+
+        # delegator_id 변경 시도 -> 무시되고 원 위임자 유지
+        res_patch = self.client.patch(f'/api/v1/approval-delegation/{delegation.id}/', {
+            'delegator_id': self.user_outsider.id,
+            'reason': '사유 수정',
+        }, format='json')
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+        delegation.refresh_from_db()
+        self.assertEqual(delegation.delegator_id, self.user_leader.id)
+
+        # end_date만 시작일보다 이전으로 수정 -> 400 차단
+        res_bad_date = self.client.patch(f'/api/v1/approval-delegation/{delegation.id}/', {
+            'end_date': str(today - timezone.timedelta(days=1)),
+        }, format='json')
+        self.assertEqual(res_bad_date.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_cross_company_letter_idor_blocked(self):
+        """타 회사 수신공문/발송공문 ID를 결재 문서에 연결 시 400 차단 검증"""
+        from docs.models import InboundLetter, OfficialLetter
+
+        other_company = Company.objects.create(name='타사공문(주)', tax_number='888-88-88888')
+        other_inbound = InboundLetter.objects.create(
+            company=other_company, document_number='EXT-99', sender_name='외부', title='타사 수신공문'
+        )
+        other_official = OfficialLetter.objects.create(
+            company=other_company, title='타사 발송공문',
+            recipient_name='수신처', content='공문 본문',
+            issue_date=timezone.localdate(), drafter_name='작성자', is_solo_approval=True
+        )
+
+        self.client.force_authenticate(user=self.user_drafter)
+        res_in = self.client.post('/api/v1/approval-document/', {
+            'doc_type': self.doc_type.id,
+            'title': '타사 수신공문 도용',
+            'related_inbound_letter': other_inbound.id,
+            'content': {},
+        }, format='json')
+        self.assertEqual(res_in.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_out = self.client.post('/api/v1/approval-document/', {
+            'doc_type': self.doc_type.id,
+            'title': '타사 발송공문 도용',
+            'content': {'official_letter_id': other_official.id},
+        }, format='json')
+        self.assertEqual(res_out.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_archive_to_docs_copies_files_safely(self):
+        """archive_to_docs 시 파일 바이트가 복사되어 자료실 파일 삭제 후에도 결재 원본 파일이 유지되는지 검증"""
+        from django.core.files.storage import default_storage
+        from docs.models import Category as DocsCategory
+        from work.models.project import IssueProject
+        from approval.services.document_service import archive_to_docs
+
+        workspace = IssueProject.objects.create(
+            company=self.company, type='1', name='본사WS복사', slug='hq-copy-ws', creator=self.user_ceo
+        )
+        target_cat = DocsCategory.objects.create(name='복사보관함', doc_type='1')
+        self.doc_type.target_doc_category = target_cat
+        self.doc_type.save(update_fields=['target_doc_category'])
+
+        doc = ApprovalDocument.objects.create(
+            doc_type=self.doc_type,
+            title='복사 아카이빙 검증',
+            drafter=self.user_drafter,
+            drafter_assignment=self.assign_drafter,
+            workspace=workspace,
+            status=ApprovalDocument.STATUS_APPROVED,
+            doc_number='BIZ-2026-9999',
+        )
+        att = ApprovalAttachment.objects.create(
+            document=doc,
+            file=SimpleUploadedFile('keep_me.pdf', b'keep original bytes', content_type='application/pdf'),
+            creator=self.user_drafter,
+        )
+        orig_path = att.file.name
+
+        archived_doc = archive_to_docs(doc)
+        archived_file = archived_doc.files.first()
+        self.assertIsNotNone(archived_file)
+        self.assertNotEqual(archived_file.file.name, orig_path)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            archived_file.delete()
+
+        self.assertTrue(default_storage.exists(orig_path))
+        doc.delete()

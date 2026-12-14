@@ -9,8 +9,8 @@ from _utils.push_service import send_push_notification
 logger = logging.getLogger(__name__)
 
 
-@shared_task
-def notify_approvers_task(document_pk, step_pk):
+@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+def notify_approvers_task(self, document_pk, step_pk):
     """결재 요청 알림: 다음 결재 단계 결재자(및 부재 시 활성 대결자)들에게 푸시 + 인앱 알림 발송"""
     from approval.models import ApprovalDocument, ApprovalStep, ApprovalDelegation
     try:
@@ -44,10 +44,11 @@ def notify_approvers_task(document_pk, step_pk):
         )
     except Exception as e:
         logger.error('notify_approvers_task failed (doc=%s, step=%s): %s', document_pk, step_pk, e)
+        raise self.retry(exc=e)
 
 
-@shared_task
-def notify_drafter_task(document_pk, action, comment=''):
+@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+def notify_drafter_task(self, document_pk, action, comment=''):
     """결재 완료/반려 알림: 기안자 및 참조자에게 결과 푸시 + 인앱 알림 발송"""
     from approval.models import ApprovalDocument
     try:
@@ -91,10 +92,11 @@ def notify_drafter_task(document_pk, action, comment=''):
                 )
     except Exception as e:
         logger.error('notify_drafter_task failed (doc=%s, action=%s): %s', document_pk, action, e)
+        raise self.retry(exc=e)
 
 
-@shared_task
-def notify_cancel_task(document_pk, approver_ids):
+@shared_task(bind=True, max_retries=3, default_retry_delay=10)
+def notify_cancel_task(self, document_pk, approver_ids):
     """결재 회수 알림: 1차 결재자들에게 기안 회수 푸시 + 인앱 알림 발송 및 이전 요청 알림 정리"""
     from approval.models import ApprovalDocument
     from accounts.models import Notification
@@ -128,6 +130,7 @@ def notify_cancel_task(document_pk, approver_ids):
         )
     except Exception as e:
         logger.error('notify_cancel_task failed (doc=%s): %s', document_pk, e)
+        raise self.retry(exc=e)
 
 
 def render_and_save_approval_pdf(document_pk):

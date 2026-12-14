@@ -84,7 +84,10 @@ class ApprovalDocumentAdmin(ImportExportMixin, admin.ModelAdmin):
                     'submitted_at', 'completed_at')
 
     def get_queryset(self, request):
-        return super().get_queryset(request).select_related('doc_type', 'drafter', 'drafter_assignment__department')
+        qs = super().get_queryset(request).select_related('doc_type', 'drafter', 'drafter_assignment__department')
+        if request.user.is_superuser:
+            return qs
+        return qs.exclude(security_level=ApprovalDocument.SECURITY_SECRET)
     list_filter = ('status', 'doc_type', 'created_at')
     search_fields = ('title', 'drafter__username', 'doc_number')
     readonly_fields = ('doc_number', 'content_hash', 'created_at', 'updated_at', 'submitted_at', 'completed_at')
@@ -138,7 +141,10 @@ class ApprovalDelegationAdmin(ImportExportMixin, admin.ModelAdmin):
 class ApprovalAttachmentAdmin(ImportExportMixin, admin.ModelAdmin):
 
     def get_queryset(self, request):
-        return super().get_queryset(request).select_related('document', 'creator')
+        qs = super().get_queryset(request).select_related('document', 'creator')
+        if request.user.is_superuser:
+            return qs
+        return qs.exclude(document__security_level=ApprovalDocument.SECURITY_SECRET)
     list_display = ('id', 'document', 'file_name', 'file_type', 'file_size', 'creator', 'created_at')
     list_filter = ('created_at',)
     search_fields = ('file_name', 'document__title', 'document__doc_number')

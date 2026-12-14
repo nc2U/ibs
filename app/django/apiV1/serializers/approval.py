@@ -10,6 +10,8 @@ from company.models import StaffAssignment
 import json
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
+MAX_APPROVAL_FILE_SIZE = 50 * 1024 * 1024  # 50MB
 
 
 @extend_schema_serializer(component_name='ApprovalSimpleUser')
@@ -61,8 +63,8 @@ class ApprovalDelegationSerializer(serializers.ModelSerializer):
     is_valid_now = serializers.BooleanField(source='is_currently_valid', read_only=True)
 
     def validate(self, attrs):
-        start_date = attrs.get('start_date')
-        end_date = attrs.get('end_date')
+        start_date = attrs.get('start_date', self.instance.start_date if self.instance else None)
+        end_date = attrs.get('end_date', self.instance.end_date if self.instance else None)
         if start_date and end_date and start_date > end_date:
             raise serializers.ValidationError({'end_date': '위임 종료일은 시작일 이후여야 합니다.'})
 
@@ -150,6 +152,11 @@ class ApprovalAttachmentSerializer(serializers.ModelSerializer):
             request = self.context.get('request')
             return request.build_absolute_uri(obj.file.url) if request else obj.file.url
         return None
+
+    def validate_file(self, value):
+        if value and getattr(value, 'size', 0) > MAX_APPROVAL_FILE_SIZE:
+            raise serializers.ValidationError('첨부파일 크기는 최대 50MB를 초과할 수 없습니다.')
+        return value
 
     class Meta:
         model = ApprovalAttachment
@@ -294,24 +301,27 @@ class ApprovalDocumentSerializer(serializers.ModelSerializer):
         else:
             mutable_data = data.copy() if hasattr(data, 'copy') else dict(data)
 
-        content_val = mutable_data.get('content')
-        if content_val is not None:
+        if 'content' in mutable_data:
+            content_val = mutable_data.get('content')
             if isinstance(content_val, (list, tuple)):
                 content_val = content_val[0] if content_val else '{}'
-            if isinstance(content_val, str):
+            if content_val is None:
+                mutable_data['content'] = {}
+            elif isinstance(content_val, str):
                 content_val = content_val.strip()
                 if not content_val:
                     mutable_data['content'] = {}
                 else:
                     try:
-                        mutable_data['content'] = json.loads(content_val)
+                        parsed_content = json.loads(content_val)
                     except Exception as e:
                         logger.warning(f'Failed to parse approval content JSON: {e}, val={content_val[:100]}')
-                        mutable_data['content'] = {}
+                        raise serializers.ValidationError({'content': '결재 내용(JSON) 형식이 올바르지 않습니다.'})
+                    if not isinstance(parsed_content, dict):
+                        raise serializers.ValidationError({'content': '결재 내용(JSON)은 객체 형식이어야 합니다.'})
+                    mutable_data['content'] = parsed_content
             elif isinstance(content_val, dict):
                 mutable_data['content'] = content_val
-        else:
-            mutable_data['content'] = {}
 
         # observer_ids가 문자열/JSON 또는 multipart-formdata로 넘어온 경우 처리
         observer_val = mutable_data.get('observer_ids')
@@ -369,7 +379,7 @@ class ApprovalDocumentSerializer(serializers.ModelSerializer):
                     )
 
             if doc_type:
-                if not self.instance and not doc_type.is_active:
+                if not doc_type.is_active and (not self.instance or self.instance.doc_type_id != doc_type.id):
                     raise serializers.ValidationError(
                         {'doc_type': '비활성화된 결재 서식은 기안할 수 없습니다.'}
                     )
@@ -396,6 +406,49 @@ class ApprovalDocumentSerializer(serializers.ModelSerializer):
                         raise serializers.ValidationError(
                             {'doc_type': '현재 직급에서 기안할 수 없는 결재 서식입니다.'}
                         )
+
+            # 첨부파일 크기 제한 검증 (대표 첨부 + 다중 첨부)
+            attachment_file = attrs.get('attachment')
+            if attachment_file and getattr(attachment_file, 'size', 0) > MAX_APPROVAL_FILE_SIZE:
+                raise serializers.ValidationError({'attachment': '첨부파일 크기는 최대 50MB를 초과할 수 없습니다.'})
+            if request and request.FILES:
+                extra_files = request.FILES.getlist('files') or request.FILES.getlist('attachments')
+                for f in extra_files:
+                    if getattr(f, 'size', 0) > MAX_APPROVAL_FILE_SIZE:
+                        raise serializers.ValidationError({'files': '첨부파일 크기는 최대 50MB를 초과할 수 없습니다.'})
+
+            # 연동 공문(수신공문/발송공문) 회사 일치 및 타 문서 중복 연결 방지 (IDOR 차단)
+            drafter_company_id = (
+                assignment.company_id if assignment and assignment.company_id
+                else getattr(getattr(user, 'staff', None), 'company_id', None)
+            )
+            current_doc_id = self.instance.pk if self.instance else None
+
+            inbound = attrs.get('related_inbound_letter')
+            if inbound:
+                if not user.is_superuser and drafter_company_id and inbound.company_id != drafter_company_id:
+                    raise serializers.ValidationError(
+                        {'related_inbound_letter': '타 회사의 수신공문을 결재 문서에 연결할 수 없습니다.'}
+                    )
+                if inbound.approval_document_id and inbound.approval_document_id != current_doc_id:
+                    raise serializers.ValidationError(
+                        {'related_inbound_letter': '이미 다른 결재 문서에 연결된 수신공문입니다.'}
+                    )
+
+            content_data = attrs.get('content')
+            if isinstance(content_data, dict) and content_data.get('official_letter_id') not in (None, ''):
+                try:
+                    ol_id = int(content_data.get('official_letter_id'))
+                except (ValueError, TypeError):
+                    raise serializers.ValidationError({'content': '잘못된 연동 공문 ID 형식입니다.'})
+                from docs.models import OfficialLetter
+                ol = OfficialLetter.objects.filter(pk=ol_id).first()
+                if not ol:
+                    raise serializers.ValidationError({'content': '연결하려는 공문을 찾을 수 없습니다.'})
+                if not user.is_superuser and drafter_company_id and ol.company_id != drafter_company_id:
+                    raise serializers.ValidationError({'content': '타 회사의 공문을 결재 문서에 연결할 수 없습니다.'})
+                if ol.approval_document_id and ol.approval_document_id != current_doc_id:
+                    raise serializers.ValidationError({'content': '이미 다른 결재 문서에 연결된 공문입니다.'})
         return attrs
 
     def create(self, validated_data):
