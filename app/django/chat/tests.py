@@ -4,7 +4,7 @@ from rest_framework import status
 from rest_framework.test import APITestCase, APITransactionTestCase
 
 from company.models import Company
-from chat.models import ChatRoom
+from chat.models import ChatRoom, ChatRoomMember
 from work.models.project import IssueProject, Member
 
 User = get_user_model()
@@ -626,3 +626,122 @@ class ChatWebSocketAPITests(APITransactionTestCase):
         consumer = ChatConsumer()
         clamped_id = async_to_sync(consumer.update_last_read)(dm_room.id, self.user2, 999999999)
         self.assertEqual(clamped_id, msg.id)
+
+    def test_websocket_raw_token_subprotocol_not_echoed(self):
+        """Sec-WebSocket-Protocol에 raw JWT만 전달된 경우 selected_subprotocol로 에코하지 않음"""
+        from asgiref.sync import async_to_sync
+        from rest_framework_simplejwt.tokens import RefreshToken
+        from chat.middleware import JWTAuthMiddleware
+
+        access_token = str(RefreshToken.for_user(self.user1).access_token)
+        scope = {
+            'type': 'websocket',
+            'query_string': b'',
+            'headers': [(b'sec-websocket-protocol', access_token.encode('utf-8'))],
+        }
+
+        async def dummy_app(s, receive, send):
+            return s.get('user')
+
+        user = async_to_sync(JWTAuthMiddleware(dummy_app))(scope, None, None)
+        self.assertEqual(user, self.user1)
+        self.assertIsNone(scope.get('selected_subprotocol'))
+
+    def test_locked_project_channel_websocket_blocked_for_superuser(self):
+        """잠금보관('9') 워크스페이스 공용 채널은 슈퍼유저도 웹소켓 접속 불가"""
+        from asgiref.sync import async_to_sync
+        from company.models import Company
+        from work.models import IssueProject
+        from chat.models import ChatRoom
+        from chat.consumers import ChatConsumer
+
+        company = Company.objects.create(name='WS잠금테스트', tax_number='333-33-33333', ceo='대표', org_number='333333-3333333')
+        superuser = User.objects.create_superuser(username='ws_su_lock', email='ws_su_lock@example.com', password='password123')
+        locked_project = IssueProject.objects.create(
+            company=company, name='잠금WS2', slug='locked-ws-2', creator=superuser, chat_channel_enabled=True, status='9'
+        )
+        locked_room = ChatRoom.objects.create(
+            project=locked_project, room_type='channel', title='잠금채널', created_by=superuser
+        )
+        consumer = ChatConsumer()
+        self.assertFalse(async_to_sync(consumer.check_room_access)(locked_room.id, superuser))
+
+
+class ChatHardeningTests(APITestCase):
+    """정밀 점검 패치 검증 테스트 (DM 중복/숨김복구, 잠금 워크스페이스 채널, created_by 보호 등)"""
+
+    def setUp(self):
+        from company.models import Company
+        from work.models import IssueProject, Member, Role
+
+        self.company = Company.objects.create(name='테스트컴퍼니2', tax_number='222-22-22222', ceo='대표', org_number='222222-2222222')
+        self.user1 = User.objects.create_user(username='hard_u1', email='hard_u1@example.com', password='password123')
+        self.user2 = User.objects.create_user(username='hard_u2', email='hard_u2@example.com', password='password123')
+        self.sys_user = User.objects.create_user(username='bot_sys', email='bot@example.com', password='password123', is_system=True)
+        self.superuser = User.objects.create_superuser(username='hard_su', email='hard_su@example.com', password='password123')
+
+        self.project = IssueProject.objects.create(
+            company=self.company, name='활성WS', slug='active-ws', creator=self.user1, chat_channel_enabled=True, status='1'
+        )
+        self.locked_project = IssueProject.objects.create(
+            company=self.company, name='잠금WS', slug='locked-ws', creator=self.user1, chat_channel_enabled=True, status='9'
+        )
+        role = Role.objects.create(name='일반', creator=self.user1)
+        m1 = Member.objects.create(user=self.user1, project=self.project)
+        m1.roles.add(role)
+
+    def test_get_or_create_dm_idempotent_and_restores_hidden(self):
+        self.client.force_authenticate(user=self.user1)
+
+        res1 = self.client.post('/api/v1/chat-room/get-or-create-dm/', {'target_user_id': self.user2.pk}, format='json')
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+        room_id = res1.data['id']
+
+        # 나가기(숨김) 처리 후 재호출 시 동일 방 반환 및 숨김 해제
+        self.client.post(f'/api/v1/chat-room/{room_id}/leave/')
+        res2 = self.client.post('/api/v1/chat-room/get-or-create-dm/', {'target_user_id': self.user2.pk}, format='json')
+        self.assertEqual(res2.status_code, status.HTTP_200_OK)
+        self.assertEqual(res2.data['id'], room_id)
+
+        mem = ChatRoomMember.objects.get(room_id=room_id, user=self.user1)
+        self.assertFalse(mem.is_hidden)
+
+        # 시스템 계정은 DM 개설 불가
+        res_sys = self.client.post('/api/v1/chat-room/get-or-create-dm/', {'target_user_id': self.sys_user.pk}, format='json')
+        self.assertEqual(res_sys.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_channel_create_duplicate_and_locked_project_blocked(self):
+        self.client.force_authenticate(user=self.user1)
+
+        res1 = self.client.post('/api/v1/chat-room/', {
+            'room_type': 'channel', 'project': self.project.pk, 'title': '활성채널'
+        }, format='json')
+        self.assertEqual(res1.status_code, status.HTTP_201_CREATED)
+
+        # 중복 채널 생성 시 500 IntegrityError 대신 400 반환
+        res_dup = self.client.post('/api/v1/chat-room/', {
+            'room_type': 'channel', 'project': self.project.pk, 'title': '중복채널'
+        }, format='json')
+        self.assertEqual(res_dup.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 잠금보관('9') 워크스페이스 채널은 슈퍼유저도 REST 전송 불가
+        locked_room = ChatRoom.objects.create(
+            project=self.locked_project, room_type='channel', title='잠금채널', created_by=self.superuser
+        )
+        self.client.force_authenticate(user=self.superuser)
+        res_msg = self.client.post('/api/v1/chat-message/', {'room': locked_room.pk, 'content': '차단되어야 함'}, format='json')
+        self.assertEqual(res_msg.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_patch_room_cannot_change_created_by(self):
+        group_room = ChatRoom.objects.create(room_type='group', title='원래방', created_by=self.user1)
+        ChatRoomMember.objects.create(room=group_room, user=self.user1, is_admin=True)
+
+        self.client.force_authenticate(user=self.user1)
+        res = self.client.patch(f'/api/v1/chat-room/{group_room.pk}/', {
+            'title': '수정된방',
+            'created_by': self.user2.pk,
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        group_room.refresh_from_db()
+        self.assertEqual(group_room.title, '수정된방')
+        self.assertEqual(group_room.created_by_id, self.user1.pk)

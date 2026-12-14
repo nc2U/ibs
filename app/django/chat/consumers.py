@@ -5,6 +5,12 @@ from django.contrib.auth.models import AnonymousUser
 from django.db import transaction
 
 from chat.models import ChatRoom, ChatRoomMember, ChatMessage
+from chat.services import (
+    has_room_access,
+    build_reply_to_detail,
+    calculate_initial_unread_count,
+    build_chat_message_payload,
+)
 
 
 class ChatConsumer(AsyncWebsocketConsumer):
@@ -192,24 +198,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
     # ── Database Sync Helpers ─────────────────────────────────────────
 
     def _has_room_access_sync(self, room, user):
-        if not room or not user or not user.is_authenticated:
-            return False
-
-        if room.room_type == 'channel':
-            # 워크스페이스 공용 채널: 공용 채널이 활성화된 상태에서 슈퍼유저이거나 소속 워크스페이스 멤버인 경우 허용
-            if not room.project or not room.project.chat_channel_enabled:
-                return False
-            if user.is_superuser:
-                return True
-            my_pjt_ids = list(user.member_project_ids()) if hasattr(user, 'member_project_ids') else []
-            return room.project_id in my_pjt_ids
-
-        if room.room_type == 'self':
-            return room.created_by_id == user.pk or room.members.filter(pk=user.pk).exists()
-
-        # 사생활 격리 원칙: direct(1:1 DM), group(비공개 그룹방)은
-        # 슈퍼유저라도 실제 참여 멤버(members)가 아니면 웹소켓 접속 불가
-        return room.members.filter(pk=user.pk).exists()
+        return has_room_access(room, user)
 
     @database_sync_to_async
     def check_room_access(self, room_id, user):
@@ -233,13 +222,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
         if reply_to_id:
             try:
                 target = ChatMessage.objects.select_related('sender__profile').get(pk=int(reply_to_id), room_id=room_id)
-                target_sender_name = target.sender.profile.name if (target.sender and hasattr(target.sender, 'profile') and target.sender.profile.name) else (target.sender.username if target.sender else '알 수 없음')
-                reply_to_detail = {
-                    'id': target.id,
-                    'sender_name': target_sender_name,
-                    'content': '삭제된 메시지입니다.' if target.is_deleted else (target.content[:60] if target.content else (f"[파일] {target.file_name}" if target.file_name else '[첨부]')),
-                    'message_type': target.message_type,
-                }
+                reply_to_detail = build_reply_to_detail(target, int(room_id))
                 valid_reply_to_id = target.id
             except (ChatMessage.DoesNotExist, ValueError, TypeError):
                 pass
@@ -265,48 +248,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
         # 모든 참여 멤버의 숨김(is_hidden) 상태 자동 해제 (새 메시지 도착 시 목록 복원)
         room.memberships.filter(is_hidden=True).update(is_hidden=False)
 
-        # sender 프로필 정보 (이름, 이미지)
-        sender_avatar = None  # 예외 발생 시 NameError 방지 — try 블록 밖에서 기본값 선언
-        try:
-            profile = user.profile
-            sender_name = profile.name or user.username
-            sender_avatar = profile.image.url if profile.image else None
-        except Exception:
-            sender_name = user.username
-        # 새 메시지 생성 직후의 안 읽은 인원수 (발신자 본인 제외)
-        if room.room_type == 'self':
-            unread_cnt = 0
-        elif room.room_type == 'direct':
-            unread_cnt = max(0, room.memberships.exclude(user=user).count())
-        elif room.room_type == 'channel' and room.project:
-            all_mems = room.project.all_members()
-            unread_cnt = len({m['user']['pk'] for m in all_mems if m['user']['pk'] != user.pk})
-        else:
-            unread_cnt = max(0, room.memberships.exclude(user=user).count())
-
-        return {
-            'id': msg.id,
-            'room_id': room.id,
-            'sender': {
-                'pk': user.pk,
-                'username': user.username,
-                'name': sender_name,
-                'avatar': sender_avatar,
-            },
-            'message_type': msg.message_type,
-            'content': msg.content,
-            'file': msg.file.url if msg.file else None,
-            'file_name': msg.file_name,
-            'file_size': msg.file_size,
-            'ref_id': msg.ref_id,
-            'ref_title': msg.ref_title,
-            'ref_sub': msg.ref_sub,
-            'reply_to': msg.reply_to_id,
-            'reply_to_detail': reply_to_detail,
-            'is_deleted': False,
-            'unread_count': unread_cnt,
-            'created': msg.created.isoformat(),
-        }
+        unread_cnt = calculate_initial_unread_count(room, user.pk)
+        return build_chat_message_payload(msg, unread_cnt, reply_to_detail=reply_to_detail)
 
     @database_sync_to_async
     def update_last_read(self, room_id, user, last_message_id):

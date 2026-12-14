@@ -40,7 +40,9 @@ class JWTAuthMiddleware(BaseMiddleware):
             elif b'sec-websocket-protocol' in headers:
                 protocols = [p.strip() for p in headers[b'sec-websocket-protocol'].decode('utf-8').split(',') if p.strip()]
                 if protocols:
-                    selected_subprotocol = protocols[0]
+                    # 프로토콜 식별자('bearer', 'jwt', 'chat', 'token')만 handshake 응답에 에코하여 토큰 노출 방지
+                    if protocols[0].lower() in ('bearer', 'jwt', 'chat', 'token'):
+                        selected_subprotocol = protocols[0]
                     # ['Bearer', '<jwt>'] 또는 ['<jwt>'] 형태 모두 지원
                     for candidate in reversed(protocols):
                         if candidate.lower() not in ('bearer', 'jwt', 'chat', 'token'):

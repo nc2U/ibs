@@ -2,6 +2,7 @@ from rest_framework import serializers
 from accounts.models import User
 from apiV1.serializers.accounts import SimpleUserSerializer
 from chat.models import ChatRoom, ChatRoomMember, ChatMessage
+from chat.services import build_reply_to_detail
 
 
 class ChatRoomMemberSerializer(serializers.ModelSerializer):
@@ -46,22 +47,7 @@ class ChatMessageSerializer(serializers.ModelSerializer):
         return attrs
 
     def get_reply_to_detail(self, obj):
-        if not obj.reply_to or obj.reply_to.room_id != obj.room_id:
-            return None
-        target = obj.reply_to
-        if target.is_deleted:
-            return {
-                'id': target.id,
-                'sender_name': target.sender.profile.name if (target.sender and hasattr(target.sender, 'profile') and target.sender.profile.name) else (target.sender.username if target.sender else '알 수 없음'),
-                'content': '삭제된 메시지입니다.',
-                'message_type': target.message_type,
-            }
-        return {
-            'id': target.id,
-            'sender_name': target.sender.profile.name if (target.sender and hasattr(target.sender, 'profile') and target.sender.profile.name) else (target.sender.username if target.sender else '알 수 없음'),
-            'content': target.content[:60] if target.content else (f"[파일] {target.file_name}" if target.file_name else '[첨부]'),
-            'message_type': target.message_type,
-        }
+        return build_reply_to_detail(obj.reply_to, obj.room_id)
 
     def get_unread_count(self, obj):
         room = obj.room
@@ -132,6 +118,7 @@ class ChatRoomListSerializer(serializers.ModelSerializer):
             'created_by', 'created', 'updated', 'member_count', 'members',
             'last_message', 'unread_count', 'is_pinned', 'is_muted'
         )
+        read_only_fields = ('created_by', 'created', 'updated')
 
     def to_representation(self, instance):
         """
@@ -164,7 +151,7 @@ class ChatRoomListSerializer(serializers.ModelSerializer):
             if prefetched is not None:
                 msg = prefetched[0] if prefetched else None
             else:
-                msg = obj.messages.order_by('-created').first()
+                msg = obj.messages.order_by('-id').first()
 
         if not msg:
             return None
@@ -194,13 +181,21 @@ class ChatRoomListSerializer(serializers.ModelSerializer):
         last_read_id = membership.last_read_message_id if membership else 0
         return obj.messages.filter(id__gt=last_read_id, is_deleted=False).exclude(sender=request.user).count()
 
+    def _get_project_all_members(self, obj):
+        all_mems = getattr(obj, '_cached_all_members', None)
+        if all_mems is None:
+            project_members_map = self.context.get('project_members_map') if isinstance(self.context, dict) else None
+            if project_members_map is not None and obj.project_id in project_members_map:
+                all_mems = project_members_map[obj.project_id]
+            else:
+                all_mems = obj.project.all_members()
+            obj._cached_all_members = all_mems
+        return all_mems
+
     def get_members(self, obj):
         if obj.room_type == 'channel' and obj.project:
             # 워크스페이스 공용 채널인 경우 워크스페이스 구성원 자동 연동
-            all_mems = getattr(obj, '_cached_all_members', None)
-            if all_mems is None:
-                all_mems = obj.project.all_members()
-                obj._cached_all_members = all_mems
+            all_mems = self._get_project_all_members(obj)
             return [m['user'] for m in all_mems]
         # prefetch_related('memberships__user__profile') 캐시 활용 (추가 N+1 쿼리 없음)
         users = [m.user for m in obj.memberships.all()]
@@ -208,10 +203,7 @@ class ChatRoomListSerializer(serializers.ModelSerializer):
 
     def get_member_count(self, obj):
         if obj.room_type == 'channel' and obj.project:
-            all_mems = getattr(obj, '_cached_all_members', None)
-            if all_mems is None:
-                all_mems = obj.project.all_members()
-                obj._cached_all_members = all_mems
+            all_mems = self._get_project_all_members(obj)
             return len(all_mems)
         # prefetch_related('memberships') 캐시 길이 활용 (추가 COUNT 쿼리 없음)
         return len(obj.memberships.all())

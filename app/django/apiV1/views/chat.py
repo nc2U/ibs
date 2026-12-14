@@ -1,8 +1,9 @@
 from datetime import timedelta
+from functools import reduce
+import operator
 from django.utils import timezone
 from django.db import transaction
-from django.db.models import Q, Prefetch, Subquery, OuterRef, Count, Case, When, IntegerField, Sum
-from django.db.models.functions import Coalesce
+from django.db.models import Q, Prefetch, Subquery, OuterRef, Count
 from rest_framework import viewsets, permissions, status, exceptions
 from rest_framework.decorators import action
 from rest_framework.response import Response
@@ -15,6 +16,11 @@ from apiV1.serializers.chat import (
     ChatMessageSerializer,
 )
 from chat.models import ChatRoom, ChatRoomMember, ChatMessage
+from chat.services import (
+    has_room_access,
+    calculate_initial_unread_count,
+    build_chat_message_payload,
+)
 from work.models import IssueProject
 from work.models.project import Member
 
@@ -85,19 +91,19 @@ class ChatRoomViewSet(viewsets.ModelViewSet):
         # 내가 실제로 멤버(직접 소속 및 상속 소속)로 참여 중인 워크스페이스 ID 목록
         my_project_ids = list(user.member_project_ids()) if hasattr(user, 'member_project_ids') else []
 
-        # 슈퍼유저도 1:1 DM 및 그룹방은 본인이 참여한 방만 조회되어야 하며(사생활 격리), 공용 채널만 전체 열람 가능
+        # 슈퍼유저도 1:1 DM 및 그룹방은 본인이 참여한 방만 조회되어야 하며(사생활 격리), 활성('1') 공용 채널만 전체 열람 가능
         if user.is_superuser:
             qs = ChatRoom.objects.filter(
-                (Q(members=user) & ~Q(memberships__user=user, memberships__is_hidden=True)) |
-                Q(room_type='channel', project__chat_channel_enabled=True)
+                Q(memberships__user=user, memberships__is_hidden=False) |
+                Q(room_type='channel', project__status='1', project__chat_channel_enabled=True)
             ).distinct()
             return self._base_queryset_with_prefetch(qs)
 
         # 1) 내가 멤버로 속해 있고 숨김 처리하지 않은 방 (1:1 DM, 그룹방)
-        # 2) 또는 내가 멤버로 소속되어 있고 공용 채널이 켜진 워크스페이스 채널
+        # 2) 또는 내가 멤버로 소속되어 있고 공용 채널이 켜진 활성('1') 워크스페이스 채널
         qs = ChatRoom.objects.filter(
-            (Q(members=user) & ~Q(memberships__user=user, memberships__is_hidden=True)) |
-            Q(room_type='channel', project_id__in=my_project_ids, project__chat_channel_enabled=True)
+            Q(memberships__user=user, memberships__is_hidden=False) |
+            Q(room_type='channel', project_id__in=my_project_ids, project__status='1', project__chat_channel_enabled=True)
         ).distinct()
         return self._base_queryset_with_prefetch(qs)
 
@@ -116,10 +122,19 @@ class ChatRoomViewSet(viewsets.ModelViewSet):
         if room_type == 'channel':
             if not project:
                 raise exceptions.ValidationError({'project': '워크스페이스 공용 채널은 소속 워크스페이스가 필요합니다.'})
+            if project.status != '1':
+                raise exceptions.ValidationError({'project': '사용중인 워크스페이스에만 공용 채널을 개설할 수 있습니다.'})
+            if not project.chat_channel_enabled:
+                raise exceptions.ValidationError({'project': '메신저 공용 채널이 비활성화된 워크스페이스입니다.'})
             if not user.is_superuser and project.pk not in my_project_ids:
                 raise exceptions.PermissionDenied('소속되지 않은 워크스페이스의 공용 채널을 생성할 수 없습니다.')
-        elif project and not user.is_superuser and project.pk not in my_project_ids:
-            raise exceptions.PermissionDenied('소속되지 않은 워크스페이스에 대화방을 생성할 수 없습니다.')
+            if ChatRoom.objects.filter(project=project, room_type='channel').exists():
+                raise exceptions.ValidationError({'project': '해당 워크스페이스의 공용 채널이 이미 존재합니다.'})
+        elif project:
+            if project.status != '1':
+                raise exceptions.ValidationError({'project': '사용중인 워크스페이스에만 대화방을 개설할 수 있습니다.'})
+            if not user.is_superuser and project.pk not in my_project_ids:
+                raise exceptions.PermissionDenied('소속되지 않은 워크스페이스에 대화방을 생성할 수 없습니다.')
 
         room = serializer.save(created_by=user)
         # 생성자 자동 멤버십 및 방장 등록
@@ -183,24 +198,20 @@ class ChatRoomViewSet(viewsets.ModelViewSet):
 
         unread_counts = {}
         latest_messages = {}
+        project_members_map = {}
 
         if room_ids:
-            # 방별 미읽음 메시지 수 — 단일 집계 (소프트 삭제된 메시지 제외)
-            whens = [
-                When(room_id=rid, id__gt=my_reads.get(rid, 0), then=1)
-                for rid in room_ids
-            ]
+            # 방별 미읽음 메시지 수 — (room_id, id > last_read) 조건으로 인덱스 스캔 활용
+            unread_cond = reduce(
+                operator.or_,
+                [Q(room_id=rid, id__gt=my_reads.get(rid, 0)) for rid in room_ids]
+            )
             rows = (
                 ChatMessage.objects
-                .filter(room_id__in=room_ids, is_deleted=False)
+                .filter(unread_cond, is_deleted=False)
                 .exclude(sender=request.user)
                 .values('room_id')
-                .annotate(
-                    unread=Coalesce(
-                        Sum(Case(*whens, default=0, output_field=IntegerField())),
-                        0,
-                    )
-                )
+                .annotate(unread=Count('id'))
             )
             unread_counts = {row['room_id']: row['unread'] for row in rows}
 
@@ -219,12 +230,18 @@ class ChatRoomViewSet(viewsets.ModelViewSet):
                     for msg in ChatMessage.objects.filter(id__in=latest_msg_ids).select_related('sender', 'sender__profile')
                 }
 
+            # 공용 채널 워크스페이스 멤버 사전 캐싱 (방별 반복 all_members 호출 방지)
+            for room_obj in qs:
+                if room_obj.room_type == 'channel' and room_obj.project and room_obj.project_id not in project_members_map:
+                    project_members_map[room_obj.project_id] = room_obj.project.all_members()
+
         serializer = self.get_serializer(
             qs, many=True,
             context={
                 **self.get_serializer_context(),
                 'unread_counts': unread_counts,
                 'latest_messages': latest_messages,
+                'project_members_map': project_members_map,
             },
         )
         return Response(serializer.data)
@@ -288,8 +305,8 @@ class ChatRoomViewSet(viewsets.ModelViewSet):
         user_ids = sorted([request.user.pk, target_user.pk])
         list(User.objects.select_for_update().filter(pk__in=user_ids).order_by('id'))
 
-        # 정확히 나와 대상자 2명만 존재하는 1:1 DM 검색
-        existing_rooms = ChatRoom.objects.annotate(member_cnt=Count('members')).filter(
+        # 정확히 나와 대상자 2명만 존재하는 1:1 DM 검색 (distinct=True로 다중 JOIN 카테시안 곱 방지)
+        existing_rooms = ChatRoom.objects.annotate(member_cnt=Count('members', distinct=True)).filter(
             room_type='direct',
             member_cnt=2,
             members=request.user
@@ -432,26 +449,16 @@ class ChatRoomViewSet(viewsets.ModelViewSet):
             last_read_id = my_membership.last_read_message_id if my_membership else 0
             room_ids_and_last_read.append((room.id, last_read_id))
 
-        # 방별 미읽음 메시지 수를 단일 쿼리로 집계
-        from django.db.models import Case, When, IntegerField, Sum
+        # 방별 미읽음 메시지 수를 인덱스 친화적 단일 쿼리로 집계
         if room_ids_and_last_read:
-            whens = [
-                When(
-                    room_id=room_id,
-                    id__gt=last_read_id,
-                    then=1
-                )
-                for room_id, last_read_id in room_ids_and_last_read
-            ]
+            unread_cond = reduce(
+                operator.or_,
+                [Q(room_id=room_id, id__gt=last_read_id) for room_id, last_read_id in room_ids_and_last_read]
+            )
             total = ChatMessage.objects.filter(
-                room_id__in=[r[0] for r in room_ids_and_last_read],
+                unread_cond,
                 is_deleted=False,
-            ).exclude(sender=user).aggregate(
-                total=Coalesce(
-                    Sum(Case(*whens, default=0, output_field=IntegerField())),
-                    0
-                )
-            )['total']
+            ).exclude(sender=user).count()
 
         return Response({'total_unread': total})
 
@@ -477,24 +484,7 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
     pagination_class = None  # 커스텀 커서 페이지네이션 사용 (아래 list 오버라이드)
 
     def _can_access_room(self, user, room):
-        """
-        대화방 접근 권한 및 사생활 격리(Privacy Isolation) 검증:
-        - 공용 채널(channel): 공용 채널이 활성화된 상태에서 슈퍼유저이거나 소속 워크스페이스 멤버인 경우 허용
-        - 나와의 채팅(self): 생성자 본인(또는 참여 멤버)만 허용
-        - 1:1 DM(direct) 및 비공개 그룹방(group): 슈퍼유저라도 실제 참여 멤버(members)만 허용
-        """
-        if not room or not user or not user.is_authenticated:
-            return False
-        if room.room_type == 'channel':
-            if not room.project or not room.project.chat_channel_enabled:
-                return False
-            if user.is_superuser:
-                return True
-            my_project_ids = list(user.member_project_ids()) if hasattr(user, 'member_project_ids') else []
-            return room.project_id in my_project_ids
-        if room.room_type == 'self':
-            return room.created_by_id == user.pk or room.members.filter(pk=user.pk).exists()
-        return room.members.filter(pk=user.pk).exists()
+        return has_room_access(room, user)
 
     def get_queryset(self):
         user = self.request.user
@@ -515,22 +505,27 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
             return ChatMessage.objects.filter(room_id=room_id_int).select_related(
                 'room', 'sender', 'sender__profile',
                 'reply_to', 'reply_to__sender', 'reply_to__sender__profile'
-            ).order_by('-created')  # 역순 정렬 후 클라이언트에서 뒤집어 사용
+            ).order_by('-id')  # 커서(id__lt/id__gt)와 정렬 기준 일치
 
         # room 파라미터가 없는 경우 (단일 메시지 삭제/조회 등 detail 액션 지원)
-        # 사생활 격리: 슈퍼유저도 본인이 참여한 방 또는 공용 채널(channel)의 메시지만 접근 가능
+        # 사생활 격리: 슈퍼유저도 본인이 참여한 방 또는 활성('1') 공용 채널의 메시지만 접근 가능
         if user.is_superuser:
             allowed_filter = (
                 Q(sender=user) |
                 Q(room__members=user) |
-                Q(room__room_type='channel', room__project__chat_channel_enabled=True)
+                Q(room__room_type='channel', room__project__status='1', room__project__chat_channel_enabled=True)
             )
         else:
             my_project_ids = list(user.member_project_ids()) if hasattr(user, 'member_project_ids') else []
             allowed_filter = (
                 Q(sender=user) |
                 Q(room__members=user) |
-                Q(room__room_type='channel', room__project_id__in=my_project_ids, room__project__chat_channel_enabled=True)
+                Q(
+                    room__room_type='channel',
+                    room__project_id__in=my_project_ids,
+                    room__project__status='1',
+                    room__project__chat_channel_enabled=True,
+                )
             )
 
         return ChatMessage.objects.filter(allowed_filter).distinct().select_related(
@@ -559,7 +554,7 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
         elif after_id:
             try:
                 after_id = int(after_id)
-                qs = qs.filter(id__gt=after_id).order_by('created')
+                qs = qs.filter(id__gt=after_id).order_by('id')
             except (ValueError, TypeError):
                 after_id = None
 
@@ -653,74 +648,24 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
         # 모든 참여 멤버의 숨김(is_hidden) 상태 자동 해제 (새 메시지 도착 시 목록 복원)
         msg.room.memberships.filter(is_hidden=True).update(is_hidden=False)
 
-        # WebSocket 채널 그룹으로 브로드캐스팅 (파일 업로드 실시간 전파)
-        self._broadcast_new_message(msg)
+        # DB 트랜잭션 커밋 완료 후 WebSocket 채널 그룹으로 브로드캐스팅 (미커밋 데이터 조회/Replica Lag 방지)
+        unread_cnt = calculate_initial_unread_count(msg.room, msg.sender_id or 0)
+        payload = build_chat_message_payload(msg, unread_cnt)
+        room_id = msg.room_id
+        transaction.on_commit(lambda: self._broadcast_new_message_payload(room_id, payload))
 
-    def _broadcast_new_message(self, msg):
+    def _broadcast_new_message_payload(self, room_id, payload):
         """채널 레이어를 통해 대화방 WebSocket 그룹에 새 메시지 이벤트 전송"""
         try:
             from channels.layers import get_channel_layer
             from asgiref.sync import async_to_sync
 
-            try:
-                profile = msg.sender.profile if msg.sender else None
-                sender_name = (profile.name if profile and profile.name else None) or (msg.sender.username if msg.sender else '시스템')
-                sender_avatar = profile.image.url if (profile and profile.image) else None
-            except Exception:
-                sender_name = msg.sender.username if msg.sender else '시스템'
-                sender_avatar = None
-
-            reply_to_detail = None
-            if msg.reply_to and msg.reply_to.room_id == msg.room_id:
-                target = msg.reply_to
-                t_profile = getattr(target.sender, 'profile', None) if target.sender else None
-                reply_to_detail = {
-                    'id': target.id,
-                    'sender_name': (t_profile.name if t_profile and t_profile.name else None) or (target.sender.username if target.sender else '알 수 없음'),
-                    'content': '삭제된 메시지입니다.' if target.is_deleted else (target.content[:60] if target.content else (f"[파일] {target.file_name}" if target.file_name else '[첨부]')),
-                    'message_type': target.message_type,
-                }
-
-            room = msg.room
-            sender_pk = msg.sender_id or 0
-            if room.room_type == 'self':
-                unread_cnt = 0
-            elif room.room_type == 'direct':
-                unread_cnt = max(0, room.memberships.exclude(user_id=sender_pk).count())
-            elif room.room_type == 'channel' and room.project:
-                all_mems = room.project.all_members()
-                unread_cnt = len({m['user']['pk'] for m in all_mems if m['user']['pk'] != sender_pk})
-            else:
-                unread_cnt = max(0, room.memberships.exclude(user_id=sender_pk).count() if msg.sender else 0)
-
             channel_layer = get_channel_layer()
             async_to_sync(channel_layer.group_send)(
-                f'chat_room_{msg.room_id}',
+                f'chat_room_{room_id}',
                 {
                     'type': 'broadcast_message',
-                    'message': {
-                        'id': msg.id,
-                        'room_id': msg.room_id,
-                        'sender': {
-                            'pk': msg.sender.pk if msg.sender else None,
-                            'username': msg.sender.username if msg.sender else '시스템',
-                            'name': sender_name,
-                            'avatar': sender_avatar,
-                        },
-                        'message_type': msg.message_type,
-                        'content': msg.content,
-                        'file': msg.file.url if msg.file else None,
-                        'file_name': msg.file_name,
-                        'file_size': msg.file_size,
-                        'ref_id': msg.ref_id,
-                        'ref_title': msg.ref_title,
-                        'ref_sub': msg.ref_sub,
-                        'reply_to': msg.reply_to_id,
-                        'reply_to_detail': reply_to_detail,
-                        'is_deleted': False,
-                        'unread_count': unread_cnt,
-                        'created': msg.created.isoformat(),
-                    },
+                    'message': payload,
                 }
             )
         except Exception:
@@ -750,12 +695,8 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
         room_id = room.id
         now = timezone.now()
 
-        # 첨부파일이 있으면 실제 파일도 스토리지에서 삭제
-        if instance.file:
-            try:
-                instance.file.delete(save=False)
-            except Exception:
-                pass
+        # 첨부파일 물리 삭제는 chat/models.py의 file_cleanup_signals(pre_save/post_delete)가
+        # transaction.on_commit 시점에 안전하게 처리하므로 트랜잭션 내부 선삭제 생략
 
         should_hard_delete = False
 
@@ -780,7 +721,7 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
 
         if should_hard_delete:
             instance.delete()
-            self._broadcast_deleted_message(room_id, msg_id, is_soft=False)
+            transaction.on_commit(lambda: self._broadcast_deleted_message(room_id, msg_id, is_soft=False))
         else:
             instance.is_deleted = True
             instance.content = '삭제된 메시지입니다.'
@@ -794,7 +735,7 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
                 'is_deleted', 'content', 'file', 'file_name', 'file_size',
                 'ref_id', 'ref_title', 'ref_sub'
             ])
-            self._broadcast_deleted_message(room_id, msg_id, is_soft=True)
+            transaction.on_commit(lambda: self._broadcast_deleted_message(room_id, msg_id, is_soft=True))
 
     def _broadcast_deleted_message(self, room_id, msg_id, is_soft=False):
         """채널 레이어를 통해 대화방 WebSocket 그룹에 메시지 삭제 이벤트 전송"""
@@ -839,17 +780,17 @@ class ChatMessageViewSet(viewsets.ModelViewSet):
         except (ValueError, TypeError):
             page_size = 30
 
-        # 접근 가능한 대화방 필터링 (사생활 격리: 슈퍼유저도 참여 방 또는 활성 공용 채널만 검색 허용)
+        # 접근 가능한 대화방 필터링 (사생활 격리: 슈퍼유저도 참여 방 또는 활성('1') 공용 채널만 검색 허용)
         if user.is_superuser:
             allowed_rooms = ChatRoom.objects.filter(
                 Q(members=user) |
-                Q(room_type='channel', project__chat_channel_enabled=True)
+                Q(room_type='channel', project__status='1', project__chat_channel_enabled=True)
             ).distinct()
         else:
             my_project_ids = list(user.member_project_ids()) if hasattr(user, 'member_project_ids') else []
             allowed_rooms = ChatRoom.objects.filter(
                 Q(members=user) |
-                Q(room_type='channel', project_id__in=my_project_ids, project__chat_channel_enabled=True)
+                Q(room_type='channel', project_id__in=my_project_ids, project__status='1', project__chat_channel_enabled=True)
             ).distinct()
 
         if room_id:
