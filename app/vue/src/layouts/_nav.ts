@@ -572,10 +572,10 @@ const nav = [
     name: '본사 관리',
     auth: 'isStaff',
   },
-  companyLedger,
-  humanResource,
   approval,
+  companyLedger,
   officialLetter,
+  humanResource,
   {
     component: 'CNavTitle',
     name: '프로젝트 관리',
