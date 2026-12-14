@@ -1,8 +1,9 @@
-# 목표 관리 아키텍처 설계 v3.2 (간결형 초기 도입 + 고도화 방안)
+# 목표 관리 아키텍처 설계 v3.3 (간결형 초기 도입 + 고도화 방안)
 
 > 상태: 설계안 (구현 전) / 개정일: 2026-12-14
 > v3 변경점: 조직 성숙도가 낮은 초기 환경을 전제로 **"쉬운 핵심(Core)"** 과 **"고도화(Advanced)"** 를 분리. 핵심은 최소 모델·최소 화면·최소 규칙으로 구성하고, 고도화 항목은 핵심 모델을 깨지 않고 얹을 수 있도록 확장 지점만 확보한다.
 > v3.2 변경점: 코드베이스 정밀 점검 결과 반영 — 문서 내부 모순(B7/B11) 해소, `ibs_perms.py` 기반 본사 권한·경로·스케줄러 정합화, `start_value`/`start_date`/`end_date` 및 진행률·경고 계산식 명문화, `Issue`/`Meeting` ↔ `Goal` 양방향 RLS 보안 경계 추가, 부록 A 실사 결과 확정.
+> v3.3 변경점: UI/UX 상세 설계 반영 — `_nav.ts` `본사 관리` 메뉴 배치, 기존 화면 3대 접점(대시보드 `MyGoalWidget`·`usePhilosophy` 배너·업무/회의 체크인), 핵심 4개 화면 레이아웃·드로어 패턴·경과율 눈금선 UX 구체화 및 B15/B18 확정.
 
 ## 1. 설계 철학
 
@@ -22,7 +23,7 @@
 → 상위자는 '내 조직 목표' 화면에서 하위 목표 진행 상황을 한눈에 확인
 ```
 - 초기에는 **연간 + 분기** 두 주기만 제공한다. 월간·중장기·사명 별도 계층은 고도화로 미룬다.
-- 사명·비전은 회사 정보의 텍스트 필드(또는 최상위 `Goal` 1건의 설명)로 표시만 한다.
+- 사명·비전은 `Company` 모델이나 더미 `Goal`을 추가하지 않고, 기존 `usePhilosophy()`(`CompanyPhilosophyWidget` / `CompanyPhilosophyModal`)를 전사 목표 상단 배너로 직접 재사용한다.
 
 ### 2.2 데이터 모델 (모델 2개)
 
@@ -91,17 +92,29 @@
   - 권한 코드는 `hq.goal.read`, `hq.goal.write`, `hq.goal.manage`(경영진·관리자) 3개로 시작 (`work.Permission`에 `is_for_hq=True`, `MODULE_CHOICES`에 `'goal'` 추가, 프론트 `app/vue/src/store/constants/permissions.ts` 동기화).
 - 행 단위 보안: `get_queryset()`에서 `company` 필터 + 위 공개 규칙 적용. 하위 부서 계산은 `django-tree-queries`(`TreeQuerySet` / Recursive CTE) 기반 후손 조회 서비스 1개로 공통 처리.
 
-### 2.6 화면 (핵심 4개)
-| 화면 | 내용 |
-|---|---|
-| **내 목표** | 내 개인 목표 + 소속 부서·상위 목표 연결선, "목표 추가", 진행 입력(슬라이더/숫자 + 한 줄 코멘트) |
-| **조직 목표** | 조직도 선택 → 해당 조직 목표 + 하위 조직·개인 목표 트리(진행률 바, 주의 표시) |
-| **전사 목표** | 올해 전사 목표 목록과 하위 달성 현황 |
-| **목표 상세** | 정보, 상위/하위 목표, 진행 기록 타임라인, 연결된 업무·회의 |
+### 2.6 UI/UX 아키텍처 및 화면 (핵심 4개 + 기존 화면 3대 접점)
 
-- 목표 작성 폼은 한 화면: 상위 목표 선택(자동으로 내 부서 목표 후보만 노출) → 제목 → 기간 → (선택)지표 → 저장.
-- 업무·회의 폼에는 "관련 목표" 선택 한 칸만 추가.
-- 신규 입사자·비전문가도 쓰도록 용어는 "목표 / 진행 상황 / 상위 목표" 로 통일하고 OKR 전문용어는 쓰지 않는다. 메뉴·용어는 '워크스페이스'/'본사 관리'/'프로젝트' 체계를 따른다.
+#### A. 메뉴 배치 및 기존 화면 접점
+- **사이드바 메뉴 (`_nav.ts`)**: `본사 관리` (`auth: 'isStaff'`) 하위에 `목표 관리` 그룹 배치 (`내 목표` `/goals/my`, `조직 목표` `/goals/org`, `전사 목표` `/goals/company`).
+- **기존 화면 3대 접점**:
+  1. **메인 대시보드 (`MyGoalWidget.vue`)**: `MyIssueWidget`과 동일 그리드에 내 활성 목표(1~3개)와 **"진행 업데이트" 퀵 버튼**을 노출해 로그인 직후 즉시 체크인 유도.
+  2. **경영 철학 (`usePhilosophy`) 재활용**: 전사 목표 최상단에 `purpose_headline`/`mission_headline` 컴팩트 배너를 배치하고 클릭 시 `CompanyPhilosophyModal` 오픈.
+  3. **업무(`Issue`)·회의(`Meeting`) 연결**: 업무 폼에 `GoalSelect` 1칸 추가, 회의 상세 화면에 연결 목표 진행률 카드 + **빠른 업데이트 버튼** 제공.
+
+#### B. 핵심 4개 화면 레이아웃 (공통 상단: `ContentHeader` + 연도/분기 스위처 + `완료/종료 포함` 토글)
+| 화면 | 라우트/형태 | 레이아웃 및 주요 요소 |
+|---|---|---|
+| **내 목표** | `/goals/my` (카드형) | 접이식 부서 목표 요약 스트립 + 개인 목표 카드(상위 브레드크럼/미정렬 배지, 경과율 눈금선 바, 인라인 10초 체크인) + 빈 상태 유도 및 3개 초과 시 권고 안내 배너 |
+| **조직 목표** | `/goals/org` (스플릿 뷰) | 좌측 검색 가능 부서 트리(`col-md-3`, 활성 목표 수·주의 빨간 점 표시) + 우측 부서 KPI 요약 스트립·`주의 목표만 보기` 토글 + 접기/펼치기 `GoalTree`(자체 진행률과 직계 하위 평균 병기) |
+| **전사 목표** | `/goals/company` (카드 그리드) | 상단 `usePhilosophy()` 목적·사명 배너 + 올해 전사 목표 대형 카드(하단에 연결된 본부/부서 목표 미니 진행 바 요약) + `hq.goal.manage` 전용 등록 버튼 |
+| **목표 상세** | 우측 드로어 + `/goals/:id` | 목록·트리 클릭 시 우측 슬라이드 드로어(`COffcanvas` 또는 `v-navigation-drawer`, 560~640px) 기본 오픈, URL 공유·알림용 전체 페이지 병행. 헤더·인라인 입력, 하위 목표(`+ 하위 목표 추가` 시 `parent` 자동 지정), `GoalUpdate` 증감 타임라인, RLS 통과 업무·회의 목록 |
+
+#### C. 핵심 UX 규칙
+- **경과율 눈금선(Time-pace Marker)**: 진행률 바 위에 오늘 기준 경과율을 세로 눈금선으로 겹쳐 표시해 빨강 `주의` 배지 사유를 직관화한다.
+- **최소 입력 폼 (`GoalForm` in `FormModal`)**: 기본 노출 필드를 4개(상위 목표 → 제목 → 기간 칩 → 달성 기준 토글)로 제한한다. `start_value`는 접이식 옵션으로 숨기고, 소속 부서 선택 드롭다운은 겸직자일 때만 노출(단일 소속은 `primary_assignment` 자동 적용)한다.
+- **`GoalSelect` 그룹핑 & 마스킹**: 당해 연도 `active` 목표를 `[내 목표 / 내 소속 부서 목표 / 전사 목표]` 순으로 그룹핑하며, 비권한자에게 노출된 비공개 개인 목표는 `🔒 비공개 목표` 칩으로 마스킹한다.
+- **알림 딥링크 체크인**: 월간 알림 클릭 시 `/goals/my?checkin=true`로 진입해 진행 입력창을 즉시 연다.
+- 신규 입사자·비전문가도 쓰도록 용어는 "목표 / 진행 상황 / 상위 목표"로 통일하고 OKR 전문용어는 쓰지 않는다. 메뉴·용어는 '워크스페이스'/'본사 관리'/'프로젝트' 체계를 따른다.
 
 ### 2.7 백엔드/프론트 구성
 | 영역 | 파일 |
@@ -110,7 +123,7 @@
 | 서비스 | `work/services/goal.py` — 후손 부서 조회, 상위 목표 후보 조회, 진행률 계산, 순환 참조·기간·소유 계층 검증, `atomic()` 업데이트 |
 | 권한 | `apiV1/permissions/ibs_perms.py` (`GoalPermission`), `app/vue/src/store/constants/permissions.ts` |
 | API | `apiV1/serializers/work/goal.py`, `apiV1/views/work/goal.py` — `GoalViewSet`(액션: `my`, `org_tree`, `candidates`), `GoalUpdateViewSet`; `DefaultRouter` 등록 `goal`, `goal-update` |
-| 프론트 | `store/types/work_goal.ts`, `store/pinia/work_goal.ts`(`useGoal`), 페이지 4개, 컴포넌트 `GoalTree`, `GoalForm`(FormModal), `GoalProgressInput`, `GoalSelect` |
+| 프론트 | `store/types/work_goal.ts`, `store/pinia/work_goal.ts`(`useGoal`), 페이지 3개+상세, 컴포넌트 `GoalTree`, `GoalForm`(FormModal), `GoalDetailDrawer`, `GoalProgressInput`, `GoalSelect`, 대시보드 `MyGoalWidget` |
 | 알림(최소) | 월 1회 "내 목표 진행 업데이트" 알림 1종 — 현재 Compose/Helm에는 `celery worker`만 있고 `celery beat`가 없으므로 **Django management command + K8s `CronJob`**(`image-cleaner-cronjob.yaml` 패턴) 또는 `celery beat` 추가 중 택1. 발송은 기존 `accounts.Notification` + `_utils/push_service.py` `send_push_notification()` + 이메일 재사용 |
 
 Vue 규칙: LF 개행, Bootstrap 5 클래스, 공통 모달, `isValidate`, `watch` 단일화, Props `PropType<T>`.
@@ -131,9 +144,9 @@ Vue 규칙: LF 개행, Bootstrap 5 클래스, 공통 모달, `isValidate`, `watc
 ### 2.10 핵심 단계 (총 3단계)
 | 단계 | 범위 |
 |---|---|
-| C1 | Goal/GoalUpdate 모델·API·권한, 전사 목표 + 내 목표 화면 |
-| C2 | 조직 목표 트리(조직도 연동), 상위 목표 정렬·후보 선택, 부서장 조회 권한 |
-| C3 | 업무·회의 연결(양방향 RLS 포함), 월간 알림, 사용자 가이드 |
+| C1 | Goal/GoalUpdate 모델·API·권한, 전사 목표(`usePhilosophy` 배너 포함) + 내 목표 카드 + `GoalDetailDrawer` + `GoalForm` + 대시보드 `MyGoalWidget` |
+| C2 | 조직 목표 스플릿 뷰(부서 트리 + `GoalTree`), 주의 목표 필터, 상위 목표 정렬·후보 선택, 부서장 조회 권한 |
+| C3 | `Issue`/`Meeting` 내 `GoalSelect`(양방향 RLS 포함), 회의 상세 원클릭 체크인, 월간 알림 딥링크, 사용자 가이드 |
 
 ## 3. 아키텍처 고도화 방안 (Advanced) — 정착 후 단계적 도입
 
@@ -216,10 +229,10 @@ Vue 규칙: LF 개행, Bootstrap 5 클래스, 공통 모달, `isValidate`, `watc
 | B12 | P2 | 연도 전환 | `carried_from` FK(자기 참조, null)로 이월 관계 기록, 연말 "미완료 목표 이월" 일괄 도구(경영진/부서장 단위) |
 | B13 | P2 | 이력·감사 | `work.ActivityLogEntry`는 워크스페이스(`IssueProject`) 타임라인 전용이므로, 핵심 단계는 `GoalUpdate` 단일 이력(감사 로그 겸용)으로 분리 권장 |
 | B14 | P2 | 알림 정책 | **[v3.2 일부 반영]** `accounts.Notification` + `send_push_notification()` + 이메일 사용. 대상 조건(월 1회, 재직 `status=1`, 활성 개인 목표 보유 및 최근 30일 미갱신)과 실행기(`CronJob` vs `celery beat`) 확정 |
-| B15 | P2 | 메뉴·용어 | 메뉴 위치 확정(권장: 본사 관리 하위 "목표 관리" + 워크스페이스 내부에서는 연결 목표만 표시). UI 용어 사전 확정 |
+| B15 | P2 | 메뉴·용어 | **[v3.3 반영]** `_nav.ts` `본사 관리` 하위 "목표 관리" + 대시보드 위젯 + 워크스페이스 업무/회의 연결 확정. UI 용어 사전 최종 검토 |
 | B16 | P2 | 초기 이행 | 기존 업무·회의에 목표를 일괄 연결하는 관리 화면(미연결 목록 → 목표 선택) 필요 여부 결정 |
 | B17 | P2 | 성능 기준 | 초기에는 `django-tree-queries`(Recursive CTE) 기반 1회 조회 우선 적용, 직원·부서 수 증가 시 `dept_descendants` 캐시·페이지네이션 기준 확정 |
-| B18 | P2 | 사명·비전 표시 | `Company` 텍스트 필드 추가 vs 최상위 `Goal` 설명 — 택1 (회사 모델 변경 최소화 원칙상 후자 권장) |
+| B18 | P2 | 사명·비전 표시 | **[v3.3 확정]** 기존 `usePhilosophy()` / `CompanyPhilosophyModal` 재사용으로 `Company` 모델 변경 없이 해소 |
 | B19 | P3 | 권한 세분화 | A8과 함께 `hq.goal.approve/review/manage_cycle` 분리 |
 | B20 | P3 | 모바일 UX | 진행 입력 3탭 이내, 오프라인 입력 불필요(온라인 전용) |
 | B21 | P3 | 개인정보·평가 | 개인 목표를 인사평가에 사용 시 노무/정책 검토. 평가 연동 전 접근 로그 보존 |
@@ -232,3 +245,4 @@ Vue 규칙: LF 개행, Bootstrap 5 클래스, 공통 모달, `isValidate`, `watc
 | v3 | 2026-12-13 | 핵심/고도화 분리, 간결형 초기 도입안 |
 | v3.1 | 2026-12-13 | 코드 현황 조사(부록 A) 및 개선 백로그(부록 B) 추가 |
 | v3.2 | 2026-12-14 | 문서 모순(B7/B11) 해소, `ibs_perms.py`·경로·인프라 정합화, `start_value`/`start_date`/`end_date` 및 계산식·양방향 RLS 경계 명시, 부록 A/B 현행화 |
+| v3.3 | 2026-12-14 | UI/UX 아키텍처 상세 반영(`_nav.ts` 배치, 기존 화면 3대 접점, 핵심 4화면 레이아웃·드로어·경과율 눈금선 UX, B15/B18 확정) |
