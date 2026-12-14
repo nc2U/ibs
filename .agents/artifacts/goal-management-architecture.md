@@ -95,7 +95,7 @@
 ### 2.6 UI/UX 아키텍처 및 화면 (핵심 4개 + 기존 화면 3대 접점)
 
 #### A. 메뉴 배치 및 기존 화면 접점
-- **사이드바 메뉴 (`_nav.ts`)**: `본사 관리` (`auth: 'isStaff'`) 하위에 `목표 관리` 그룹 배치 (`내 목표` `/goals/my`, `조직 목표` `/goals/org`, `전사 목표` `/goals/company`).
+- **사이드바 메뉴 (`_nav.ts`)**: `본사 관리` (`auth: 'isStaff'`) 하위에 `목표 관리` 그룹 배치 (`내 목표` `/goals/my`, `조직 목표` `/goals/org`, `전사 목표` `/goals/company`). 사용 빈도·역할 범위 원칙(전 직원 고빈도 → 특정 보직 고빈도 → 저빈도 마스터)에 따라 `1. 전자 결재 관리 → 2. 목표 관리 → 3. 본사 회계 관리 → 4. 대외 공문 관리 → 5. 인사 조직 관리` 순으로 배치.
 - **기존 화면 3대 접점**:
   1. **메인 대시보드 (`MyGoalWidget.vue`)**: `MyIssueWidget`과 동일 그리드에 내 활성 목표(1~3개)와 **"진행 업데이트" 퀵 버튼**을 노출해 로그인 직후 즉시 체크인 유도.
   2. **경영 철학 (`usePhilosophy`) 재활용**: 전사 목표 최상단에 `purpose_headline`/`mission_headline` 컴팩트 배너를 배치하고 클릭 시 `CompanyPhilosophyModal` 오픈.
@@ -229,7 +229,7 @@ Vue 규칙: LF 개행, Bootstrap 5 클래스, 공통 모달, `isValidate`, `watc
 | B12 | P2 | 연도 전환 | `carried_from` FK(자기 참조, null)로 이월 관계 기록, 연말 "미완료 목표 이월" 일괄 도구(경영진/부서장 단위) |
 | B13 | P2 | 이력·감사 | `work.ActivityLogEntry`는 워크스페이스(`IssueProject`) 타임라인 전용이므로, 핵심 단계는 `GoalUpdate` 단일 이력(감사 로그 겸용)으로 분리 권장 |
 | B14 | P2 | 알림 정책 | **[v3.2 일부 반영]** `accounts.Notification` + `send_push_notification()` + 이메일 사용. 대상 조건(월 1회, 재직 `status=1`, 활성 개인 목표 보유 및 최근 30일 미갱신)과 실행기(`CronJob` vs `celery beat`) 확정 |
-| B15 | P2 | 메뉴·용어 | **[v3.3 반영]** `_nav.ts` `본사 관리` 하위 "목표 관리" + 대시보드 위젯 + 워크스페이스 업무/회의 연결 확정. UI 용어 사전 최종 검토 |
+| B15 | P2 | 메뉴·용어 | **[v3.3 반영]** `_nav.ts` `본사 관리` 순서 확정(`전자 결재 관리 → 목표 관리 → 본사 회계 관리 → 대외 공문 관리 → 인사 조직 관리`) + 대시보드 위젯 + 워크스페이스 업무/회의 연결 확정. UI 용어 사전 최종 검토 |
 | B16 | P2 | 초기 이행 | 기존 업무·회의에 목표를 일괄 연결하는 관리 화면(미연결 목록 → 목표 선택) 필요 여부 결정 |
 | B17 | P2 | 성능 기준 | 초기에는 `django-tree-queries`(Recursive CTE) 기반 1회 조회 우선 적용, 직원·부서 수 증가 시 `dept_descendants` 캐시·페이지네이션 기준 확정 |
 | B18 | P2 | 사명·비전 표시 | **[v3.3 확정]** 기존 `usePhilosophy()` / `CompanyPhilosophyModal` 재사용으로 `Company` 모델 변경 없이 해소 |
