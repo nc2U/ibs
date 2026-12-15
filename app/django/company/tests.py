@@ -792,7 +792,7 @@ class CompanyHardeningRegressionTests(APITestCase):
             code='hq.hr_work.create',
             defaults={'module': 'hr_work', 'name': '인사 등록', 'is_for_hq': True},
         )
-        role_hr = Role.objects.create(name='HR담당', creator=self.admin)
+        role_hr = Role.objects.create(name='HR담당', category='ibs_hq_manage', creator=self.admin)
         role_hr.permissions.add(perm_read, perm_create)
 
         self.user_no_perm = User.objects.create_user(
@@ -825,7 +825,6 @@ class CompanyHardeningRegressionTests(APITestCase):
             id_number='900101-1234567',
             personal_phone='010-1111-2222',
             date_join=date(2020, 1, 1),
-            department=self.dept_a,
         )
         self.staff_2 = Staff.objects.create(
             company=self.company_1,
@@ -834,7 +833,6 @@ class CompanyHardeningRegressionTests(APITestCase):
             id_number='910202-2345678',
             personal_phone='010-3333-4444',
             date_join=date(2021, 1, 1),
-            department=self.dept_b,
         )
 
     def test_sensitive_hr_excel_exports_require_hr_read_and_safe_int(self):
@@ -895,7 +893,7 @@ class CompanyHardeningRegressionTests(APITestCase):
         self.client.force_authenticate(user=self.user_hr)
         res = self.client.post(
             '/api/v1/department/',
-            {'company': self.company_3.pk, 'name': '비인가부서'},
+            {'company': self.company_3.name, 'name': '비인가부서'},
             format='json',
         )
         self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
@@ -905,7 +903,7 @@ class CompanyHardeningRegressionTests(APITestCase):
         from company.models import DutyTitle, PersonnelOrder, StaffAssignment
 
         duty_lead = DutyTitle.objects.create(company=self.company_1, name='팀장')
-        StaffAssignment.objects.create(
+        orig_assign = StaffAssignment.objects.create(
             company=self.company_1,
             staff=self.staff_1,
             department=self.dept_a,
@@ -931,19 +929,24 @@ class CompanyHardeningRegressionTests(APITestCase):
         )
         self.staff_1.refresh_from_db()
         concurrent.refresh_from_db()
-        self.assertEqual(self.staff_1.department_id, self.dept_b.pk)
+        self.assertEqual(self.staff_1.department, self.dept_b)
         self.assertTrue(concurrent.is_primary)
         self.assertFalse(
             StaffAssignment.objects.get(staff=self.staff_1, department=self.dept_a, duty=None).is_primary
         )
 
         # 후속 인사이동 이후 기존 발령 사유만 수정 저장해도 이전 부서로 되돌아가지 않아야 함
-        self.staff_1.department = self.dept_a
-        self.staff_1.save(update_fields=['department'])
+        orig_assign.refresh_from_db()
+        orig_assign.is_primary = True
+        orig_assign.save()
         order.description = '메모만 수정'
         order.save()
         self.staff_1.refresh_from_db()
-        self.assertEqual(self.staff_1.department_id, self.dept_a.pk)
+        orig_assign.refresh_from_db()
+        concurrent.refresh_from_db()
+        self.assertEqual(self.staff_1.department, self.dept_a)
+        self.assertTrue(orig_assign.is_primary)
+        self.assertFalse(concurrent.is_primary)
 
     def test_department_delete_recalculates_child_and_grandchild_levels(self):
         root = Department.objects.create(company=self.company_1, name='상위본부')
@@ -968,7 +971,7 @@ class CompanyHardeningRegressionTests(APITestCase):
         res_leave = self.client.post(
             '/api/v1/staff-leave-usage/',
             {
-                'company': self.company_1.pk,
+                'company': self.company_1.name,
                 'staff': self.staff_1.pk,
                 'leave_type': 'annual',
                 'start_date': '2025-04-01',
@@ -978,11 +981,12 @@ class CompanyHardeningRegressionTests(APITestCase):
             format='json',
         )
         self.assertEqual(res_leave.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('deduction_days', res_leave.data)
 
         res_eval_score = self.client.post(
             '/api/v1/staff-evaluation/',
             {
-                'company': self.company_1.pk,
+                'company': self.company_1.name,
                 'staff': self.staff_1.pk,
                 'evaluator': self.staff_2.pk,
                 'eval_year': 2025,
@@ -993,11 +997,12 @@ class CompanyHardeningRegressionTests(APITestCase):
             format='json',
         )
         self.assertEqual(res_eval_score.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('score', res_eval_score.data)
 
         res_eval_self = self.client.post(
             '/api/v1/staff-evaluation/',
             {
-                'company': self.company_1.pk,
+                'company': self.company_1.name,
                 'staff': self.staff_1.pk,
                 'evaluator': self.staff_1.pk,
                 'eval_year': 2025,
@@ -1008,12 +1013,13 @@ class CompanyHardeningRegressionTests(APITestCase):
             format='json',
         )
         self.assertEqual(res_eval_self.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('evaluator', res_eval_self.data)
 
         rank = ExecutiveRank.objects.create(company=self.company_1, code='E1', name='사외이사')
         res_exec_bad = self.client.post(
             '/api/v1/executive/',
             {
-                'company': self.company_1.pk,
+                'company': self.company_1.name,
                 'rank': rank.pk,
                 'name': '잘못된임기',
                 'term_start': '2025-05-01',
@@ -1022,11 +1028,12 @@ class CompanyHardeningRegressionTests(APITestCase):
             format='json',
         )
         self.assertEqual(res_exec_bad.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('term_end', res_exec_bad.data)
 
         res_exec_ok = self.client.post(
             '/api/v1/executive/',
             {
-                'company': self.company_1.pk,
+                'company': self.company_1.name,
                 'rank': rank.pk,
                 'name': '김외부사외이사',
                 'executive_type': 'outside',
