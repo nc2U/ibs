@@ -1,6 +1,8 @@
+from django.db.models import Prefetch
 from django.db.models.deletion import ProtectedError
 from django_filters.rest_framework import FilterSet, CharFilter, DateFilter
 from rest_framework import status, viewsets
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
 from company.models import (
@@ -59,21 +61,37 @@ class CompanyDataFilterMixin:
     def perform_create(self, serializer):
         user = self.request.user
         if not user.is_superuser:
+            allowed_company_ids = set()
             staff = getattr(user, 'staff', None)
+            if staff and staff.company_id:
+                allowed_company_ids.add(staff.company_id)
+
+            from work.models.project import IssueProject
+            member_companies = list(
+                IssueProject.objects.filter(
+                    type='1',
+                    members__user=user,
+                    company_id__isnull=False,
+                ).values_list('company_id', flat=True).distinct()
+            )
+            allowed_company_ids.update(member_companies)
+
+            req_company = serializer.validated_data.get('company')
+            if req_company is not None:
+                if req_company.pk not in allowed_company_ids:
+                    raise PermissionDenied('소속되지 않은 회사의 데이터를 생성할 권한이 없습니다.')
+                serializer.save()
+                return
+
             if staff and staff.company:
                 serializer.save(company=staff.company)
                 return
-            from work.models.project import IssueProject
-            member_companies = list(IssueProject.objects.filter(
-                type='1',
-                members__user=user
-            ).values_list('company_id', flat=True))
-            if len(member_companies) == 1:
-                from company.models import Company
-                comp = Company.objects.filter(pk=member_companies[0]).first()
+            if len(allowed_company_ids) == 1:
+                comp = Company.objects.filter(pk=next(iter(allowed_company_ids))).first()
                 if comp:
                     serializer.save(company=comp)
                     return
+            raise PermissionDenied('소속 회사 정보를 확인할 수 없어 생성할 수 없습니다.')
         serializer.save()
 
     def perform_update(self, serializer):
@@ -86,14 +104,46 @@ class CompanyDataFilterMixin:
         serializer.save()
 
 
+def _get_accessible_company_ids(user) -> set[int]:
+    company_ids = set()
+    staff = getattr(user, 'staff', None)
+    if staff and staff.company_id:
+        company_ids.add(staff.company_id)
+    from work.models.project import IssueProject
+    company_ids.update(
+        IssueProject.objects.filter(
+            members__user=user, company_id__isnull=False
+        ).values_list('company_id', flat=True)
+    )
+    return company_ids
+
+
 # Company --------------------------------------------------------------------------
 class CompanyViewSet(viewsets.ModelViewSet):
-    queryset = Company.objects.all().prefetch_related(
-        'departments', 'ranks', 'executives__staff', 'executives__rank'
-    )
+    queryset = Company.objects.all()
     serializer_class = CompanySerializer
     permission_classes = (permissions.IsAuthenticated, IsSuperUserOrReadOnly)
     ordering = ['id']
+
+    def get_queryset(self):
+        from work.models.project import IssueProject
+        qs = super().get_queryset().prefetch_related(
+            'departments', 'ranks', 'executives__staff', 'executives__rank',
+            Prefetch(
+                'issueproject_set',
+                queryset=IssueProject.objects.filter(type='1').order_by('id'),
+                to_attr='_hq_issue_projects',
+            ),
+        )
+        user = self.request.user
+        if not user or not user.is_authenticated:
+            return qs.none()
+        if user.is_superuser:
+            return qs
+        company_ids = _get_accessible_company_ids(user)
+        if company_ids:
+            return qs.filter(pk__in=company_ids)
+        return qs.filter(is_default=True)
 
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -108,9 +158,21 @@ class CompanyViewSet(viewsets.ModelViewSet):
 
 
 class LogoViewSet(viewsets.ModelViewSet):
-    queryset = Logo.objects.all()
+    queryset = Logo.objects.all().select_related('company')
     serializer_class = LogoSerializer
     permission_classes = (permissions.IsAuthenticated, IsSuperUserOrReadOnly)
+
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user = self.request.user
+        if not user or not user.is_authenticated:
+            return qs.none()
+        if user.is_superuser:
+            return qs
+        company_ids = _get_accessible_company_ids(user)
+        if company_ids:
+            return qs.filter(company_id__in=company_ids)
+        return qs.filter(company__is_default=True)
 
 
 class CompanySealViewSet(CompanyDataFilterMixin, viewsets.ModelViewSet):
@@ -223,7 +285,7 @@ class ExecutiveViewSet(CompanyDataFilterMixin, viewsets.ModelViewSet):
     permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly, HqProjectModulePermission)
     pagination_class = PageNumberPaginationOneThousand
     filterset_fields = ('company', 'rank', 'executive_type', 'is_registered', 'is_standing', 'represent_type')
-    search_fields = ('staff__name', 'rank__name', 'note')
+    search_fields = ('staff__name', 'name', 'rank__name', 'note')
 
     @property
     def required_permission(self):
@@ -256,9 +318,9 @@ class StaffViewSet(CompanyDataFilterMixin, viewsets.ModelViewSet):
     search_fields = ('name', 'personal_phone', 'email')
 
     def filter_queryset(self, queryset):
-        # 관리자(superuser / work_manager)만 주민등록번호(id_number) 검색 허용 (블라인드 유추 방지)
+        # 최고관리자(superuser)만 주민등록번호(id_number) 검색 허용 (블라인드 유추 및 work_manager 격리)
         user = getattr(self.request, 'user', None)
-        if user and (user.is_superuser or getattr(user, 'work_manager', False)):
+        if user and user.is_superuser:
             self.search_fields = ('name', 'id_number', 'personal_phone', 'email')
         else:
             self.search_fields = ('name', 'personal_phone', 'email')

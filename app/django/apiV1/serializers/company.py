@@ -1,3 +1,5 @@
+from decimal import Decimal
+from django.db import transaction
 from rest_framework import serializers
 
 from company.models import (
@@ -38,6 +40,9 @@ class CompanySerializer(serializers.ModelSerializer):
 
     @staticmethod
     def get_com_issue_project(obj):
+        prefetched = getattr(obj, '_hq_issue_projects', None)
+        if prefetched is not None:
+            return prefetched[0].pk if prefetched else None
         issue_project = IssueProject.objects.filter(company=obj, type='1').first()
         return issue_project.pk if issue_project else None
 
@@ -227,6 +232,10 @@ class ExecutiveSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'staff': '선택한 임원 직원의 회사와 임원 정보의 회사가 일치하지 않습니다.'})
             if rank and rank.company_id != company.pk:
                 raise serializers.ValidationError({'rank': '선택한 임원 직위의 회사와 임원 정보의 회사가 일치하지 않습니다.'})
+        term_start = attrs.get('term_start', getattr(self.instance, 'term_start', None) if self.instance else None)
+        term_end = attrs.get('term_end', getattr(self.instance, 'term_end', None) if self.instance else None)
+        if term_start and term_end and term_start > term_end:
+            raise serializers.ValidationError({'term_end': '현재 임기 만료일은 시작일 이후여야 합니다.'})
         return attrs
 
 
@@ -316,6 +325,12 @@ class PersonnelOrderSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'new_position': '발령 직위의 소속 회사가 일치하지 않습니다.'})
             if new_duty and new_duty.company_id != company.pk:
                 raise serializers.ValidationError({'new_duty': '발령 직책의 소속 회사가 일치하지 않습니다.'})
+        order_date = attrs.get('order_date', getattr(self.instance, 'order_date', None) if self.instance else None)
+        effective_end_date = attrs.get(
+            'effective_end_date', getattr(self.instance, 'effective_end_date', None) if self.instance else None
+        )
+        if order_date and effective_end_date and order_date > effective_end_date:
+            raise serializers.ValidationError({'effective_end_date': '종료 일자는 발령 일자 이후여야 합니다.'})
         return attrs
 
 
@@ -338,6 +353,11 @@ class StaffCareerSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'staff': '직원의 소속 회사와 경력 사항의 소속 회사가 일치하지 않습니다.'})
         if start_date and end_date and start_date > end_date:
             raise serializers.ValidationError({'end_date': '종료일은 시작일 이후여야 합니다.'})
+        recognized_ratio = attrs.get(
+            'recognized_ratio', getattr(self.instance, 'recognized_ratio', None) if self.instance else None
+        )
+        if recognized_ratio is not None and recognized_ratio > 100:
+            raise serializers.ValidationError({'recognized_ratio': '경력 인정률은 100%를 초과할 수 없습니다.'})
         return attrs
 
 
@@ -379,6 +399,10 @@ class StaffRewardPunishmentSerializer(serializers.ModelSerializer):
         staff = attrs.get('staff', getattr(self.instance, 'staff', None) if self.instance else None)
         if company and staff and staff.company_id != company.pk:
             raise serializers.ValidationError({'staff': '직원의 소속 회사와 상벌 이력의 소속 회사가 일치하지 않습니다.'})
+        action_date = attrs.get('action_date', getattr(self.instance, 'action_date', None) if self.instance else None)
+        expire_date = attrs.get('expire_date', getattr(self.instance, 'expire_date', None) if self.instance else None)
+        if action_date and expire_date and action_date > expire_date:
+            raise serializers.ValidationError({'expire_date': '효력 만료일은 처분/수여 일자 이후여야 합니다.'})
         return attrs
 
 
@@ -386,9 +410,9 @@ class StaffLeaveQuotaSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(source='pk', read_only=True)
     company = serializers.SlugRelatedField(queryset=Company.objects.all(), slug_field='name')
     staff_name = serializers.CharField(source='staff.name', read_only=True)
-    total_granted_days = serializers.DecimalField(max_digits=4, decimal_places=2, read_only=True)
-    used_days = serializers.DecimalField(max_digits=4, decimal_places=2, read_only=True)
-    remaining_days = serializers.DecimalField(max_digits=4, decimal_places=2, read_only=True)
+    total_granted_days = serializers.DecimalField(max_digits=6, decimal_places=2, read_only=True)
+    used_days = serializers.DecimalField(max_digits=6, decimal_places=2, read_only=True)
+    remaining_days = serializers.DecimalField(max_digits=6, decimal_places=2, read_only=True)
 
     class Meta:
         model = StaffLeaveQuota
@@ -430,6 +454,16 @@ class StaffLeaveUsageSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'staff': '직원의 소속 회사와 휴가 사용의 소속 회사가 일치하지 않습니다.'})
         if start_date and end_date and start_date > end_date:
             raise serializers.ValidationError({'end_date': '종료일은 시작일 이후여야 합니다.'})
+        deduction_days = attrs.get(
+            'deduction_days', getattr(self.instance, 'deduction_days', None) if self.instance else None
+        )
+        if deduction_days is not None and deduction_days < Decimal('0'):
+            raise serializers.ValidationError({'deduction_days': '차감 일수는 0 이상이어야 합니다.'})
+        approval_doc = attrs.get(
+            'approval_doc', getattr(self.instance, 'approval_doc', None) if self.instance else None
+        )
+        if company and approval_doc and approval_doc.company and approval_doc.company.pk != company.pk:
+            raise serializers.ValidationError({'approval_doc': '연관 전자결재 문서의 소속 회사가 일치하지 않습니다.'})
         return attrs
 
 
@@ -452,6 +486,13 @@ class CompanyScopedSlugRelatedField(serializers.SlugRelatedField):
                     company = Company.objects.filter(name=comp_val).first()
             if not company and getattr(parent, 'instance', None) is not None:
                 company = getattr(parent.instance, 'company', None)
+            if not company and hasattr(parent, 'context') and isinstance(parent.context, dict):
+                request = parent.context.get('request')
+                req_user = getattr(request, 'user', None) if request else None
+                if req_user and req_user.is_authenticated:
+                    req_staff = getattr(req_user, 'staff', None)
+                    if req_staff and req_staff.company_id:
+                        company = req_staff.company
         try:
             if company is not None:
                 obj = qs.filter(company=company, **{self.slug_field: data}).first()
@@ -516,16 +557,23 @@ class StaffSerializer(serializers.ModelSerializer):
                     attrs.pop('id_number')
                 else:
                     raise serializers.ValidationError({'id_number': '유효한 주민등록번호를 입력하세요.'})
+        date_join = attrs.get('date_join', getattr(self.instance, 'date_join', None) if self.instance else None)
+        date_leave = attrs.get('date_leave', getattr(self.instance, 'date_leave', None) if self.instance else None)
+        if date_join and date_leave and date_leave < date_join:
+            raise serializers.ValidationError({'date_leave': '퇴사일은 입사일 이후여야 합니다.'})
+        user_obj = attrs.get('user')
+        if user_obj and getattr(user_obj, 'is_system', False):
+            raise serializers.ValidationError({'user': '시스템 계정은 임직원 정보에 연동할 수 없습니다.'})
         return attrs
 
     def to_representation(self, instance):
-        """[H-2] 본인 또는 관리자(슈퍼유저)가 아닌 경우 주민등록번호 마스킹 처리"""
+        """[H-2] 본인 또는 최고관리자(슈퍼유저)가 아닌 경우 주민등록번호 마스킹 처리 (work_manager 격리)"""
         data = super().to_representation(instance)
         request = self.context.get('request')
         user = request.user if request else None
 
         is_owner = user and instance.user_id == user.pk
-        is_admin = user and (user.is_superuser or getattr(user, 'work_manager', False))
+        is_admin = bool(user and user.is_superuser)
 
         if not (is_owner or is_admin):
             id_num = data.get('id_number')
@@ -538,33 +586,35 @@ class StaffSerializer(serializers.ModelSerializer):
         pos_name = validated_data.pop('position_name', None) or self.initial_data.get('position')
         duty_name = validated_data.pop('duty_name', None) or self.initial_data.get('duty')
 
-        if not validated_data.get('position') and pos_name:
-            company = validated_data.get('company')
-            validated_data['position'] = Position.objects.filter(company=company, name=pos_name).first()
+        with transaction.atomic():
+            if not validated_data.get('position') and pos_name:
+                company = validated_data.get('company')
+                validated_data['position'] = Position.objects.filter(company=company, name=pos_name).first()
 
-        staff = Staff.objects.create(**validated_data)
+            staff = Staff.objects.create(**validated_data)
 
-        # 주보직 자동 생성
-        self._sync_primary_assignment(staff, dept_name, duty_name)
-        return staff
+            # 주보직 자동 생성
+            self._sync_primary_assignment(staff, dept_name, duty_name)
+            return staff
 
     def update(self, instance, validated_data):
         dept_name = validated_data.pop('department_name', None) or self.initial_data.get('department')
         pos_name = validated_data.pop('position_name', None) or self.initial_data.get('position')
         duty_name = validated_data.pop('duty_name', None) or self.initial_data.get('duty')
 
-        if 'position' not in validated_data and pos_name is not None:
-            company = validated_data.get('company') or instance.company
-            validated_data['position'] = Position.objects.filter(company=company, name=pos_name).first()
+        with transaction.atomic():
+            if 'position' not in validated_data and pos_name is not None:
+                company = validated_data.get('company') or instance.company
+                validated_data['position'] = Position.objects.filter(company=company, name=pos_name).first()
 
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-        instance.save()
+            for attr, value in validated_data.items():
+                setattr(instance, attr, value)
+            instance.save()
 
-        # 주보직 자동 동기화
-        if dept_name is not None or duty_name is not None:
-            self._sync_primary_assignment(instance, dept_name, duty_name)
-        return instance
+            # 주보직 자동 동기화
+            if dept_name is not None or duty_name is not None:
+                self._sync_primary_assignment(instance, dept_name, duty_name)
+            return instance
 
     def _sync_primary_assignment(self, staff, dept_name, duty_name):
         company = staff.company
@@ -577,18 +627,32 @@ class StaffSerializer(serializers.ModelSerializer):
 
         primary = staff.assignments.filter(is_primary=True).first()
         if primary:
-            primary.department = dept
-            primary.duty = duty
-            primary.save()
+            existing_dup = StaffAssignment.objects.filter(
+                staff=staff, department=dept, duty=duty
+            ).exclude(pk=primary.pk).first()
+            if existing_dup:
+                existing_dup.is_primary = True
+                existing_dup.save()
+            else:
+                primary.department = dept
+                primary.duty = duty
+                primary.save()
         else:
-            StaffAssignment.objects.create(
-                company=company,
-                staff=staff,
-                department=dept,
-                duty=duty,
-                is_primary=True,
-                assigned_tasks='기본 주보직',
-            )
+            existing_assign = StaffAssignment.objects.filter(
+                staff=staff, department=dept, duty=duty
+            ).first()
+            if existing_assign:
+                existing_assign.is_primary = True
+                existing_assign.save()
+            else:
+                StaffAssignment.objects.create(
+                    company=company,
+                    staff=staff,
+                    department=dept,
+                    duty=duty,
+                    is_primary=True,
+                    assigned_tasks='기본 주보직',
+                )
 
 
 # Promotion & Evaluation -----------------------------------------------------------
@@ -643,6 +707,11 @@ class StaffEvaluationSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'evaluator': '1차 평가자의 소속 회사가 일치하지 않습니다.'})
             if reviewer and reviewer.company_id != company.pk:
                 raise serializers.ValidationError({'reviewer': '2차 평가자의 소속 회사가 일치하지 않습니다.'})
+        score = attrs.get('score', getattr(self.instance, 'score', None) if self.instance else None)
+        if score is not None and (score < Decimal('0') or score > Decimal('100')):
+            raise serializers.ValidationError({'score': '평가 점수는 0에서 100 사이여야 합니다.'})
+        if staff and evaluator and staff.pk == evaluator.pk:
+            raise serializers.ValidationError({'evaluator': '본인을 1차 평가자로 지정할 수 없습니다.'})
         return attrs
 
 

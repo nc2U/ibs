@@ -738,4 +738,337 @@ class CompanySecurityAndOptimizationTests(APITestCase):
         self.assertTrue(Company.objects.filter(pk=self.company_1.pk).exists())
 
 
+class CompanyHardeningRegressionTests(APITestCase):
+    """정밀검사 후속 보안 격리·무결성·유효성 검증 회귀 테스트"""
+
+    def setUp(self):
+        from datetime import date
+        from work.models import IssueProject, Member, Permission, Role
+
+        self.admin = User.objects.create_superuser(
+            username='hardening_admin',
+            email='hardening_admin@test.com',
+            password='password123',
+        )
+        self.company_1 = Company.objects.create(
+            name='하드닝컴퍼니1',
+            tax_number='111-11-11111',
+            ceo='대표1',
+            org_number='111111-1111111',
+        )
+        self.company_2 = Company.objects.create(
+            name='하드닝컴퍼니2',
+            tax_number='222-22-22222',
+            ceo='대표2',
+            org_number='222222-2222222',
+        )
+        self.company_3 = Company.objects.create(
+            name='하드닝컴퍼니3',
+            tax_number='333-33-33333',
+            ceo='대표3',
+            org_number='333333-3333333',
+        )
+
+        self.hq_ip_1 = IssueProject.objects.create(
+            company=self.company_1,
+            type='1',
+            name='HQ1',
+            slug='hardening-hq-1',
+            creator=self.admin,
+        )
+        self.hq_ip_2 = IssueProject.objects.create(
+            company=self.company_2,
+            type='1',
+            name='HQ2',
+            slug='hardening-hq-2',
+            creator=self.admin,
+        )
+
+        perm_read, _ = Permission.objects.get_or_create(
+            code='hq.hr_work.read',
+            defaults={'module': 'hr_work', 'name': '인사 조회', 'is_for_hq': True},
+        )
+        perm_create, _ = Permission.objects.get_or_create(
+            code='hq.hr_work.create',
+            defaults={'module': 'hr_work', 'name': '인사 등록', 'is_for_hq': True},
+        )
+        role_hr = Role.objects.create(name='HR담당', creator=self.admin)
+        role_hr.permissions.add(perm_read, perm_create)
+
+        self.user_no_perm = User.objects.create_user(
+            username='no_hr_perm',
+            email='no_hr_perm@test.com',
+            password='password123',
+        )
+        self.user_hr = User.objects.create_user(
+            username='hr_user',
+            email='hr_user@test.com',
+            password='password123',
+        )
+        Member.objects.create(user=self.user_hr, project=self.hq_ip_1).roles.add(role_hr)
+        Member.objects.create(user=self.user_hr, project=self.hq_ip_2).roles.add(role_hr)
+
+        self.work_mgr = User.objects.create_user(
+            username='work_mgr_only',
+            email='work_mgr_only@test.com',
+            password='password123',
+            work_manager=True,
+        )
+        Member.objects.create(user=self.work_mgr, project=self.hq_ip_1).roles.add(role_hr)
+
+        self.dept_a = Department.objects.create(company=self.company_1, name='개발팀')
+        self.dept_b = Department.objects.create(company=self.company_1, name='경영팀')
+        self.staff_1 = Staff.objects.create(
+            company=self.company_1,
+            user=self.user_hr,
+            name='홍길동',
+            id_number='900101-1234567',
+            personal_phone='010-1111-2222',
+            date_join=date(2020, 1, 1),
+            department=self.dept_a,
+        )
+        self.staff_2 = Staff.objects.create(
+            company=self.company_1,
+            user=self.work_mgr,
+            name='김매니저',
+            id_number='910202-2345678',
+            personal_phone='010-3333-4444',
+            date_join=date(2021, 1, 1),
+            department=self.dept_b,
+        )
+
+    def test_sensitive_hr_excel_exports_require_hr_read_and_safe_int(self):
+        from django.test import RequestFactory
+        from _excel.mixins import _TodayProxy
+        from company.exports.excel import (
+            TODAY,
+            ExportAppointments,
+            ExportStaffEvaluations,
+            ExportStaffRewards,
+        )
+
+        self.assertIsInstance(TODAY, _TodayProxy)
+        rf = RequestFactory()
+
+        req_denied = rf.get(f'/excel/evaluations/?company={self.company_1.pk}')
+        req_denied.user = self.user_no_perm
+        res_denied = ExportStaffEvaluations().get(req_denied)
+        self.assertEqual(res_denied.status_code, 403)
+
+        for view_cls in (ExportStaffEvaluations, ExportStaffRewards, ExportAppointments):
+            req_ok = rf.get(
+                f'/excel/export/?company={self.company_1.pk}&eval_year=abc&staff=bad&sort=bad'
+            )
+            req_ok.user = self.user_hr
+            res_ok = view_cls().get(req_ok)
+            self.assertEqual(res_ok.status_code, 200)
+
+    def test_work_manager_cannot_bypass_id_number_masking_or_search(self):
+        from io import BytesIO
+        import openpyxl
+        from django.test import RequestFactory
+        from company.exports.excel import ExportStaffs
+
+        self.client.force_authenticate(user=self.work_mgr)
+        res_list = self.client.get(f'/api/v1/staff/?company={self.company_1.pk}')
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        rows = res_list.data.get('results', res_list.data)
+        self.assertTrue(any('******' in r['id_number'] for r in rows))
+        self.assertFalse(any('1234567' in r['id_number'] for r in rows))
+
+        res_search = self.client.get(f'/api/v1/staff/?company={self.company_1.pk}&search=1234567')
+        self.assertEqual(res_search.status_code, status.HTTP_200_OK)
+        search_rows = res_search.data.get('results', res_search.data)
+        self.assertEqual(len(search_rows), 0)
+
+        rf = RequestFactory()
+        req_xls = rf.get(f'/excel/staffs/?company={self.company_1.pk}')
+        req_xls.user = self.work_mgr
+        res_xls = ExportStaffs().get(req_xls)
+        self.assertEqual(res_xls.status_code, 200)
+        wb = openpyxl.load_workbook(BytesIO(res_xls.content))
+        ws = wb.active
+        cell_values = [str(val) for row in ws.iter_rows(values_only=True) for val in row if val is not None]
+        self.assertFalse(any('1234567' in val for val in cell_values))
+
+    def test_multi_hq_member_cannot_create_department_for_unauthorized_company(self):
+        self.client.force_authenticate(user=self.user_hr)
+        res = self.client.post(
+            '/api/v1/department/',
+            {'company': self.company_3.pk, 'name': '비인가부서'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_personnel_order_resave_and_assignment_promotion(self):
+        from datetime import date
+        from company.models import DutyTitle, PersonnelOrder, StaffAssignment
+
+        duty_lead = DutyTitle.objects.create(company=self.company_1, name='팀장')
+        StaffAssignment.objects.create(
+            company=self.company_1,
+            staff=self.staff_1,
+            department=self.dept_a,
+            duty=None,
+            is_primary=True,
+        )
+        concurrent = StaffAssignment.objects.create(
+            company=self.company_1,
+            staff=self.staff_1,
+            department=self.dept_b,
+            duty=duty_lead,
+            is_primary=False,
+        )
+
+        order = PersonnelOrder.objects.create(
+            company=self.company_1,
+            staff=self.staff_1,
+            order_type='30',
+            order_date=date(2025, 3, 1),
+            new_department=self.dept_b,
+            new_duty=duty_lead,
+            is_processed=True,
+        )
+        self.staff_1.refresh_from_db()
+        concurrent.refresh_from_db()
+        self.assertEqual(self.staff_1.department_id, self.dept_b.pk)
+        self.assertTrue(concurrent.is_primary)
+        self.assertFalse(
+            StaffAssignment.objects.get(staff=self.staff_1, department=self.dept_a, duty=None).is_primary
+        )
+
+        # 후속 인사이동 이후 기존 발령 사유만 수정 저장해도 이전 부서로 되돌아가지 않아야 함
+        self.staff_1.department = self.dept_a
+        self.staff_1.save(update_fields=['department'])
+        order.description = '메모만 수정'
+        order.save()
+        self.staff_1.refresh_from_db()
+        self.assertEqual(self.staff_1.department_id, self.dept_a.pk)
+
+    def test_department_delete_recalculates_child_and_grandchild_levels(self):
+        root = Department.objects.create(company=self.company_1, name='상위본부')
+        child = Department.objects.create(company=self.company_1, name='하위팀', upper_depart=root)
+        grandchild = Department.objects.create(company=self.company_1, name='하위파트', upper_depart=child)
+        self.assertEqual(root.level, 1)
+        self.assertEqual(child.level, 2)
+        self.assertEqual(grandchild.level, 3)
+
+        root.delete()
+        child.refresh_from_db()
+        grandchild.refresh_from_db()
+        self.assertIsNone(child.upper_depart)
+        self.assertEqual(child.level, 1)
+        self.assertEqual(grandchild.level, 2)
+
+    def test_serializer_validations_and_executive_search(self):
+        from company.models import ExecutiveRank
+
+        self.client.force_authenticate(user=self.admin)
+
+        res_leave = self.client.post(
+            '/api/v1/staff-leave-usage/',
+            {
+                'company': self.company_1.pk,
+                'staff': self.staff_1.pk,
+                'leave_type': 'annual',
+                'start_date': '2025-04-01',
+                'end_date': '2025-04-01',
+                'deduction_days': '-1.00',
+            },
+            format='json',
+        )
+        self.assertEqual(res_leave.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_eval_score = self.client.post(
+            '/api/v1/staff-evaluation/',
+            {
+                'company': self.company_1.pk,
+                'staff': self.staff_1.pk,
+                'evaluator': self.staff_2.pk,
+                'eval_year': 2025,
+                'eval_period': 'yearly',
+                'grade': 'S',
+                'score': '105.00',
+            },
+            format='json',
+        )
+        self.assertEqual(res_eval_score.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_eval_self = self.client.post(
+            '/api/v1/staff-evaluation/',
+            {
+                'company': self.company_1.pk,
+                'staff': self.staff_1.pk,
+                'evaluator': self.staff_1.pk,
+                'eval_year': 2025,
+                'eval_period': 'yearly',
+                'grade': 'A',
+                'score': '90.00',
+            },
+            format='json',
+        )
+        self.assertEqual(res_eval_self.status_code, status.HTTP_400_BAD_REQUEST)
+
+        rank = ExecutiveRank.objects.create(company=self.company_1, code='E1', name='사외이사')
+        res_exec_bad = self.client.post(
+            '/api/v1/executive/',
+            {
+                'company': self.company_1.pk,
+                'rank': rank.pk,
+                'name': '잘못된임기',
+                'term_start': '2025-05-01',
+                'term_end': '2025-01-01',
+            },
+            format='json',
+        )
+        self.assertEqual(res_exec_bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_exec_ok = self.client.post(
+            '/api/v1/executive/',
+            {
+                'company': self.company_1.pk,
+                'rank': rank.pk,
+                'name': '김외부사외이사',
+                'executive_type': 'outside',
+                'term_start': '2025-01-01',
+                'term_end': '2027-01-01',
+            },
+            format='json',
+        )
+        self.assertEqual(res_exec_ok.status_code, status.HTTP_201_CREATED)
+
+        res_exec_search = self.client.get('/api/v1/executive/?search=김외부')
+        self.assertEqual(res_exec_search.status_code, status.HTTP_200_OK)
+        exec_rows = res_exec_search.data.get('results', res_exec_search.data)
+        self.assertGreaterEqual(len(exec_rows), 1)
+        self.assertTrue(any(r.get('name') == '김외부사외이사' for r in exec_rows))
+
+    def test_company_seal_admin_extract_permissions_and_unknown_task_id(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.core.exceptions import PermissionDenied
+        from django.test import RequestFactory
+        from company.admin import CompanySealAdmin
+        from company.models import CompanySeal
+
+        rf = RequestFactory()
+        seal_admin = CompanySealAdmin(CompanySeal, AdminSite())
+
+        staff_no_perm = User.objects.create_user(
+            username='staff_no_seal_perm',
+            email='staff_no_seal@test.com',
+            password='password123',
+            is_staff=True,
+        )
+        req_denied = rf.post('/admin/company/companyseal/extract-scan/')
+        req_denied.user = staff_no_perm
+        with self.assertRaises(PermissionDenied):
+            seal_admin.extract_scan_view(req_denied)
+
+        req_status = rf.get('/admin/company/companyseal/extract-scan/status/unknown-task-id/')
+        req_status.user = self.admin
+        res_status = seal_admin.extract_scan_status_view(req_status, 'unknown-task-id')
+        self.assertEqual(res_status.status_code, 404)
+
+
+
 

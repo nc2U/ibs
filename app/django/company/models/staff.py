@@ -13,7 +13,7 @@ class Staff(models.Model):
     company = models.ForeignKey(Company, on_delete=models.CASCADE, related_name='staffs', verbose_name='회사')
     SORT_CHOICES = (('1', '임원'), ('2', '직원'))
     sort = models.CharField('구분', max_length=1, choices=SORT_CHOICES, default='1')
-    user = models.OneToOneField('accounts.User', on_delete=models.DO_NOTHING, null=True,
+    user = models.OneToOneField('accounts.User', on_delete=models.SET_NULL, null=True,
                                 blank=True, verbose_name='유저 정보')
     name = models.CharField('직원 성명', max_length=10, db_index=True)
     id_number = models.CharField('주민등록번호', max_length=14)
@@ -189,9 +189,21 @@ class PersonnelOrder(models.Model):
 
     def save(self, *args, **kwargs):
         with transaction.atomic():
+            should_process = False
+            if self.is_processed and self.staff_id:
+                if not self.pk:
+                    should_process = True
+                else:
+                    was_processed = (
+                        PersonnelOrder.objects.filter(pk=self.pk)
+                        .values_list('is_processed', flat=True)
+                        .first()
+                    )
+                    should_process = not was_processed
+
             super().save(*args, **kwargs)
-            if self.is_processed and self.staff:
-                # 발령에 따른 Staff/StaffAssignment 상태 자동 동기화
+            if should_process and self.staff:
+                # 발령에 따른 Staff/StaffAssignment 상태 자동 동기화 (최초 반영 또는 미반영→반영 전환 시에만 1회 실행)
                 staff = self.staff
                 if self.new_grade:
                     staff.grade = self.new_grade
@@ -213,20 +225,38 @@ class PersonnelOrder(models.Model):
                 if self.new_department or self.new_duty:
                     primary_assign = staff.assignments.filter(is_primary=True).first()
                     if primary_assign:
-                        if self.new_department:
-                            primary_assign.department = self.new_department
-                        if self.new_duty:
-                            primary_assign.duty = self.new_duty
-                        primary_assign.save()
+                        target_dept = self.new_department or primary_assign.department
+                        target_duty = self.new_duty if self.new_duty is not None else primary_assign.duty
+                        existing_dup = StaffAssignment.objects.filter(
+                            staff=staff,
+                            department=target_dept,
+                            duty=target_duty,
+                        ).exclude(pk=primary_assign.pk).first()
+                        if existing_dup:
+                            existing_dup.is_primary = True
+                            existing_dup.save()
+                        else:
+                            primary_assign.department = target_dept
+                            primary_assign.duty = target_duty
+                            primary_assign.save()
                     elif self.new_department:
-                        StaffAssignment.objects.create(
-                            company=self.company,
+                        existing_assign = StaffAssignment.objects.filter(
                             staff=staff,
                             department=self.new_department,
                             duty=self.new_duty,
-                            is_primary=True,
-                            assigned_tasks=self.description or '발령 보직'
-                        )
+                        ).first()
+                        if existing_assign:
+                            existing_assign.is_primary = True
+                            existing_assign.save()
+                        else:
+                            StaffAssignment.objects.create(
+                                company=self.company,
+                                staff=staff,
+                                department=self.new_department,
+                                duty=self.new_duty,
+                                is_primary=True,
+                                assigned_tasks=self.description or '발령 보직'
+                            )
 
 
 # 직원 경력 사항 (입사 전 및 사외 주요 경력)

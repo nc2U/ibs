@@ -1,4 +1,5 @@
 import base64
+import io
 import os
 import tempfile
 
@@ -7,12 +8,14 @@ from django.conf import settings
 from django.contrib import admin
 from django.contrib import messages
 from django.core.cache import cache
+from django.core.exceptions import PermissionDenied
 from django.core.files.base import ContentFile
 from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import render, redirect
 from django.urls import path
 from import_export.admin import ImportExportMixin
+from PIL import Image
 
 from .models import (
     Company, Logo, CompanySeal, Department, JobGrade, Position, DutyTitle,
@@ -108,14 +111,17 @@ class CompanySealAdmin(ImportExportMixin, admin.ModelAdmin):
         ]
         return custom_urls + urls
 
-    @staticmethod
-    def extract_scan_status_view(request, task_id):
-        """Celery 비동기 작업 상태를 JSON으로 반환"""
+    def extract_scan_status_view(self, request, task_id):
+        """Celery 비동기 작업 상태를 JSON으로 반환 (권한 및 등록된 작업 ID 검증)"""
+        if not (self.has_add_permission(request) or self.has_view_permission(request)):
+            raise PermissionDenied
 
         cache_key = f"seal_extraction_{task_id}"
         cached_result = cache.get(cache_key)
+        if cached_result is None:
+            return JsonResponse({'status': 'NOT_FOUND', 'error': '유효하지 않거나 만료된 작업 ID입니다.'}, status=404)
 
-        if cached_result:
+        if cached_result.get('status') in ('SUCCESS', 'FAILURE'):
             return JsonResponse(cached_result)
 
         async_res = AsyncResult(task_id)
@@ -125,9 +131,11 @@ class CompanySealAdmin(ImportExportMixin, admin.ModelAdmin):
             else:
                 return JsonResponse({'status': 'FAILURE', 'error': str(async_res.result)})
 
-        return JsonResponse({'status': 'PROGRESS', 'message': '인장 감지 및 이미지 분석 중...'})
+        return JsonResponse(cached_result)
 
     def extract_scan_view(self, request):
+        if not self.has_add_permission(request):
+            raise PermissionDenied
 
         companies = Company.objects.all().order_by('-is_default', 'id')
         duties = DutyTitle.objects.all().order_by('id')
@@ -144,6 +152,11 @@ class CompanySealAdmin(ImportExportMixin, admin.ModelAdmin):
 
                 if not company_id or not scan_file:
                     messages.error(request, '회사와 스캔 파일(PDF 또는 이미지)을 모두 선택해주세요.')
+                    return redirect('admin:company_companyseal_extract_scan')
+
+                allowed_exts = ('.pdf', '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff')
+                if not scan_file.name.lower().endswith(allowed_exts):
+                    messages.error(request, 'PDF 또는 이미지 파일(PNG, JPG 등)만 업로드할 수 있습니다.')
                     return redirect('admin:company_companyseal_extract_scan')
 
                 if scan_file.size > 25 * 1024 * 1024:
@@ -177,6 +190,11 @@ class CompanySealAdmin(ImportExportMixin, admin.ModelAdmin):
                         try:
                             celery_task = extract_seals_task.delay(tmp_file.name, is_pdf=is_pdf)
                             task_id = celery_task.id
+                            cache.set(
+                                f"seal_extraction_{task_id}",
+                                {'status': 'PROGRESS', 'message': '인장 감지 및 이미지 분석 중...'},
+                                timeout=600,
+                            )
                             return render(request, 'admin/company/companyseal/extract_scan.html', {
                                 **self.admin_site.each_context(request),
                                 'opts': opts,
@@ -186,7 +204,7 @@ class CompanySealAdmin(ImportExportMixin, admin.ModelAdmin):
                                 'seal_types': seal_types,
                                 'duties': duties,
                             })
-                        except Exception as celery_err:
+                        except Exception:
                             # Celery 브로커 연결 실패 시 동기로 처리
                             pass
 
@@ -244,10 +262,14 @@ class CompanySealAdmin(ImportExportMixin, admin.ModelAdmin):
                             if not name or not b64_data:
                                 continue
 
-                            # Base64 헤더 제거 후 디코딩
+                            # Base64 헤더 제거 후 디코딩 및 이미지 유효성 검증
                             if ',' in b64_data:
                                 b64_data = b64_data.split(',', 1)[1]
-                            png_bytes = base64.b64decode(b64_data)
+                            png_bytes = base64.b64decode(b64_data, validate=True)
+                            if len(png_bytes) > 10 * 1024 * 1024:
+                                raise ValueError('인장 이미지 크기는 10MB를 초과할 수 없습니다.')
+                            with Image.open(io.BytesIO(png_bytes)) as img:
+                                img.verify()
 
                             duty_obj = (
                                 DutyTitle.objects.filter(pk=final_duty_id, company=target_company).first()
@@ -332,7 +354,7 @@ class ExecutiveAdmin(ImportExportMixin, admin.ModelAdmin):
     list_display_links = ('staff',)
     list_select_related = ('company', 'staff', 'rank')
     list_filter = ('company', 'rank', 'executive_type', 'is_registered', 'is_standing', 'represent_type')
-    search_fields = ('staff__name', 'rank__name', 'note')
+    search_fields = ('staff__name', 'name', 'rank__name', 'note')
     raw_id_fields = ('staff',)
 
 

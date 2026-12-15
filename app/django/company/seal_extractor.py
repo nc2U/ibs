@@ -47,6 +47,9 @@ def _find_connected_components(binary_grid):
     return components
 
 
+MAX_IMAGE_PIXELS = 40_000_000
+
+
 def extract_seals_from_file(file_content_bytes, is_pdf=True, min_area=300):
     """
     스캔된 A4 PDF 또는 이미지에서 붉은색 인장들을 감지하여 각각 투명 배경 PNG 이미지로 추출 (SciPy 의존성 제로)
@@ -62,14 +65,22 @@ def extract_seals_from_file(file_content_bytes, is_pdf=True, min_area=300):
     # 1. 원본 이미지 로드
     if is_pdf:
         pdf = pdfium.PdfDocument(file_content_bytes)
-        if len(pdf) == 0:
-            raise ValueError("PDF 파일에 페이지가 없습니다.")
-        page = pdf[0]
-        pil_img = page.render(scale=3).to_pil().convert('RGB')
+        try:
+            if len(pdf) == 0:
+                raise ValueError("PDF 파일에 페이지가 없습니다.")
+            page = pdf[0]
+            pil_img = page.render(scale=3).to_pil().convert('RGB')
+        finally:
+            pdf.close()
     else:
-        pil_img = Image.open(io.BytesIO(file_content_bytes)).convert('RGB')
+        with Image.open(io.BytesIO(file_content_bytes)) as opened_img:
+            if opened_img.width * opened_img.height > MAX_IMAGE_PIXELS:
+                raise ValueError("이미지 해상도가 허용 범위를 초과했습니다.")
+            pil_img = opened_img.convert('RGB')
 
     width, height = pil_img.size
+    if width * height > MAX_IMAGE_PIXELS:
+        raise ValueError("이미지 해상도가 허용 범위를 초과했습니다.")
     img_np = np.array(pil_img)
 
     # 2. 붉은색(인주) 마스크 생성

@@ -10,19 +10,30 @@ from django.core import serializers
 from django.db.models import Q
 from django.http import HttpResponse
 
-from _excel.mixins import ExcelExportMixin
+from _excel.mixins import ExcelExportMixin, TODAY
 from company.models import (Company, Staff, Department, JobGrade, Position, DutyTitle,
                             ExecutiveRank, Executive, PersonnelOrder, StaffCareer, StaffCertificate,
                             StaffRewardPunishment, StaffLeaveQuota, StaffLeaveUsage, StaffEvaluation,
                             PromotionPolicy, PromotionCandidate)
-TODAY = datetime.date.today().strftime('%Y-%m-%d')
+
 
 class CompanyExportMixin(ExcelExportMixin):
     """
     회사 관련 Excel 내보내기 공통 믹스인
     - 회사 ID 파라미터 유효성 검증 (누락 시 400, 존재하지 않거나 잘못된 형식 시 404)
     - 멀티테넌트 데이터 접근 권한 검증 (슈퍼유저가 아닌 경우 본인 소속 회사 또는 본사 워크스페이스 소속 여부 확인, 불일치 시 403)
+    - 민감 HR 내보내기(require_hr_read=True)는 본사 워크스페이스(type='1')의 hq.hr_work.read 권한 필수 검증
     """
+    require_hr_read = False
+
+    @staticmethod
+    def _safe_int(val):
+        if val is None or val == '' or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (ValueError, TypeError):
+            return None
 
     def get_company_or_error(self, request):
         company_id = request.GET.get('company')
@@ -51,6 +62,12 @@ class CompanyExportMixin(ExcelExportMixin):
 
             if company.pk not in user_company_ids:
                 return None, HttpResponse("해당 회사의 데이터를 내보낼 권한이 없습니다.", status=403, content_type='text/plain; charset=utf-8')
+
+            if self.require_hr_read:
+                hq_ip = IssueProject.objects.filter(company=company, type='1').exclude(status='9').first()
+                user_perms = set(hq_ip.get_user_permissions(user)) if hq_ip else set()
+                if 'hq.hr_work.read' not in user_perms:
+                    return None, HttpResponse("해당 인사 데이터를 내보낼 권한(hq.hr_work.read)이 없습니다.", status=403, content_type='text/plain; charset=utf-8')
 
         return company, None
 
@@ -129,15 +146,15 @@ class ExportStaffs(CompanyExportMixin):
 
         # get query list
         sort = request.GET.get('sort')
-        department = request.GET.get('department')
-        grade = request.GET.get('grade')
-        position = request.GET.get('position')
-        duty = request.GET.get('duty')
+        department = self._safe_int(request.GET.get('department'))
+        grade = self._safe_int(request.GET.get('grade'))
+        position = self._safe_int(request.GET.get('position'))
+        duty = self._safe_int(request.GET.get('duty'))
         status = request.GET.get('status')
         search = request.GET.get('search')
 
         user = getattr(request, 'user', None)
-        is_admin = user and (user.is_superuser or getattr(user, 'work_manager', False))
+        is_admin = bool(user and user.is_superuser)
 
         obj_list = obj_list.filter(sort=sort) if sort else obj_list
         obj_list = obj_list.filter(assignments__department_id=department).distinct() if department else obj_list
@@ -268,7 +285,7 @@ class ExportDeparts(CompanyExportMixin):
 
         # 4. Body
         # Get some data to write to the spreadsheet.
-        upper_depart = request.GET.get('upper_depart')
+        upper_depart = self._safe_int(request.GET.get('upper_depart'))
         search = request.GET.get('search')
         obj_list = Department.objects.filter(company=company)
 
@@ -802,7 +819,7 @@ class ExportExecutives(CompanyExportMixin):
         # 4. Body
         obj_list = Executive.objects.filter(company=company).select_related('staff', 'rank')
 
-        rank = request.GET.get('rank')
+        rank = self._safe_int(request.GET.get('rank'))
         executive_type = request.GET.get('executive_type')
         is_registered = request.GET.get('is_registered')
         is_standing = request.GET.get('is_standing')
@@ -871,6 +888,7 @@ class ExportExecutives(CompanyExportMixin):
 
 class ExportAppointments(CompanyExportMixin):
     """인사 발령 이력 목록"""
+    require_hr_read = True
 
     def get(self, request):
         # 워크북 생성
@@ -934,9 +952,9 @@ class ExportAppointments(CompanyExportMixin):
             'new_department', 'new_grade', 'new_position', 'new_duty'
         )
 
-        staff = request.GET.get('staff')
+        staff = self._safe_int(request.GET.get('staff'))
         order_type = request.GET.get('order_type')
-        department = request.GET.get('department')
+        department = self._safe_int(request.GET.get('department'))
         search = request.GET.get('search')
 
         if staff:
@@ -993,6 +1011,7 @@ class ExportAppointments(CompanyExportMixin):
 
 class ExportStaffCareers(CompanyExportMixin):
     """직원 이전 경력 이력 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('직원_경력_이력')
@@ -1040,7 +1059,7 @@ class ExportStaffCareers(CompanyExportMixin):
             worksheet.write(row_num, col_num, title, h_format)
 
         obj_list = StaffCareer.objects.filter(company=company).select_related('staff')
-        staff = request.GET.get('staff')
+        staff = self._safe_int(request.GET.get('staff'))
         search = request.GET.get('search')
         if staff:
             obj_list = obj_list.filter(staff_id=staff)
@@ -1085,6 +1104,7 @@ class ExportStaffCareers(CompanyExportMixin):
 
 class ExportStaffCertificates(CompanyExportMixin):
     """직원 자격 및 면허 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('직원_자격면허')
@@ -1132,7 +1152,7 @@ class ExportStaffCertificates(CompanyExportMixin):
             worksheet.write(row_num, col_num, title, h_format)
 
         obj_list = StaffCertificate.objects.filter(company=company).select_related('staff')
-        staff = request.GET.get('staff')
+        staff = self._safe_int(request.GET.get('staff'))
         search = request.GET.get('search')
         if staff:
             obj_list = obj_list.filter(staff_id=staff)
@@ -1177,6 +1197,7 @@ class ExportStaffCertificates(CompanyExportMixin):
 
 class ExportStaffRewards(CompanyExportMixin):
     """직원 상벌 이력 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('직원_상벌이력')
@@ -1223,7 +1244,7 @@ class ExportStaffRewards(CompanyExportMixin):
             worksheet.write(row_num, col_num, title, h_format)
 
         obj_list = StaffRewardPunishment.objects.filter(company=company).select_related('staff')
-        staff = request.GET.get('staff')
+        staff = self._safe_int(request.GET.get('staff'))
         sort = request.GET.get('sort')
         search = request.GET.get('search')
         if staff:
@@ -1270,6 +1291,7 @@ class ExportStaffRewards(CompanyExportMixin):
 
 class ExportStaffLeaveQuotas(CompanyExportMixin):
     """직원 연차 부여 및 잔여 현황 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('연차_부여_잔여')
@@ -1321,16 +1343,13 @@ class ExportStaffLeaveQuotas(CompanyExportMixin):
         obj_list = StaffLeaveQuota.objects.filter(company=company).select_related(
             'staff'
         ).prefetch_related('staff__leave_usages')
-        staff = request.GET.get('staff')
-        year = request.GET.get('year')
+        staff = self._safe_int(request.GET.get('staff'))
+        year = self._safe_int(request.GET.get('year'))
         search = request.GET.get('search')
         if staff:
             obj_list = obj_list.filter(staff_id=staff)
         if year:
-            try:
-                obj_list = obj_list.filter(year=int(year))
-            except (ValueError, TypeError):
-                pass
+            obj_list = obj_list.filter(year=year)
         if search:
             obj_list = obj_list.filter(
                 Q(staff__name__icontains=search) |
@@ -1376,6 +1395,7 @@ class ExportStaffLeaveQuotas(CompanyExportMixin):
 
 class ExportStaffLeaveUsages(CompanyExportMixin):
     """직원 휴가/연차 사용 내역 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('휴가_사용_내역')
@@ -1422,7 +1442,7 @@ class ExportStaffLeaveUsages(CompanyExportMixin):
             worksheet.write(row_num, col_num, title, h_format)
 
         obj_list = StaffLeaveUsage.objects.filter(company=company).select_related('staff')
-        staff = request.GET.get('staff')
+        staff = self._safe_int(request.GET.get('staff'))
         leave_type = request.GET.get('leave_type')
         start_date = request.GET.get('start_date')
         end_date = request.GET.get('end_date')
@@ -1484,6 +1504,7 @@ class ExportStaffLeaveUsages(CompanyExportMixin):
 
 class ExportStaffAttendanceStatus(CompanyExportMixin):
     """직원 연차 및 근태 현황 종합 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('근태_현황_종합')
@@ -1537,7 +1558,7 @@ class ExportStaffAttendanceStatus(CompanyExportMixin):
         staff_list = Staff.objects.filter(company=company).select_related(
             'position', 'grade'
         ).prefetch_related('assignments__department')
-        department = request.GET.get('department')
+        department = self._safe_int(request.GET.get('department'))
         status = request.GET.get('status')
         search = request.GET.get('search')
 
@@ -1598,6 +1619,7 @@ class ExportStaffAttendanceStatus(CompanyExportMixin):
 
 class ExportStaffEvaluations(CompanyExportMixin):
     """직원 인사/업적 평가 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('인사_평가_목록')
@@ -1649,10 +1671,10 @@ class ExportStaffEvaluations(CompanyExportMixin):
         obj_list = StaffEvaluation.objects.filter(company=company).select_related(
             'staff', 'staff__position', 'staff__grade', 'evaluator', 'reviewer'
         ).prefetch_related('staff__assignments__department')
-        eval_year = request.GET.get('eval_year')
+        eval_year = self._safe_int(request.GET.get('eval_year'))
         eval_period = request.GET.get('eval_period')
         grade = request.GET.get('grade')
-        staff = request.GET.get('staff')
+        staff = self._safe_int(request.GET.get('staff'))
         search = request.GET.get('search')
 
         if eval_year:
@@ -1708,6 +1730,7 @@ class ExportStaffEvaluations(CompanyExportMixin):
 
 class ExportPromotionCandidates(CompanyExportMixin):
     """승급 심사 대상 및 발령 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('승급_심사_목록')
@@ -1758,10 +1781,10 @@ class ExportPromotionCandidates(CompanyExportMixin):
         obj_list = PromotionCandidate.objects.filter(company=company).select_related(
             'staff', 'policy__current_grade', 'policy__target_grade'
         ).prefetch_related('staff__assignments__department')
-        eval_year = request.GET.get('eval_year')
+        eval_year = self._safe_int(request.GET.get('eval_year'))
         status = request.GET.get('status')
-        policy = request.GET.get('policy')
-        staff = request.GET.get('staff')
+        policy = self._safe_int(request.GET.get('policy'))
+        staff = self._safe_int(request.GET.get('staff'))
         search = request.GET.get('search')
 
         if eval_year:
@@ -1819,6 +1842,7 @@ class ExportPromotionCandidates(CompanyExportMixin):
 
 class ExportPromotionPolicies(CompanyExportMixin):
     """직급별 승급 기준 및 정책 목록"""
+    require_hr_read = True
 
     def get(self, request):
         output, workbook, worksheet = self.create_workbook('승급_정책_목록')
@@ -1866,8 +1890,8 @@ class ExportPromotionPolicies(CompanyExportMixin):
             worksheet.write(row_num, col_num, title, h_format)
 
         obj_list = PromotionPolicy.objects.filter(company=company).select_related('current_grade', 'target_grade')
-        current_grade = request.GET.get('current_grade')
-        target_grade = request.GET.get('target_grade')
+        current_grade = self._safe_int(request.GET.get('current_grade'))
+        target_grade = self._safe_int(request.GET.get('target_grade'))
         is_active = request.GET.get('is_active')
         search = request.GET.get('search')
 

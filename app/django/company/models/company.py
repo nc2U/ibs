@@ -103,8 +103,6 @@ class Company(models.Model):
                     rank_title = matched_exec.rank.name if matched_exec.rank and '대표' in matched_exec.rank.name else default_title
                     rep_type = matched_exec.represent_type
                 else:
-                    matched_staff = Staff.objects.filter(company=self, name=p).first()
-                    p_name = matched_staff.name if matched_staff else p
                     rank_title = '공동대표이사' if is_joint else '대표이사'
                     rep_type = 'joint' if is_joint else 'sole'
 
@@ -201,6 +199,20 @@ class CompanySeal(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.get_seal_type_display()})"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        super().clean()
+        errors = {}
+        if self.company_id:
+            if self.internal_manager_id and self.internal_manager.company_id != self.company_id:
+                errors['internal_manager'] = '사내 총괄 관리책임자의 소속 회사가 일치하지 않습니다.'
+            if self.final_approval_duty_id and self.final_approval_duty.company_id != self.company_id:
+                errors['final_approval_duty'] = '전결 직책 자격의 소속 회사가 일치하지 않습니다.'
+        if self.valid_from and self.valid_until and self.valid_from > self.valid_until:
+            errors['valid_until'] = '교부 만료일은 시작일 이후여야 합니다.'
+        if errors:
+            raise ValidationError(errors)
 
     @property
     def manager(self):

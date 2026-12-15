@@ -49,6 +49,18 @@ class Department(models.Model):
             if self.pk:
                 visited.add(self.pk)
 
+            # 0. ORM 직접 save 시에도 자기/순환 참조 방어
+            if self.upper_depart_id:
+                if self.pk and self.upper_depart_id == self.pk:
+                    raise ValidationError({'upper_depart': '자기 자신을 상위 부서로 지정할 수 없습니다.'})
+                parent = self.upper_depart
+                seen = {self.pk} if self.pk else set()
+                while parent:
+                    if parent.pk in seen:
+                        raise ValidationError({'upper_depart': '상위 부서 지정 시 순환 참조가 발생합니다.'})
+                    seen.add(parent.pk)
+                    parent = parent.upper_depart
+
             # 1. 상위 부서 유무에 따른 level 자동 계산
             if not self.upper_depart:
                 self.level = 1
@@ -61,6 +73,15 @@ class Department(models.Model):
             for sub in self.sub_departs.all():
                 if sub.pk not in visited and sub.level != self.level + 1:
                     sub.save(_visited_departs=visited)
+
+    def delete(self, *args, **kwargs):
+        with transaction.atomic():
+            child_ids = list(self.sub_departs.values_list('pk', flat=True))
+            result = super().delete(*args, **kwargs)
+            if child_ids:
+                for child in Department.objects.filter(pk__in=child_ids):
+                    child.save()
+            return result
 
 
 # 직급 모델 - 조직에서의 성장 단계(조직 내에서 사람의 역할·책임·성장단계·보상 수준을 일관된 기준으로 관리하기 위한 체계)
