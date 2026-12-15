@@ -260,6 +260,10 @@ class IbsModulePermission(ProjectPermission):
         if is_project_locked(issue_project):
             return False
 
+        # 1-B. 닫힘(2) 워크스페이스 — 슈퍼유저 포함 쓰기 차단 (읽기만 허용)
+        if is_project_closed(issue_project) and request.method not in permissions.SAFE_METHODS:
+            return False
+
         # 2. 슈퍼유저 전체 허용
         if request.user.is_superuser:
             return True
@@ -342,6 +346,15 @@ class IbsModulePermission(ProjectPermission):
                 prev_contract = getattr(obj, 'prev_contract', None)
                 if prev_contract is not None:
                     project_pk = getattr(prev_contract, 'project_id', None)
+
+            # curr_contractor 관계를 경유하는 모델 (승계 대기 양수인 Contractor 등) 역추적
+            if project_pk is None and hasattr(obj, 'curr_contractor'):
+                try:
+                    curr_suc = getattr(obj, 'curr_contractor', None)
+                    if curr_suc is not None and curr_suc.contract_id:
+                        project_pk = curr_suc.contract.project_id
+                except Exception:
+                    pass
 
             # contractor 관계를 경유하는 모델 (ContractFile, ContractDocument, Address, Contact, ConsultationLogs 등) 역추적
             if project_pk is None and hasattr(obj, 'contractor'):
@@ -437,6 +450,10 @@ class IbsModulePermission(ProjectPermission):
 
         # 1-A. 잠금보관(9) 워크스페이스는 슈퍼유저를 포함하여 비즈니스 데이터 접근 전면 차단
         if is_project_locked(issue_project):
+            return False
+
+        # 1-B. 닫힘(2) 워크스페이스 — 슈퍼유저 포함 쓰기 차단 (읽기만 허용)
+        if is_project_closed(issue_project) and request.method not in permissions.SAFE_METHODS:
             return False
 
         # 2. 슈퍼유저 전체 허용

@@ -17,7 +17,6 @@ SalesPriceByGT 변경 후 프로젝트 내 모든 계약의 가격 정보를 일
     python manage.py update_contract_prices --project 1 --verbosity 2
 """
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
 
 from contract.services import ContractPriceBulkUpdateService
 from project.models import Project
@@ -93,9 +92,9 @@ class Command(BaseCommand):
             self.stdout.write(f'- 유효한 계약 수: {validation_result["active_contracts_count"]}')
             self.stdout.write(f'- 유효성: {"✓" if validation_result["is_valid"] else "✗"}')
 
-        if not validation_result['is_valid']:
+        if not validation_result['is_valid'] and not service.order_group_for_uncontracted:
             self.stdout.write(
-                self.style.ERROR('업데이트할 유효한 계약이 없습니다.')
+                self.style.ERROR('업데이트할 유효한 계약이나 미계약 대상 차수가 없습니다.')
             )
             return
 
@@ -136,11 +135,14 @@ class Command(BaseCommand):
             self.stdout.write('=== 계약 가격 일괄 업데이트 시작 ===')
 
             try:
-                with transaction.atomic():
-                    result = service.update_all_contract_prices()
+                result = service.update_all_contract_prices()
 
                 # 결과 출력
-                success_count = result['updated_count'] + result['created_count']
+                success_count = (
+                    result['updated_count']
+                    + result['created_count']
+                    + result.get('uncontracted_created_count', 0)
+                )
                 error_count = len(result['errors'])
 
                 if verbosity >= 1:
@@ -184,10 +186,3 @@ class Command(BaseCommand):
 
         if verbosity >= 1:
             self.stdout.write('\n=== 작업 완료 ===')
-
-    @staticmethod
-    def format_price(price):
-        """가격을 형식화하여 반환"""
-        if price is None:
-            return 'N/A'
-        return f'{price:,}원'

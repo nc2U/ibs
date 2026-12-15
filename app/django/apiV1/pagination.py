@@ -5,6 +5,7 @@ from rest_framework.response import Response
 class PageNumberPaginationBase(PageNumberPagination):
     """모든 커스텀 페이지네이션의 기본 클래스"""
     page_size_query_param = 'limit'
+    max_page_size = 500
 
     def get_paginated_response(self, data):
         return Response({
@@ -25,10 +26,12 @@ class LimitOffsetPaginationCustomBasic(LimitOffsetPagination):
 
 class PageNumberPaginationThreeThousand(PageNumberPaginationBase):
     page_size = 3000
+    max_page_size = 3000
 
 
 class PageNumberPaginationOneThousand(PageNumberPaginationBase):
     page_size = 1000
+    max_page_size = 1000
 
 
 class PageNumberPaginationFiveHundred(PageNumberPaginationBase):

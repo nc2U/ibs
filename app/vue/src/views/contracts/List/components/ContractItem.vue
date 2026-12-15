@@ -29,6 +29,7 @@ const changeTypeLabel = computed(() => {
     '1': '해지신청중',
     '2': '부적격확인중',
     '3': '승계진행중',
+    '4': '해지통보중',
   }
   return props.contract.contractor?.change_type
     ? typeMap[props.contract.contractor.change_type]
@@ -40,6 +41,7 @@ const changeTypeColor = computed(() => {
     '1': 'danger',
     '2': 'warning',
     '3': 'info',
+    '4': 'danger',
   }
   return props.contract.contractor?.change_type
     ? colorMap[props.contract.contractor.change_type]

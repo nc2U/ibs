@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.test import TestCase, RequestFactory
+from django.utils import timezone
 
 from _pdf.mixins import (
     PdfExportMixin,
@@ -119,7 +120,7 @@ class PdfExportMixinTests(TestCase):
 
     def test_today_proxy_is_dynamic(self):
         """TODAY 심볼 및 get_today()가 현재 날짜를 동적으로 반환하고 해시를 지원하는지 검증"""
-        current_today = datetime.date.today()
+        current_today = timezone.localdate()
         self.assertEqual(get_today(), current_today)
         self.assertEqual(str(TODAY), str(current_today))
         self.assertEqual(TODAY.year, current_today.year)
@@ -198,7 +199,7 @@ class DateUtilMixinTests(TestCase):
 
     def test_parse_date(self):
         self.assertEqual(DateUtilMixin.parse_date('2026-10-23'), datetime.date(2026, 10, 23))
-        self.assertEqual(DateUtilMixin.parse_date('invalid'), datetime.date.today())
+        self.assertEqual(DateUtilMixin.parse_date('invalid'), timezone.localdate())
         fallback = datetime.date(2020, 1, 1)
         self.assertEqual(DateUtilMixin.parse_date('invalid', default=fallback), fallback)
 

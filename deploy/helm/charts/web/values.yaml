@@ -31,6 +31,12 @@ imageCleaner:
   timeZone: "Asia/Seoul"
   image: "alpine:3.20"
 
+# PIPA expired RRN purge CronJob (daily 03:00 KST)
+rrnPurge:
+  enabled: true
+  schedule: "0 3 * * *"
+  timeZone: "Asia/Seoul"
+
 image:
   repository: nc2u/django
   tag: "latest" # Overridden by GitHub Actions with git SHA

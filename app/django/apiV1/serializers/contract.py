@@ -4,9 +4,11 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction
 from django.db.models import Sum
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from _utils.contract_price import get_contract_payment_plan
 from _utils.rrn_crypto import get_client_ip
+from apiV1.permissions._utils import get_project_ids_with_permission, is_project_closed, is_project_locked
 from contract.models import (OrderGroup, DocumentType, RequiredDocument, Contract, ContractPrice,
                              Contractor, ContractFile, ContractDocument, ContractDocumentFile,
                              ContractorAddress, ContractorContact, ContractorConsultationLogs,
@@ -14,12 +16,27 @@ from contract.models import (OrderGroup, DocumentType, RequiredDocument, Contrac
                              ContractorSensitiveInfo, ContractorSensitiveAccessLog)
 from contract.services import (ContractPriceUpdateService, ContractCreationService,
                                ContractUpdateService, ContractorReleaseService,
-                               ContractorSensitiveService)
+                               ContractorSensitiveService, clean_date_value)
 from items.models import HouseUnit, KeyUnit, UnitType
 from payment.models import InstallmentPaymentOrder
 from .accounts import SimpleUserSerializer
 from .items import SimpleUnitTypeSerializer
 from .payment import SimpleInstallmentOrderSerializer, SimpleOrderGroupSerializer
+
+
+def _ensure_contract_project_write_permission(request, project, perm_code: str):
+    """요청 사용자가 대상 프로젝트에 쓰기 권한이 있고 잠금/닫힘 상태가 아닌지 검증합니다."""
+    if not project:
+        return
+    issue_project = getattr(project, 'issue_project', None)
+    if is_project_locked(issue_project):
+        raise PermissionDenied('잠금보관 상태의 프로젝트 데이터는 변경할 수 없습니다.')
+    if is_project_closed(issue_project):
+        raise PermissionDenied('닫힘 상태의 프로젝트 데이터는 변경할 수 없습니다.')
+    user = getattr(request, 'user', None) if request else None
+    if user and user.is_authenticated and not (user.is_superuser or getattr(user, 'work_manager', False)):
+        if project.pk not in get_project_ids_with_permission(user, perm_code):
+            raise PermissionDenied('해당 프로젝트의 계약 데이터를 변경할 권한이 없습니다.')
 
 
 # Payment Summary Serializers -------------------------------------------------------
@@ -58,6 +75,29 @@ class OrderGroupSerializer(serializers.ModelSerializer):
         fields = ('pk', 'project', 'order_number', 'sort', 'sort_desc',
                   'name', 'is_default_for_uncontracted')
 
+    def validate(self, attrs):
+        project = attrs.get('project', self.instance.project if self.instance else None)
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            if (
+                Contract.objects.filter(order_group=self.instance).exists()
+                or ContractPrice.objects.filter(order_group=self.instance).exists()
+            ):
+                raise serializers.ValidationError({'project': '계약 또는 가격 정보가 연결된 차수의 프로젝트는 변경할 수 없습니다.'})
+
+        is_default = attrs.get(
+            'is_default_for_uncontracted',
+            self.instance.is_default_for_uncontracted if self.instance else False,
+        )
+        if is_default and project:
+            qs = OrderGroup.objects.filter(project=project, is_default_for_uncontracted=True)
+            if self.instance:
+                qs = qs.exclude(pk=self.instance.pk)
+            if qs.exists():
+                raise serializers.ValidationError({
+                    'is_default_for_uncontracted': '해당 프로젝트에는 이미 미계약세대 기본설정 차수가 존재합니다.'
+                })
+        return attrs
+
 
 class DocumentTypeSerializer(serializers.ModelSerializer):
     class Meta:
@@ -73,6 +113,12 @@ class RequiredDocumentSerializer(serializers.ModelSerializer):
         model = RequiredDocument
         fields = ('pk', 'project', 'sort', 'document_type', 'document_name', 'quantity',
                   'require_type', 'required', 'description', 'display_order')
+
+    def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            if self.instance.contractor_submissions.exists():
+                raise serializers.ValidationError({'project': '이미 제출 내역이 연결된 구비 서류의 프로젝트는 변경할 수 없습니다.'})
+        return attrs
 
 
 class HouseUnitInKeyUnitSerializer(serializers.ModelSerializer):
@@ -194,6 +240,20 @@ class ContractSerializer(serializers.ModelSerializer):
     class Meta:
         model = Contract
         fields = ('pk', 'project', 'order_group', 'unit_type', 'serial_number', 'is_active', 'is_completed')
+        read_only_fields = ('is_active',)
+
+    def validate(self, attrs):
+        project = attrs.get('project', self.instance.project if self.instance else None)
+        order_group = attrs.get('order_group', self.instance.order_group if self.instance else None)
+        unit_type = attrs.get('unit_type', self.instance.unit_type if self.instance else None)
+        if project:
+            if order_group and order_group.project_id != project.pk:
+                raise serializers.ValidationError({'order_group': '차수의 프로젝트가 계약의 프로젝트와 일치하지 않습니다.'})
+            if unit_type and unit_type.project_id != project.pk:
+                raise serializers.ValidationError({'unit_type': '유닛 타입의 프로젝트가 계약의 프로젝트와 일치하지 않습니다.'})
+        if self.instance and self.instance.key_unit_id and unit_type and self.instance.key_unit.unit_type_id != unit_type.pk:
+            raise serializers.ValidationError({'unit_type': '계약의 타입과 배정된 유닛의 타입이 일치하지 않습니다.'})
+        return attrs
 
     @transaction.atomic
     def update(self, instance, validated_data):
@@ -281,6 +341,7 @@ class ContractSetSerializer(serializers.ModelSerializer):
                   'contractprice',
                   'contractor', 'payments', 'last_paid_order', 'total_paid', 'order_group_desc', 'contract_files',
                   'updator')
+        read_only_fields = ('updator',)
 
     @staticmethod
     def get_order_group_sort(obj):  # '1': 조합모집 or '2': 일반분양
@@ -368,7 +429,16 @@ class ContractSetSerializer(serializers.ModelSerializer):
         return None
 
     def validate(self, attrs):
-        # 신규 계약 등록 시 serial_number 중복 검증
+        # 신규 계약 등록 시 serial_number 중복 검증 및 교차 프로젝트 FK 검증
+        project = attrs.get('project', self.instance.project if self.instance else None)
+        order_group = attrs.get('order_group', self.instance.order_group if self.instance else None)
+        unit_type = attrs.get('unit_type', self.instance.unit_type if self.instance else None)
+        if project:
+            if order_group and order_group.project_id != project.pk:
+                raise serializers.ValidationError({'order_group': '차수의 프로젝트가 계약의 프로젝트와 일치하지 않습니다.'})
+            if unit_type and unit_type.project_id != project.pk:
+                raise serializers.ValidationError({'unit_type': '유닛 타입의 프로젝트가 계약의 프로젝트와 일치하지 않습니다.'})
+
         serial_number = self.initial_data.get('serial_number')
         if not self.instance and serial_number and not str(serial_number).startswith('TEMP-'):
             if Contract.objects.filter(serial_number=serial_number).exists():
@@ -383,8 +453,14 @@ class ContractSetSerializer(serializers.ModelSerializer):
         Note: @transaction.atomic은 ContractCreationService.create_contract에 선언되어
         있으므로 여기서 중복 선언하지 않습니다.
         """
+        request = self.context['request']
         service = ContractCreationService()
-        return service.create_contract(self.initial_data, self.context['request'].user)
+        return service.create_contract(
+            self.initial_data,
+            request.user,
+            ip_address=get_client_ip(request),
+            request=request,
+        )
 
     def update(self, instance, validated_data):
         """간소화된 계약 수정 - 서비스 레이어 위임
@@ -392,8 +468,15 @@ class ContractSetSerializer(serializers.ModelSerializer):
         Note: @transaction.atomic은 ContractUpdateService.update_contract에 선언되어
         있으므로 여기서 중복 선언하지 않습니다.
         """
+        request = self.context['request']
         service = ContractUpdateService()
-        return service.update_contract(instance, self.context['request'].data, self.context['request'].user)
+        return service.update_contract(
+            instance,
+            request.data,
+            request.user,
+            ip_address=get_client_ip(request),
+            request=request,
+        )
 
 
 class SimpleContractSerializer(serializers.ModelSerializer):
@@ -416,6 +499,25 @@ class ContractPriceSerializer(serializers.ModelSerializer):
     class Meta:
         model = ContractPrice
         fields = ('pk', 'contract', 'price', 'price_build', 'price_land', 'price_tax')
+
+    def validate(self, attrs):
+        contract = attrs.get('contract', self.instance.contract if self.instance else None)
+        if self.instance and 'contract' in attrs:
+            old_proj_id = self.instance.contract.project_id if self.instance.contract_id else (
+                self.instance.house_unit.unit_type.project_id if self.instance.house_unit_id else None
+            )
+            new_proj_id = contract.project_id if contract else None
+            if old_proj_id and new_proj_id and old_proj_id != new_proj_id:
+                raise serializers.ValidationError({'contract': '계약 가격의 소속 프로젝트는 변경할 수 없습니다.'})
+        target_project = None
+        if contract:
+            target_project = contract.project
+        elif self.instance and self.instance.house_unit_id:
+            target_project = self.instance.house_unit.unit_type.project
+        if target_project:
+            perm = 'contract.update' if self.instance else 'contract.create'
+            _ensure_contract_project_write_permission(self.context.get('request'), target_project, perm)
+        return attrs
 
 
 class SubsSummarySerializer(serializers.ModelSerializer):
@@ -443,7 +545,6 @@ class ContractAggregateSerializer(serializers.Serializer):
     subs_num = serializers.IntegerField()
     conts_num = serializers.IntegerField()
     non_conts_num = serializers.IntegerField(required=False, default=0)
-    non_conts_num = serializers.IntegerField()
 
 
 class ContractInContractorSerializer(serializers.ModelSerializer):
@@ -489,12 +590,23 @@ class ContractorSerializer(ContractorSensitiveReadMixin, serializers.ModelSerial
 
     def validate(self, attrs):
         instance = self.instance
+        contract = attrs.get('contract', instance.contract if instance else None)
+        if instance and 'contract' in attrs:
+            old_rel = instance.contract or instance.prev_contract
+            old_proj_id = getattr(old_rel, 'project_id', None)
+            new_proj_id = getattr(contract, 'project_id', None)
+            if old_proj_id and new_proj_id != old_proj_id:
+                raise serializers.ValidationError({'contract': '계약자의 소속 프로젝트는 변경할 수 없습니다.'})
+
+        target_rel = contract or (instance.prev_contract if instance else None)
+        target_project = getattr(target_rel, 'project', None)
+        if target_project:
+            perm = 'contract.update' if instance else 'contract.create'
+            _ensure_contract_project_write_permission(self.context.get('request'), target_project, perm)
+
         status = attrs.get('status', instance.status if instance else '1')
 
         # 만약 'status'가 '1' 또는 '2'로 변경되는 상태라면 change_type을 null(None)로 명시하거나 비워두어야 함.
-        # 프론트엔드에서 편의상 명시적으로 지우지 않고 넘어오는 케이스를 대비하여, 
-        # API 단에서 null이 아닌 값으로 넘어온 경우 강제 반려 또는 null 초기화 처리할 수 있습니다.
-        # 여기서는 검증을 명확히 수행합니다.
         change_type = attrs.get('change_type', instance.change_type if instance else None)
 
         if status in ['3', '4']:
@@ -504,8 +616,6 @@ class ContractorSerializer(ContractorSensitiveReadMixin, serializers.ModelSerial
                     'change_type': f"상태가 '{status_display}'인 경우 변경유형(change_type)을 필수로 입력해야 합니다."
                 })
         else:
-            # status가 '1'(청약) 또는 '2'(계약) 인 경우 change_type은 null 이어야 함
-            # (프론트에서 null로 보내지 않고 기존 값이 넘어왔다면 에러를 내어 명시적으로 지우게 유도합니다.)
             if change_type is not None:
                 raise serializers.ValidationError({
                     'change_type': f"상태가 '{'청약' if status == '1' else '계약'}'으로 복원될 때 변경유형(change_type)은 반드시 null(없음)이어야 합니다."
@@ -594,9 +704,10 @@ class ContractorAddressSerializer(serializers.ModelSerializer):
     @transaction.atomic
     def create(self, validated_data):
         contractor = validated_data.get('contractor')
+        is_current = validated_data.get('is_current', True)
 
-        # [M-1] 계약자 row-level lock을 획득하여 동시 주소 등록 시 복수의 is_current=True 발생 방지
-        if contractor:
+        # [M-1] 현주소(is_current=True) 등록 시에만 기존 현주소 강등
+        if contractor and is_current:
             Contractor.objects.select_for_update().get(pk=contractor.pk)
             ContractorAddress.objects.filter(
                 contractor=contractor,
@@ -609,6 +720,9 @@ class ContractorAddressSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        if 'contractor' in validated_data and validated_data['contractor'].pk != instance.contractor_id:
+            raise serializers.ValidationError({'contractor': '주소의 소속 계약자는 변경할 수 없습니다.'})
+
         # [M-1] is_current 값이 True로 변경되는 경우 처리 시 row-level lock으로 동시성 보호
         if validated_data.get('is_current', False) and not instance.is_current:
             Contractor.objects.select_for_update().get(pk=instance.contractor_id)
@@ -666,12 +780,21 @@ class BuyerAddressSerializer(serializers.ModelSerializer):
         model = ContractorAddress
         fields = ('pk', 'id_zipcode', 'id_address1', 'id_address2', 'id_address3',
                   'dm_zipcode', 'dm_address1', 'dm_address2', 'dm_address3')
+        extra_kwargs = {
+            'id_zipcode': {'required': False, 'allow_blank': True},
+            'id_address1': {'required': False, 'allow_blank': True},
+            'dm_zipcode': {'required': False, 'allow_blank': True},
+            'dm_address1': {'required': False, 'allow_blank': True},
+        }
 
 
 class BuyerContactSerializer(serializers.ModelSerializer):
     class Meta:
         model = ContractorContact
         fields = ('pk', 'cell_phone', 'home_phone', 'other_phone', 'email')
+        extra_kwargs = {
+            'cell_phone': {'required': False, 'allow_blank': True},
+        }
 
 
 class BuyerInSuccessionSerializer(ContractorSensitiveReadMixin, serializers.ModelSerializer):
@@ -693,6 +816,16 @@ class SuccessionSerializer(serializers.ModelSerializer):
         model = Succession
         fields = ('pk', 'contract', 'seller', 'buyer', 'apply_date',
                   'trading_date', 'status', 'approval_date', 'note', 'updator')
+        read_only_fields = ('updator',)
+
+    def validate(self, attrs):
+        if not self.instance:
+            req_status = attrs.get('status', '1')
+            if req_status in ('3', '9'):
+                raise serializers.ValidationError({
+                    'status': '신규 승계 신청은 신청접수(1) 또는 변경인가대기(2) 상태로만 등록할 수 있습니다.'
+                })
+        return attrs
 
     @transaction.atomic
     def create(self, validated_data):
@@ -718,6 +851,9 @@ class SuccessionSerializer(serializers.ModelSerializer):
         if not seller:
             raise serializers.ValidationError({'contract': '해당 계약에 연결된 계약자(양도인) 정보가 없습니다.'})
 
+        if Succession.objects.filter(seller=seller).exists():
+            raise serializers.ValidationError({'contract': '해당 계약자에게 기존 승계 이력이 존재하여 중복 신청할 수 없습니다.'})
+
         seller.status = '3'
         seller.change_type = '3'
         seller.save()
@@ -734,7 +870,7 @@ class SuccessionSerializer(serializers.ModelSerializer):
         # 3. 양수계약자 데이터 생성 (접수 시점에는 contract와 연결 안함)
         qualification = '1' if contract.order_group.sort == '2' else '2'  # 일반분양이면 일반('1') 조합이면 미인가('2')
         raw_rrn = str(self.initial_data.get('rrn') or '').strip()
-        raw_birth_date = self.initial_data.get('birth_date') or None
+        raw_birth_date = clean_date_value(self.initial_data.get('birth_date'))
         raw_gender = self.initial_data.get('gender')
         if raw_rrn and not raw_birth_date:
             # 주민등록번호만 입력되고 생년월일이 비어 있는 경우 기본값 'M' 강제 주입으로 인한 성별 충돌 방지
@@ -742,9 +878,13 @@ class SuccessionSerializer(serializers.ModelSerializer):
         else:
             initial_gender = raw_gender or ('' if raw_rrn else 'M')
 
+        buyer_name = str(self.initial_data.get('name') or '').strip()
+        if not buyer_name:
+            raise serializers.ValidationError({'name': '양수계약자 성명을 입력해 주십시오.'})
+
         buyer = Contractor(contract=None,
                            prev_contract=None,
-                           name=self.initial_data.get('name') or '',
+                           name=buyer_name[:20],
                            birth_date=raw_birth_date,
                            gender=initial_gender,
                            qualification=qualification,
@@ -755,28 +895,35 @@ class SuccessionSerializer(serializers.ModelSerializer):
                            note=validated_data.get('note') or '')
         buyer.save()
 
-        # 4. 양수계약자 주소정보 입력
-        buyer_addr = ContractorAddress(contractor=buyer,
-                                       id_zipcode=self.initial_data.get('id_zipcode') or '',
-                                       id_address1=self.initial_data.get('id_address1') or '',
-                                       id_address2=self.initial_data.get('id_address2') or '',
-                                       id_address3=self.initial_data.get('id_address3') or '',
-                                       dm_zipcode=self.initial_data.get('dm_zipcode') or '',
-                                       dm_address1=self.initial_data.get('dm_address1') or '',
-                                       dm_address2=self.initial_data.get('dm_address2') or '',
-                                       dm_address3=self.initial_data.get('dm_address3') or '')
-        buyer_addr.save()
+        # 4. 양수계약자 주소정보 입력 (Serializer 검증 경유)
+        addr_serializer = BuyerAddressSerializer(data={
+            'id_zipcode': self.initial_data.get('id_zipcode') or '',
+            'id_address1': self.initial_data.get('id_address1') or '',
+            'id_address2': self.initial_data.get('id_address2') or '',
+            'id_address3': self.initial_data.get('id_address3') or '',
+            'dm_zipcode': self.initial_data.get('dm_zipcode') or '',
+            'dm_address1': self.initial_data.get('dm_address1') or '',
+            'dm_address2': self.initial_data.get('dm_address2') or '',
+            'dm_address3': self.initial_data.get('dm_address3') or '',
+        })
+        if addr_serializer.is_valid():
+            ContractorAddress.objects.create(contractor=buyer, **addr_serializer.validated_data)
+        else:
+            raise serializers.ValidationError(addr_serializer.errors)
 
-        # 5. 양수계약자 연락처정보 입력
-        buyer_contact = ContractorContact(contractor=buyer,
-                                          cell_phone=self.initial_data.get('cell_phone') or '',
-                                          home_phone=self.initial_data.get('home_phone') or '',
-                                          other_phone=self.initial_data.get('other_phone') or '',
-                                          email=self.initial_data.get('email') or '')
-        buyer_contact.save()
+        # 5. 양수계약자 연락처정보 입력 (Serializer 검증 경유)
+        contact_serializer = BuyerContactSerializer(data={
+            'cell_phone': self.initial_data.get('cell_phone') or '',
+            'home_phone': self.initial_data.get('home_phone') or '',
+            'other_phone': self.initial_data.get('other_phone') or '',
+            'email': self.initial_data.get('email') or '',
+        })
+        if contact_serializer.is_valid():
+            ContractorContact.objects.create(contractor=buyer, **contact_serializer.validated_data)
+        else:
+            raise serializers.ValidationError(contact_serializer.errors)
 
         # 6. 양수계약자 주민등록번호 선택 등록
-        raw_rrn = str(self.initial_data.get('rrn') or '').strip()
         if raw_rrn:
             request = self.context.get('request')
             ContractorSensitiveService.upsert_rrn(
@@ -801,49 +948,60 @@ class SuccessionSerializer(serializers.ModelSerializer):
         contract = Contract.objects.select_for_update().get(pk=instance.contract_id)
         list(Contractor.objects.select_for_update().filter(pk__in=[instance.seller_id, instance.buyer_id]))
 
-        instance.__dict__.update(**validated_data)
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
         # updator 설정
         instance.updator = self.context['request'].user
         instance.save()
 
-        # 2. 양수계약자 데이터 저장
+        # 2. 양수계약자 데이터 저장 (PATCH 부분 수정 시 미전달 필드 보존)
         buyer = instance.buyer  # 양수계약자 정보
-        buyer.name = self.initial_data.get('name') or buyer.name
+        if 'name' in self.initial_data and self.initial_data.get('name'):
+            buyer.name = str(self.initial_data.get('name'))[:20]
         if 'birth_date' in self.initial_data:
-            buyer.birth_date = self.initial_data.get('birth_date')
+            buyer.birth_date = clean_date_value(self.initial_data.get('birth_date'))
         if 'gender' in self.initial_data:
-            buyer.gender = self.initial_data.get('gender')
-        buyer.contract_date = validated_data.get('apply_date')  # 승계신청일을 계약일자로 기록
+            buyer.gender = self.initial_data.get('gender') or ''
+        if 'apply_date' in validated_data:
+            buyer.contract_date = validated_data.get('apply_date')  # 승계신청일을 계약일자로 기록
         note = validated_data.get('note')
         if note and note not in (buyer.note or ''):
             buyer.note = f"{buyer.note + '\n' if buyer.note else ''}{note}"
 
-        # 주소 정보 업데이트 (현재 주소 우선 조회 후 없으면 생성 - 다중 주소 이력 시 MultipleObjectsReturned 방지)
+        # 주소 정보 업데이트 (현재 주소 우선 조회 후 전달된 필드만 갱신)
         buyer_addr = (
             ContractorAddress.objects.filter(contractor=buyer, is_current=True).first()
             or ContractorAddress.objects.filter(contractor=buyer).order_by('-id').first()
             or ContractorAddress(contractor=buyer)
         )
-        buyer_addr.id_zipcode = self.initial_data.get('id_zipcode') or ''
-        buyer_addr.id_address1 = self.initial_data.get('id_address1') or ''
-        buyer_addr.id_address2 = self.initial_data.get('id_address2') or ''
-        buyer_addr.id_address3 = self.initial_data.get('id_address3') or ''
-        buyer_addr.dm_zipcode = self.initial_data.get('dm_zipcode') or ''
-        buyer_addr.dm_address1 = self.initial_data.get('dm_address1') or ''
-        buyer_addr.dm_address2 = self.initial_data.get('dm_address2') or ''
-        buyer_addr.dm_address3 = self.initial_data.get('dm_address3') or ''
-        buyer_addr.save()
+        addr_fields = (
+            'id_zipcode', 'id_address1', 'id_address2', 'id_address3',
+            'dm_zipcode', 'dm_address1', 'dm_address2', 'dm_address3',
+        )
+        addr_changed = not buyer_addr.pk
+        for field in addr_fields:
+            if field in self.initial_data:
+                setattr(buyer_addr, field, self.initial_data.get(field) or '')
+                addr_changed = True
+            elif not buyer_addr.pk:
+                setattr(buyer_addr, field, '')
+        if addr_changed:
+            buyer_addr.save()
 
-        # 연락처 정보 업데이트 (없으면 생성)
-        buyer_contact, _ = ContractorContact.objects.get_or_create(contractor=buyer)
-        buyer_contact.cell_phone = self.initial_data.get('cell_phone') or ''
-        buyer_contact.home_phone = self.initial_data.get('home_phone') or ''
-        buyer_contact.other_phone = self.initial_data.get('other_phone') or ''
-        buyer_contact.email = self.initial_data.get('email') or ''
-        buyer_contact.save()
+        # 연락처 정보 업데이트 (없으면 생성, 전달된 필드만 갱신)
+        buyer_contact, contact_created = ContractorContact.objects.get_or_create(contractor=buyer)
+        contact_fields = ('cell_phone', 'home_phone', 'other_phone', 'email')
+        contact_changed = contact_created
+        for field in contact_fields:
+            if field in self.initial_data:
+                setattr(buyer_contact, field, self.initial_data.get(field) or '')
+                contact_changed = True
+            elif contact_created:
+                setattr(buyer_contact, field, '')
+        if contact_changed:
+            buyer_contact.save()
 
         # 3. 변경인가완료 처리 여부 확인 (승계 완료 처리)
-        contract = instance.contract
         qua_true = '1' if contract.order_group.sort == '2' else '3'  # 일반분양이면 일반('1') 조합이면 인가('3')
         qua_false = '1' if contract.order_group.sort == '2' else '2'  # 일반분양이면 일반('1') 조합이면 미인가('2')
 
@@ -872,10 +1030,10 @@ class SuccessionSerializer(serializers.ModelSerializer):
             seller.is_active = True
             seller.qualification = qua_true
 
-            # 매수인 상태 복원 (비활성화 계약종결)
+            # 매수인 상태 복원 (비활성화 계약종결 - clean() 불변성 준수)
             buyer.contract = None
             buyer.status = '4'  # 계약종결
-            buyer.change_type = None
+            buyer.change_type = '3'  # 승계신청 취소/종결
             buyer.is_active = False
             buyer.qualification = qua_false
         else:  # 신청접수(1) 또는 변경인가대기(2) 상태 (대기 상태)
@@ -946,6 +1104,7 @@ class ContractorReleaseSerializer(serializers.ModelSerializer):
         fields = ('pk', 'project', 'contractor', 'request_date', '__str__', 'release_type', 'status',
                   'refund_amount', 'refund_account_bank', 'refund_account_number', 'refund_account_depositor',
                   'refund_completion_date', 'completion_date', 'note', 'updator')
+        read_only_fields = ('updator',)
 
     def validate(self, attrs):
         project = attrs.get('project') or getattr(self.instance, 'project', None)
@@ -953,7 +1112,7 @@ class ContractorReleaseSerializer(serializers.ModelSerializer):
         if project and contractor:
             c_rel = contractor.contract or contractor.prev_contract
             c_proj_id = getattr(c_rel, 'project_id', None)
-            if c_proj_id and c_proj_id != project.pk:
+            if not c_proj_id or c_proj_id != project.pk:
                 raise serializers.ValidationError({
                     'contractor': '해지 대상 계약자의 소속 프로젝트와 해지 요청 프로젝트가 일치하지 않습니다.'
                 })
@@ -996,32 +1155,30 @@ class ContractorReleaseSerializer(serializers.ModelSerializer):
 
         해지 최종 완결 처리(status == '4')는 ContractorReleaseService에 위임
         """
+        locked_instance = ContractorRelease.objects.select_for_update().get(pk=instance.pk)
+        released_done = locked_instance.status == '4'  # 이미 해지 완결 여부
+        new_status = validated_data.get('status', locked_instance.status)
 
-        released_done = instance.status == '4'  # 이미 해지 완결 여부
-        status = validated_data.get('status', instance.status)
+        # 해지정보 테이블 먼저 업데이트 (release_type / completion_date / refund_completion_date 반영 후 완결 서비스 실행)
+        validated_data['updator'] = self.context['request'].user
+        instance = super().update(locked_instance, validated_data)
 
         # 미완료 → 최종 완결 (해지확정:4)로 변경
-        if not released_done and status == '4':
+        if not released_done and new_status == '4':
             completion_date = (
-                validated_data.get('completion_date')
-                or instance.completion_date
+                instance.completion_date
+                or instance.refund_completion_date
                 or self.initial_data.get('completion_date')
             )
 
-            # Service로 해지 처리 위임
             result = ContractorReleaseService.process_release_completion(
                 contractor_release=instance,
                 completion_date=completion_date
             )
 
-            # 처리 결과 로깅 (선택사항)
             if not all(result.values()):
                 logger = logging.getLogger(__name__)
                 logger.warning(f"ContractorRelease {instance.pk} 일부 처리 실패: {result}")
-
-        # 해지정보 테이블 업데이트
-        validated_data['updator'] = self.context['request'].user
-        instance = super().update(instance, validated_data)
 
         return instance
 
@@ -1042,9 +1199,14 @@ class SimpleContractLogSerializer(serializers.ModelSerializer):
 
     @staticmethod
     def get_house_unit_name(obj):
-        if hasattr(obj, 'key_unit') and obj.key_unit and obj.key_unit.houseunit:
-            return obj.key_unit.houseunit.__str__()
-        return None
+        key_unit = getattr(obj, 'key_unit', None)
+        if not key_unit:
+            return None
+        try:
+            house_unit = key_unit.houseunit
+            return str(house_unit) if house_unit else None
+        except ObjectDoesNotExist:
+            return None
 
 
 class ContractorSensitiveUpsertSerializer(serializers.Serializer):

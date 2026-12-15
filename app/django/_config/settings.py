@@ -460,6 +460,15 @@ CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_TASK_ACKS_LATE = True
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 1000
 
+from celery.schedules import crontab
+
+CELERY_BEAT_SCHEDULE = {
+    'purge-expired-contractor-rrns': {
+        'task': 'contract.purge_expired_contractor_rrns',
+        'schedule': crontab(hour=3, minute=0),
+    },
+}
+
 APP_ORDER = [
     'company',
     'approval',

@@ -101,7 +101,7 @@ export interface ContractorInContract {
   contractoraddress: AddressInContractor
   contractorcontact: ContractorContact
   status: '1' | '2' | '3' | '4' | '5'
-  change_type: '1' | '2' | '3' | null
+  change_type: '1' | '2' | '3' | '4' | null
   reservation_date: string | null
   contract_date: string | null
   is_active: boolean
@@ -168,8 +168,8 @@ export interface Contractor {
   qualifi_display: '일반분양' | '미인가조합원' | '인가조합원' | '부적격'
   status: '1' | '2' | '3' | '4' | ''
   status_display: '청약' | '계약' | '변경처리중' | '계약종결'
-  change_type: '1' | '2' | '3' | null
-  change_type_display: '해지신청' | '부적격확인' | '승계신청'
+  change_type: '1' | '2' | '3' | '4' | null
+  change_type_display: '해지신청' | '부적격확인' | '승계신청' | '해지통보'
   reservation_date: string | null
   contract_date: string | null
   is_active: boolean

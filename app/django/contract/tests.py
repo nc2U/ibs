@@ -2364,6 +2364,431 @@ class ContractorSensitiveInfoTests(APITestCase):
         self.assertEqual(log.purpose, f'{purpose} (식별정보 포함 0건)')
 
 
+class ContractFourthPassAuditTests(APITestCase):
+    """4차 정밀감사 수정 사항 전체 회귀 테스트"""
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(
+            username='audit4_admin', email='audit4_admin@test.com', password='password123'
+        )
+        self.work_manager = User.objects.create_user(
+            username='audit4_wm', email='audit4_wm@test.com', password='password123', work_manager=True
+        )
+        self.user_a = User.objects.create_user(
+            username='audit4_user_a', email='audit4_user_a@test.com', password='password123'
+        )
+        self.user_b = User.objects.create_user(
+            username='audit4_user_b', email='audit4_user_b@test.com', password='password123'
+        )
+
+        perm_codes = [
+            ('contract.read', '계약 조회', 'contract'),
+            ('contract.create', '계약 생성', 'contract'),
+            ('contract.update', '계약 수정', 'contract'),
+            ('contract.delete', '계약 삭제', 'contract'),
+            ('contract.succession', '승계 관리', 'contract'),
+            ('contract.release', '해지 관리', 'contract'),
+            ('payment.read', '수납 조회', 'payment'),
+        ]
+        perms = [
+            Permission.objects.get_or_create(code=code, defaults={'name': name, 'module': mod})[0]
+            for code, name, mod in perm_codes
+        ]
+        self.role_all = Role.objects.create(name='계약감사역할', creator=self.admin_user, issue_visible='ALL')
+        self.role_all.permissions.set(perms)
+
+        self.company = Company.objects.create(name='Audit4 건설')
+        self.ip_a = IssueProject.objects.create(
+            company=self.company, name='Audit4 A', slug='audit4-a', creator=self.admin_user
+        )
+        self.project_a = Project.objects.create(
+            issue_project=self.ip_a, name='Audit4 A', order=1, kind='1',
+            start_year='2026', monthly_aggr_start_date='2026-01-01',
+            construction_start_date='2026-06-01', construction_period_months=24,
+        )
+        self.ip_b = IssueProject.objects.create(
+            company=self.company, name='Audit4 B', slug='audit4-b', creator=self.admin_user
+        )
+        self.project_b = Project.objects.create(
+            issue_project=self.ip_b, name='Audit4 B', order=2, kind='1',
+            start_year='2026', monthly_aggr_start_date='2026-01-01',
+            construction_start_date='2026-06-01', construction_period_months=24,
+        )
+
+        m_a = Member.objects.create(user=self.user_a, project=self.ip_a)
+        m_a.roles.add(self.role_all)
+        m_b = Member.objects.create(user=self.user_b, project=self.ip_b)
+        m_b.roles.add(self.role_all)
+
+        self.og_a = OrderGroup.objects.create(
+            project=self.project_a, order_number=1, sort='2', name='1차 일반분양', is_default_for_uncontracted=True
+        )
+        self.ut_a = UnitType.objects.create(
+            project=self.project_a, name='84A', sort='1', color='#112233', average_price=500000000, num_unit=20
+        )
+        self.ft_a = UnitFloorType.objects.create(
+            project=self.project_a, start_floor=1, end_floor=10, alias_name='기준층'
+        )
+        self.bu_a = BuildingUnit.objects.create(project=self.project_a, name='101동')
+        self.ku_a = KeyUnit.objects.create(project=self.project_a, unit_type=self.ut_a, unit_code='A4-101')
+        self.hu_a = HouseUnit.objects.create(
+            unit_type=self.ut_a, building_unit=self.bu_a, floor_type=self.ft_a, key_unit=self.ku_a,
+            name='101호', bldg_line=1, floor_no=1,
+        )
+        self.ku_a_no_hu = KeyUnit.objects.create(project=self.project_a, unit_type=self.ut_a, unit_code='A4-102')
+        self.ku_uncont = KeyUnit.objects.create(project=self.project_a, unit_type=self.ut_a, unit_code='A4-103')
+        self.hu_uncont = HouseUnit.objects.create(
+            unit_type=self.ut_a, building_unit=self.bu_a, floor_type=self.ft_a, key_unit=self.ku_uncont,
+            name='103호', bldg_line=1, floor_no=2,
+        )
+
+        self.pay_down_a = InstallmentPaymentOrder.objects.create(
+            project=self.project_a, type_sort='1', pay_sort='1', pay_code=1, pay_time=1,
+            pay_name='계약금', pay_ratio=10.0,
+        )
+        self.pay_remain_a = InstallmentPaymentOrder.objects.create(
+            project=self.project_a, type_sort='1', pay_sort='3', pay_code=10, pay_time=10,
+            pay_name='잔금', pay_ratio=90.0,
+        )
+        self.sales_price_a = SalesPriceByGT.objects.create(
+            project=self.project_a, order_group=self.og_a, unit_type=self.ut_a,
+            unit_floor_type=self.ft_a, price=500000000,
+        )
+
+        self.contract_a = Contract.objects.create(
+            project=self.project_a, order_group=self.og_a, unit_type=self.ut_a,
+            key_unit=self.ku_a, serial_number='AUD4-A-001',
+        )
+        self.contractor_a = Contractor.objects.create(
+            contract=self.contract_a, name='김감사', status='2',
+            contract_date=date(2026, 1, 10), is_active=True,
+        )
+        ContractorAddress.objects.create(
+            contractor=self.contractor_a, id_zipcode='06000', id_address1='서울 강남구',
+            dm_zipcode='06000', dm_address1='서울 강남구', is_current=True,
+        )
+        ContractorContact.objects.create(
+            contractor=self.contractor_a, cell_phone='010-9999-0001'
+        )
+        self.cp_a = ContractPrice.objects.create(
+            contract=self.contract_a, house_unit=self.hu_a, order_group=self.og_a,
+            price=500000000, is_cache_valid=True,
+            payment_amounts={'1': 50000000, '10': 450000000},
+        )
+
+        self.bank_code = BankCode.objects.create(code='004', name='국민은행')
+        self.sort_dep = AccountSort.objects.create(name='입금')
+        self.acc_parent = ProjectAccount.objects.create(
+            name='분양수입', code='4000', category='revenue', is_category_only=True,
+        )
+        self.acc_pay = ProjectAccount.objects.create(
+            name='분양대금', code='4100', parent=self.acc_parent,
+            category='revenue', is_payment=True, requires_contract=True,
+        )
+        self.acc_refund = ProjectAccount.objects.create(
+            name='계약해지환불', code='4199', parent=self.acc_parent,
+            category='revenue', direction='deposit', is_related_contractor=True,
+            is_payment=False, is_active=True,
+        )
+        self.ba_a = ProjectBankAccount.objects.create(
+            project=self.project_a, bankcode=self.bank_code, alias_name='A계좌', number='111-222', holder='Audit4'
+        )
+        self.tx_a = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.ba_a, deal_date=date(2026, 1, 15),
+            sort=self.sort_dep, amount=50000000, content='계약금', creator=self.admin_user,
+        )
+        self.pae_a = ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=self.tx_a.transaction_id, account=self.acc_pay,
+            amount=50000000, trader='김감사', contract=self.contract_a,
+        )
+        self.payment_a = ContractPayment.objects.get(accounting_entry=self.pae_a)
+
+    def test_body_project_spoofing_idor_blocked(self):
+        """비프로젝트 모델 ViewSet에 본문 project=소유프로젝트 스푸핑 시 타 프로젝트 변조 차단"""
+        self.client.force_authenticate(user=self.user_b)
+        res = self.client.patch(
+            f'/api/v1/contract/{self.contract_a.pk}/',
+            {'project': self.project_b.pk, 'serial_number': 'HACKED-001'},
+            format='json',
+        )
+        self.assertIn(res.status_code, (http_status.HTTP_403_FORBIDDEN, http_status.HTTP_404_NOT_FOUND))
+        self.contract_a.refresh_from_db()
+        self.assertEqual(self.contract_a.serial_number, 'AUD4-A-001')
+
+    def test_locked_and_closed_project_enforcement(self):
+        """잠금(status='9') 전면 차단 및 닫힘(status='2') 쓰기 차단 검증"""
+        self.client.force_authenticate(user=self.admin_user)
+        self.client.force_login(user=self.admin_user)
+
+        self.ip_a.status = '9'
+        self.ip_a.save(update_fields=['status'])
+
+        res_list = self.client.get(f'/api/v1/contract/?project={self.project_a.pk}')
+        self.assertEqual(res_list.status_code, http_status.HTTP_403_FORBIDDEN)
+        res_detail = self.client.get(f'/api/v1/contract/{self.contract_a.pk}/')
+        self.assertIn(res_detail.status_code, (http_status.HTTP_403_FORBIDDEN, http_status.HTTP_404_NOT_FOUND))
+        res_excel = self.client.get(f'/excel/contracts/?project={self.project_a.pk}')
+        self.assertEqual(res_excel.status_code, http_status.HTTP_403_FORBIDDEN)
+        res_pdf = self.client.get(f'/pdf/ledger/calculation/?contract={self.contract_a.pk}')
+        self.assertEqual(res_pdf.status_code, http_status.HTTP_403_FORBIDDEN)
+
+        self.ip_a.status = '2'
+        self.ip_a.save(update_fields=['status'])
+
+        res_closed_get = self.client.get(f'/api/v1/contract/{self.contract_a.pk}/')
+        self.assertEqual(res_closed_get.status_code, http_status.HTTP_200_OK)
+        res_closed_patch = self.client.patch(
+            f'/api/v1/contract/{self.contract_a.pk}/',
+            {'serial_number': 'CLOSED-EDIT'},
+            format='json',
+        )
+        self.assertEqual(res_closed_patch.status_code, http_status.HTTP_403_FORBIDDEN)
+
+    def test_contract_price_save_updates_payment_amounts_and_preserves_cache_invalidation(self):
+        """ContractPrice.save() 시 변경된 분양가로 납부계획 재계산 및 update_fields=['is_cache_valid'] 보존"""
+        self.cp_a.price = 600000000
+        self.cp_a.save()
+        self.cp_a.refresh_from_db()
+        self.assertEqual(self.cp_a.payment_amounts.get('1'), 60000000)
+        self.assertEqual(self.cp_a.payment_amounts.get('10'), 540000000)
+
+        self.cp_a.is_cache_valid = False
+        self.cp_a.save(update_fields=['is_cache_valid'])
+        self.cp_a.refresh_from_db()
+        self.assertFalse(self.cp_a.is_cache_valid)
+
+    def test_payment_processing_updates_installment_order_and_blocks_split_tx(self):
+        """PaymentProcessingService.process_payment_update 회차 갱신 및 분할거래 수정 차단"""
+        from rest_framework import serializers as drf_serializers
+        from contract.services import PaymentProcessingService
+
+        PaymentProcessingService.process_payment_update(
+            contract=self.contract_a,
+            data={
+                'payment': self.payment_a.pk,
+                'deal_date': '2026-01-16',
+                'amount': 50000000,
+                'bank_account': self.ba_a.pk,
+                'installment_order': self.pay_remain_a.pk,
+                'trader': '김감사',
+            },
+            user=self.admin_user,
+        )
+        self.payment_a.refresh_from_db()
+        self.assertEqual(self.payment_a.installment_order_id, self.pay_remain_a.pk)
+
+        # 분할 거래(동일 transaction_id에 분개 2건 이상) 추가 시 수정 차단
+        ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=self.tx_a.transaction_id, account=self.acc_pay,
+            amount=1000000, trader='분할입금', contract=self.contract_a,
+        )
+        with self.assertRaises(drf_serializers.ValidationError):
+            PaymentProcessingService.process_payment_update(
+                contract=self.contract_a,
+                data={
+                    'payment': self.payment_a.pk,
+                    'deal_date': '2026-01-17',
+                    'amount': 50000000,
+                    'bank_account': self.ba_a.pk,
+                    'installment_order': self.pay_down_a.pk,
+                    'trader': '김감사',
+                },
+                user=self.admin_user,
+            )
+
+    def test_contractor_release_refund_account_notice_mapping_and_active_succession_guard(self):
+        """해지통보(3->4) 매핑, 비수납 환불계정(is_payment=False) 선택, 진행 중 승계 존재 시 해지완료 차단"""
+        from rest_framework import serializers as drf_serializers
+        from contract.services import ContractorReleaseService
+
+        self.client.force_authenticate(user=self.admin_user)
+        res_rel = self.client.post('/api/v1/contractor-release/', {
+            'project': self.project_a.pk,
+            'contractor': self.contractor_a.pk,
+            'release_type': '3',  # 해지통보
+            'request_date': '2026-02-01',
+            'refund_amount': 50000000,
+            'refund_account_bank': '국민은행',
+            'refund_account_number': '123-456-7890',
+            'refund_account_depositor': '김감사',
+        }, format='json')
+        self.assertEqual(res_rel.status_code, http_status.HTTP_201_CREATED)
+        release = ContractorRelease.objects.get(pk=res_rel.data['pk'])
+
+        # 진행 중 Succession 존재 시 해지 완료 차단
+        buyer = Contractor.objects.create(contract=None, name='예비양수인', status='3', is_active=False)
+        succ = Succession.objects.create(
+            contract=self.contract_a, seller=self.contractor_a, buyer=buyer,
+            apply_date=date(2026, 2, 2), trading_date=date(2026, 2, 2), status='1', creator=self.admin_user,
+        )
+        with self.assertRaises(drf_serializers.ValidationError):
+            ContractorReleaseService.process_release_completion(release, completion_date=date(2026, 2, 5))
+
+        # 승계 취소 후 해지 완결(status='4') 처리 -> change_type='4' 및 비수납 환불계정(is_payment=False) 매핑 확인
+        Succession.objects.filter(pk=succ.pk).update(status='9')
+        res_complete = self.client.patch(
+            f'/api/v1/contractor-release/{release.pk}/',
+            {'status': '4', 'completion_date': '2026-02-05'},
+            format='json',
+        )
+        self.assertEqual(res_complete.status_code, http_status.HTTP_200_OK)
+
+        self.contractor_a.refresh_from_db()
+        self.pae_a.refresh_from_db()
+        self.assertEqual(self.contractor_a.status, '4')
+        self.assertEqual(self.contractor_a.change_type, '4')
+        self.assertEqual(self.pae_a.account_id, self.acc_refund.pk)
+        self.assertFalse(self.pae_a.account.is_payment)
+
+    def test_patch_preserves_unspecified_fields_and_terminal_state_enforcement(self):
+        """PATCH 부분수정 필드 보존 및 승계/해지 종결상태 변경/삭제 차단"""
+        self.client.force_authenticate(user=self.admin_user)
+
+        # 1. contract-set PATCH 부분 수정 시 기존 차수/연락처/성명 보존
+        res_patch_set = self.client.patch(
+            f'/api/v1/contract-set/{self.contract_a.pk}/',
+            {'note': '부분수정메모'},
+            format='json',
+        )
+        self.assertEqual(res_patch_set.status_code, http_status.HTTP_200_OK)
+        self.contract_a.refresh_from_db()
+        self.contractor_a.refresh_from_db()
+        self.assertEqual(self.contract_a.order_group_id, self.og_a.pk)
+        self.assertEqual(self.contractor_a.name, '김감사')
+        self.assertEqual(self.contractor_a.note, '부분수정메모')
+        self.assertEqual(self.contractor_a.contractorcontact.cell_phone, '010-9999-0001')
+
+        # 2. Succession 생성 후 PATCH 시 양수인 성명/주소/연락처 보존
+        res_succ = self.client.post('/api/v1/succession/', {
+            'contract': self.contract_a.pk,
+            'name': '양수인갑',
+            'gender': 'F',
+            'apply_date': '2026-02-10',
+            'trading_date': '2026-02-10',
+            'id_zipcode': '06100',
+            'id_address1': '서울 서초구',
+            'cell_phone': '010-5555-6666',
+        }, format='json')
+        self.assertEqual(res_succ.status_code, http_status.HTTP_201_CREATED)
+        succ_id = res_succ.data['pk']
+        res_succ_patch = self.client.patch(f'/api/v1/succession/{succ_id}/', {'note': '메모변경'}, format='json')
+        self.assertEqual(res_succ_patch.status_code, http_status.HTTP_200_OK)
+        succ = Succession.objects.get(pk=succ_id)
+        self.assertEqual(succ.buyer.name, '양수인갑')
+        self.assertEqual(succ.buyer.contractorcontact.cell_phone, '010-5555-6666')
+        self.assertEqual(succ.buyer.addresses.first().id_address1, '서울 서초구')
+
+        # 3. Succession 종결 상태('9' 취소) 상태 복원 차단 & '3'(완료) 삭제 차단
+        Succession.objects.filter(pk=succ_id).update(status='9')
+        res_succ_revert = self.client.patch(f'/api/v1/succession/{succ_id}/', {'status': '1'}, format='json')
+        self.assertEqual(res_succ_revert.status_code, http_status.HTTP_400_BAD_REQUEST)
+        Succession.objects.filter(pk=succ_id).update(status='3')
+        res_succ_del = self.client.delete(f'/api/v1/succession/{succ_id}/')
+        self.assertEqual(res_succ_del.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 4. ContractorRelease 종결 상태('4' 확정) 상태 변경 및 삭제 차단
+        rel = ContractorRelease.objects.create(
+            project=self.project_a, contractor=self.contractor_a,
+            status='4', request_date=date(2026, 2, 1), completion_date=date(2026, 2, 5),
+        )
+        res_rel_revert = self.client.patch(f'/api/v1/contractor-release/{rel.pk}/', {'status': '1'}, format='json')
+        self.assertEqual(res_rel_revert.status_code, http_status.HTTP_400_BAD_REQUEST)
+        res_rel_del = self.client.delete(f'/api/v1/contractor-release/{rel.pk}/')
+        self.assertEqual(res_rel_del.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+    def test_document_type_and_simple_viewsets_permissions_and_serializer(self):
+        """DocumentType 쓰기 work_manager 제한, Simple* ReadOnly(405), SimpleContractLogSerializer 무세대 안전성"""
+        from apiV1.serializers.contract import SimpleContractLogSerializer
+
+        self.client.force_authenticate(user=self.user_a)
+        res_dt_forbidden = self.client.post('/api/v1/document-type/', {'name': '인감증명서', 'sort': 'proof'}, format='json')
+        self.assertEqual(res_dt_forbidden.status_code, http_status.HTTP_403_FORBIDDEN)
+
+        self.client.force_authenticate(user=self.admin_user)
+        res_sc_post = self.client.post('/api/v1/simple-contract/', {}, format='json')
+        self.assertEqual(res_sc_post.status_code, http_status.HTTP_405_METHOD_NOT_ALLOWED)
+        res_sct_post = self.client.post('/api/v1/simple-contractor/', {}, format='json')
+        self.assertEqual(res_sct_post.status_code, http_status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        self.client.force_authenticate(user=self.work_manager)
+        res_dt_ok = self.client.post('/api/v1/document-type/', {'name': '인감증명서', 'sort': 'proof'}, format='json')
+        self.assertEqual(res_dt_ok.status_code, http_status.HTTP_201_CREATED)
+
+        contract_no_hu = Contract.objects.create(
+            project=self.project_a, order_group=self.og_a, unit_type=self.ut_a,
+            key_unit=self.ku_a_no_hu, serial_number='AUD4-NOHU-001',
+        )
+        Contractor.objects.create(contract=contract_no_hu, name='무세대계약자', status='2', is_active=True)
+        serialized = SimpleContractLogSerializer(contract_no_hu).data
+        self.assertIsNone(serialized['house_unit_name'])
+
+    def test_export_contracts_dedup_merge_and_filter_validation(self):
+        """ExportContracts 중복/부분 주소 컬럼 병합 중첩 방지 및 잘못된 필터 400 반환 검증"""
+        self.client.force_login(user=self.admin_user)
+
+        res_col = self.client.get(f'/excel/contracts/?project={self.project_a.pk}&col=20-20-24')
+        self.assertEqual(res_col.status_code, http_status.HTTP_200_OK)
+
+        res_bad_group = self.client.get(f'/excel/contracts/?project={self.project_a.pk}&group=abc')
+        self.assertEqual(res_bad_group.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        res_bad_date = self.client.get(f'/excel/contracts/?project={self.project_a.pk}&sdate=invalid-date')
+        self.assertEqual(res_bad_date.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+    def test_sensitive_info_admin_delete_blocked_and_pre_delete_audit_log(self):
+        """ContractorSensitiveInfoAdmin 삭제 차단 및 모델 직접 삭제 시 pre_delete 감사 로그 기록"""
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from contract.admin import ContractorSensitiveInfoAdmin
+        from contract.models import ContractorSensitiveInfo, ContractorSensitiveAccessLog
+        from contract.services import ContractorSensitiveService
+
+        info = ContractorSensitiveService.upsert_rrn(
+            contractor=self.contractor_a, raw_rrn='900101-1234567',
+            legal_basis='1', actor=self.admin_user, purpose='감사로그테스트',
+        )
+        admin_obj = ContractorSensitiveInfoAdmin(ContractorSensitiveInfo, AdminSite())
+        req = RequestFactory().get('/admin/contract/contractorsensitiveinfo/')
+        req.user = self.admin_user
+        self.assertFalse(admin_obj.has_delete_permission(req, info))
+
+        info.delete()
+        self.assertTrue(
+            ContractorSensitiveAccessLog.objects.filter(
+                contractor_name_snapshot='김감사', action='PURGE'
+            ).exists()
+        )
+
+    def test_rebuild_payment_cache_uncontracted_command(self):
+        """rebuild_payment_cache 커맨드가 미계약 ContractPrice 캐시까지 안전하게 재구축하는지 검증"""
+        from django.core.management import call_command
+
+        cp_uncont = ContractPrice.objects.create(
+            house_unit=self.hu_uncont, order_group=self.og_a, price=400000000, is_cache_valid=False
+        )
+        call_command('rebuild_payment_cache', project=self.project_a.pk)
+        cp_uncont.refresh_from_db()
+        self.assertTrue(cp_uncont.is_cache_valid)
+        self.assertIsNotNone(cp_uncont.payment_amounts)
+        self.assertGreater(sum(cp_uncont.payment_amounts.values()), 0)
+
+    def test_pdf_calculation_ignores_spoofed_project_and_ssrf_lfi_hardening(self):
+        """PdfExportLedgerCalculation project 파라미터 스푸핑 무시 및 safe_url_fetcher /tmp LFI · IPv4-mapped SSRF 차단"""
+        from _pdf.mixins import PdfExportMixin
+
+        self.client.force_login(user=self.admin_user)
+        res_pdf = self.client.get(
+            f'/pdf/ledger/calculation/?contract={self.contract_a.pk}&project={self.project_b.pk}'
+        )
+        self.assertEqual(res_pdf.status_code, http_status.HTTP_200_OK)
+
+        with self.assertRaises(ValueError):
+            PdfExportMixin.safe_url_fetcher('file:///tmp/secret.txt')
+        with self.assertRaises(ValueError):
+            PdfExportMixin.safe_url_fetcher('http://[::ffff:127.0.0.1]/secret')
+
+
+
 
 
 

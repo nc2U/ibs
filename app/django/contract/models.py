@@ -1,8 +1,12 @@
 import logging
+import threading
+from contextlib import contextmanager
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models.signals import pre_delete
+from django.dispatch import receiver
 
 from _utils.contract_price import get_contract_payment_plan
 from _utils.file_cleanup import file_cleanup_signals
@@ -43,7 +47,7 @@ class OrderGroup(models.Model):
         """모델 검증"""
         super().clean()
 
-        if self.is_default_for_uncontracted:
+        if self.is_default_for_uncontracted and self.project_id:
             # 동일 프로젝트에서 이미 기본으로 설정된 다른 OrderGroup이 있는지 확인
             existing_default = OrderGroup.objects.filter(
                 project=self.project,
@@ -149,7 +153,7 @@ class Contract(models.Model):
                                 related_name='updated_contracts', verbose_name='편집자')
 
     def __str__(self):
-        return f'[{self.project.id}] {self.serial_number}'
+        return f'[{self.project_id}] {self.serial_number}'
 
     def get_cached_payment_plan(self):
         """
@@ -165,15 +169,22 @@ class Contract(models.Model):
         """
         self._cached_payment_plan = payment_plan
 
+    def clear_cached_payment_plan(self):
+        """인스턴스에 캐시된 납부 계획 및 미래 기준일 캐시를 초기화합니다."""
+        for attr in ('_cached_payment_plan', '_first_future_date', '_ff_date_resolved'):
+            if hasattr(self, attr):
+                delattr(self, attr)
+
     @property
     def document_completion_rate(self):
         """서류 제출 완료율 (백분율) - 현재 계약자 기준"""
         if not hasattr(self, 'contractor'):
             return 0
-        total = self.contractor.submitted_documents.count()
+        total = RequiredDocument.objects.filter(project_id=self.project_id).count()
         if total == 0:
             return 0
         completed = self.contractor.submitted_documents.filter(
+            required_document__project_id=self.project_id,
             submitted_quantity__gte=models.F('required_document__quantity')
         ).count()
         return round((completed / total) * 100, 1)
@@ -183,10 +194,18 @@ class Contract(models.Model):
         """필수 서류가 모두 제출되었는지 확인 - 현재 계약자 기준"""
         if not hasattr(self, 'contractor'):
             return False
-        return not self.contractor.submitted_documents.filter(
+        required_total = RequiredDocument.objects.filter(
+            project_id=self.project_id,
+            require_type='required',
+        ).count()
+        if required_total == 0:
+            return True
+        submitted_completed = self.contractor.submitted_documents.filter(
+            required_document__project_id=self.project_id,
             required_document__require_type='required',
-            submitted_quantity__lt=models.F('required_document__quantity')
-        ).exists()
+            submitted_quantity__gte=models.F('required_document__quantity'),
+        ).count()
+        return submitted_completed >= required_total
 
     def get_missing_documents(self):
         """미비 서류 목록 조회 - 현재 계약자 기준"""
@@ -248,10 +267,10 @@ class ContractPrice(models.Model):
     order_group = models.ForeignKey('OrderGroup', on_delete=models.PROTECT,
                                     null=True, blank=True, verbose_name='차수',
                                     help_text='분양 차수 - 생성 시 자동 설정, 수정 시 유지')
-    price = models.PositiveIntegerField('분양가격')
-    price_build = models.PositiveIntegerField('건물가', null=True, blank=True)
-    price_land = models.PositiveIntegerField('대지가', null=True, blank=True)
-    price_tax = models.PositiveIntegerField('부가세', null=True, blank=True)
+    price = models.PositiveBigIntegerField('분양가격')
+    price_build = models.PositiveBigIntegerField('건물가', null=True, blank=True)
+    price_land = models.PositiveBigIntegerField('대지가', null=True, blank=True)
+    price_tax = models.PositiveBigIntegerField('부가세', null=True, blank=True)
 
     # 회차별 납부 금액 저장 (JSON 필드)
     payment_amounts = models.JSONField('회차별 납부금액', default=dict, blank=True,
@@ -261,7 +280,29 @@ class ContractPrice(models.Model):
     calculated = models.DateTimeField('계산일시', auto_now=True, help_text='마지막 계산 수행 시각')
     is_cache_valid = models.BooleanField('캐시 유효성', default=False, help_text='저장된 계산값이 유효한지 여부')
 
+    def clean(self):
+        super().clean()
+        target_project_id = None
+        if self.contract_id and self.contract:
+            target_project_id = self.contract.project_id
+        elif self.house_unit_id and self.house_unit and self.house_unit.unit_type_id:
+            target_project_id = self.house_unit.unit_type.project_id
+
+        if target_project_id:
+            if self.house_unit_id and self.house_unit and self.house_unit.unit_type_id:
+                if self.house_unit.unit_type.project_id != target_project_id:
+                    raise ValidationError({'house_unit': '세대 정보의 프로젝트가 계약의 프로젝트와 일치하지 않습니다.'})
+            if self.order_group_id and self.order_group:
+                if self.order_group.project_id != target_project_id:
+                    raise ValidationError({'order_group': '차수의 프로젝트가 일치하지 않습니다.'})
+
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        cache_only_fields = {'is_cache_valid', 'payment_amounts', 'calculated'}
+        if update_fields is not None and set(update_fields).issubset(cache_only_fields):
+            super().save(*args, **kwargs)
+            return
+
         # order_group은 생성 시에만 자동 설정 (수정 시에는 기존값 유지)
         if not self.pk and not self.order_group:  # 새로 생성하는 경우에만
             if self.contract and self.contract.order_group:
@@ -286,9 +327,20 @@ class ContractPrice(models.Model):
 
     def calculate_and_cache_payments(self):
         """계약의 납부 계획을 계산하여 JSON 필드에 저장"""
+        if not self.contract or not getattr(self.contract, 'unit_type_id', None):
+            self.payment_amounts = {}
+            self.is_cache_valid = False
+            return
 
         try:
-            payment_plan = get_contract_payment_plan(self.contract)
+            # 메모리 상의 최신 ContractPrice(self.price)가 계산에 반영되도록 캐시 바인딩/초기화
+            self.contract.clear_cached_payment_plan()
+            self.contract._state.fields_cache['contractprice'] = self
+            ctx = getattr(self, '_project_pricing_ctx', None)
+            if ctx is not None:
+                self.contract._project_pricing_ctx = ctx
+
+            payment_plan = get_contract_payment_plan(self.contract, raise_on_error=True)
             payment_amounts = {}
 
             # pay_time별 금액 저장 (고유 식별자)
@@ -311,49 +363,70 @@ class ContractPrice(models.Model):
         try:
             project = self.house_unit.unit_type.project
 
-            # 프로젝트의 기본 미계약 차수를 OrderGroup.get_default_for_project로 조회
-            default_order_group = OrderGroup.get_default_for_project(project)
-            if not default_order_group:
+            # 명시된 차수 우선, 없으면 프로젝트의 기본 미계약 차수 사용
+            target_order_group = self.order_group or OrderGroup.get_default_for_project(project)
+            if not target_order_group:
                 self.is_cache_valid = False
                 return
 
             # InstallmentPaymentOrder 직접 조회하여 납부 계획 계산 (상단 import 사용)
-            from _utils.contract_price import get_payment_amount
+            from _utils.contract_price import get_payment_amount, get_sales_price_by_gt
+            from payment.models import PaymentPerInstallment
 
             # 임시 계약 객체 생성 - get_payment_amount 함수용 (세대 층별 SalesPriceByGT 및 폴백 가격 연결)
             class TempContract:
                 def __init__(self, _project, order_group, unit_type, house_unit, fallback_price):
                     self.project = _project
+                    self.project_id = getattr(_project, 'pk', None)
                     self.order_group = order_group
+                    self.order_group_id = getattr(order_group, 'pk', None)
                     self.unit_type = unit_type
+                    self.unit_type_id = getattr(unit_type, 'pk', None)
                     self.key_unit = getattr(house_unit, 'key_unit', None)
                     self._temp_houseunit = house_unit
                     self._fallback_price = fallback_price
 
             temp_contract = TempContract(
                 project,
-                default_order_group,
+                target_order_group,
                 self.house_unit.unit_type,
                 self.house_unit,
                 self.price,
             )
+            ctx = getattr(self, '_project_pricing_ctx', None)
+            if ctx is not None:
+                temp_contract._project_pricing_ctx = ctx
 
-            # 해당 프로젝트와 타입의 분할납부차수 조회
-            installments = InstallmentPaymentOrder.objects.filter(
-                project=project,
-                type_sort=self.house_unit.unit_type.sort
-            ).exclude(excluded_order_groups=default_order_group).order_by('pay_code', 'pay_time')
+            sp = get_sales_price_by_gt(temp_contract, self.house_unit)
+            if ctx is not None:
+                manuals = ctx['ppi_map'].get(sp.pk, {}) if sp else {}
+                ut_sort = self.house_unit.unit_type.sort
+                installments = [
+                    inst for inst in ctx['insts_by_type'].get(ut_sort, [])
+                    if target_order_group.pk not in ctx['excluded_og_ids_by_inst'].get(inst.pk, set())
+                ]
+            else:
+                manuals = {
+                    p.pay_order_id: p.amount
+                    for p in PaymentPerInstallment.objects.filter(sales_price=sp)
+                } if sp else {}
+                installments = list(
+                    InstallmentPaymentOrder.objects.filter(
+                        project=project,
+                        type_sort=self.house_unit.unit_type.sort
+                    ).exclude(excluded_order_groups=target_order_group).order_by('pay_code', 'pay_time')
+                )
 
             payment_amounts = {}
 
-            # 각 분할납부차수별 금액 계산
+            # 각 분할납부차수별 금액 계산 (PaymentPerInstallment 수동 설정 우선)
             for installment in installments:
-                amount = get_payment_amount(temp_contract, installment)
+                amount = manuals[installment.id] if installment.id in manuals else get_payment_amount(temp_contract, installment)
                 pay_time = str(installment.pay_time)  # JSON 키는 문자열
                 payment_amounts[pay_time] = amount
 
-            # 근린생활시설의 경우 InstallmentPaymentOrder가 없으면 기본 납부회차 적용
-            if not payment_amounts and self.house_unit.unit_type.name == '근린생활시설':
+            # 근린생활시설(sort='5')의 경우 InstallmentPaymentOrder가 없으면 기본 납부회차 적용
+            if not payment_amounts and self.house_unit.unit_type.sort == '5':
                 # 기본 납부회차: 잔금 100%
                 # 잔금(pay_sort='3')에 해당하는 pay_time 찾기 (동일 type_sort 우선, 다중 회차 시 마지막 회차 적용)
                 final_payment_order = (
@@ -388,26 +461,30 @@ class ContractPrice(models.Model):
     def get_payment_amount_by_time(self, pay_time):
         """납부순서별 납부 금액 조회"""
         if not self.is_cache_valid:
-            self.calculate_and_cache_payments()
-            self.save(update_fields=['payment_amounts', 'is_cache_valid', 'calculated'])
+            if self.contract_id:
+                self.calculate_and_cache_payments()
+                self.save(update_fields=['payment_amounts', 'is_cache_valid', 'calculated'])
+            elif self.house_unit_id and self.house_unit.unit_type_id:
+                self.calculate_uncontracted_payments()
+                self.save(update_fields=['payment_amounts', 'is_cache_valid', 'calculated'])
 
         return self.payment_amounts.get(str(pay_time), 0)
 
     def get_payment_amount_by_sort(self, pay_sort):
         """납부종류별 납부 금액 합계 조회 (동일 pay_sort의 모든 pay_time 합계)"""
+        if not self.contract_id:
+            return 0
+
         if not self.is_cache_valid:
             self.calculate_and_cache_payments()
             self.save(update_fields=['payment_amounts', 'is_cache_valid', 'calculated'])
-
-        if not self.contract_id:
-            return 0
 
         # pay_sort와 매칭되는 모든 pay_time의 금액 합계
         # 해당 계약의 프로젝트 및 유닛 타입(type_sort)에서 pay_sort에 해당하는 모든 pay_time 조회
         qs = InstallmentPaymentOrder.objects.filter(
             project=self.contract.project,
             pay_sort=pay_sort,
-        )
+        ).exclude(excluded_order_groups=self.contract.order_group)
         if getattr(self.contract, 'unit_type', None) and getattr(self.contract.unit_type, 'sort', None):
             qs = qs.filter(type_sort=self.contract.unit_type.sort)
         pay_times = qs.values_list('pay_time', flat=True)
@@ -428,7 +505,7 @@ class ContractPrice(models.Model):
 
 
 class Contractor(models.Model):
-    contract = models.OneToOneField('Contract', on_delete=models.PROTECT, null=True, verbose_name='계약 정보')
+    contract = models.OneToOneField('Contract', on_delete=models.PROTECT, null=True, blank=True, verbose_name='계약 정보')
     prev_contract = models.ForeignKey('Contract', on_delete=models.SET_NULL, null=True, blank=True,
                                       related_name='prev_contractors', verbose_name='종전 계약건',
                                       help_text='계약해지/양도승계 전 계약건')
@@ -441,7 +518,7 @@ class Contractor(models.Model):
 
     STATUS_CHOICES = (('1', '청약'), ('2', '계약'), ('3', '변경처리중'), ('4', '계약종결'))
     status = models.CharField('계약자 상태', max_length=1, choices=STATUS_CHOICES, default='1')
-    CHANGE_TYPE_CHOICES = (('1', '해지신청'), ('2', '부적격확인'), ('3', '승계신청'),)
+    CHANGE_TYPE_CHOICES = (('1', '해지신청'), ('2', '부적격확인'), ('3', '승계신청'), ('4', '해지통보'))
     change_type = models.CharField('변경 유형', max_length=1, choices=CHANGE_TYPE_CHOICES, null=True, blank=True)
 
     reservation_date = models.DateField('청약일자', null=True, blank=True)
@@ -503,7 +580,8 @@ class ContractFile(models.Model):
         return self.file_name
 
     def save(self, *args, **kwargs):
-        populate_file_meta(self)
+        if self.file and (not getattr(self.file, '_committed', True) or not self.file_name):
+            populate_file_meta(self)
         super().save(*args, **kwargs)
 
 
@@ -529,6 +607,15 @@ class ContractDocument(models.Model):
         if self.required_document:
             return f'{self.contractor.name} - {self.required_document.document_type.name}'
         return f'{self.contractor.name} - (서류 미지정)'
+
+    def clean(self):
+        super().clean()
+        if self.contractor_id and self.required_document_id:
+            cont = getattr(self.contractor, 'contract', None) or getattr(self.contractor, 'prev_contract', None)
+            if cont and cont.project_id != self.required_document.project_id:
+                raise ValidationError({
+                    'required_document': '제출 서류의 프로젝트가 계약자의 프로젝트와 일치하지 않습니다.'
+                })
 
     @property
     def is_complete(self):
@@ -581,7 +668,8 @@ class ContractDocumentFile(models.Model):
         return f'{self.contract_document} - {self.file_name}'
 
     def save(self, *args, **kwargs):
-        populate_file_meta(self)
+        if self.file and (not getattr(self.file, '_committed', True) or not self.file_name):
+            populate_file_meta(self)
         super().save(*args, **kwargs)
 
     class Meta:
@@ -694,13 +782,13 @@ class Succession(models.Model):
     contract = models.ForeignKey('Contract', on_delete=models.PROTECT, verbose_name='계약 정보')
     seller = models.OneToOneField('Contractor', on_delete=models.PROTECT, verbose_name='양도계약자',
                                   related_name='prev_contractor')
-    buyer = models.OneToOneField('Contractor', on_delete=models.CASCADE, verbose_name='양수계약자',
+    buyer = models.OneToOneField('Contractor', on_delete=models.PROTECT, verbose_name='양수계약자',
                                  related_name='curr_contractor')
     apply_date = models.DateField('승계신청일')
     trading_date = models.DateField('매매계약일')
     approval_date = models.DateField('변경인가일', null=True, blank=True)
     SUCCESSION_STATUS_CHOICES = (('1', '신청접수'), ('2', '변경인가대기'), ('3', '승계완료'), ('9', '승계취소'))
-    status = models.CharField('상태', choices=SUCCESSION_STATUS_CHOICES, default='1')
+    status = models.CharField('상태', max_length=1, choices=SUCCESSION_STATUS_CHOICES, default='1')
     note = models.TextField('비고', blank=True, default='')
     created = models.DateTimeField('등록일시', auto_now_add=True)
     updated = models.DateTimeField('편집일시', auto_now=True)
@@ -714,10 +802,18 @@ class Succession(models.Model):
 
     def clean(self):
         super().clean()
+        if self.seller_id and self.buyer_id and self.seller_id == self.buyer_id:
+            raise ValidationError({'buyer': '양도계약자와 양수계약자는 동일할 수 없습니다.'})
         if self.contract_id and self.seller_id:
-            if self.seller.contract_id and self.seller.contract_id != self.contract_id:
+            seller_contract_id = self.seller.contract_id or self.seller.prev_contract_id
+            if seller_contract_id and seller_contract_id != self.contract_id:
                 raise ValidationError({
                     'seller': '양도계약자의 계약 정보가 승계 대상 계약과 일치하지 않습니다.'
+                })
+        if self.contract_id and self.buyer_id:
+            if self.buyer.contract_id and self.buyer.contract_id != self.contract_id:
+                raise ValidationError({
+                    'buyer': '양수계약자가 이미 다른 계약에 소속되어 있습니다.'
                 })
 
     class Meta:
@@ -734,7 +830,7 @@ class ContractorRelease(models.Model):
     release_type = models.CharField('해지 유형', choices=RELEASE_TYPE_CHOICES, max_length=1, default='1')
     STATUS_CHOICES = (('1', '접수등록'), ('2', '해지승인대기'), ('3', '변경인가대기'), ('4', '해지확정'), ('9', '신청취소'))
     status = models.CharField('상태', choices=STATUS_CHOICES, max_length=1, default='1')
-    refund_amount = models.PositiveIntegerField('환불(예정)금액', null=True, blank=True)
+    refund_amount = models.PositiveBigIntegerField('환불(예정)금액', null=True, blank=True)
     refund_account_bank = models.CharField('환불계좌(은행)', max_length=20, null=True, blank=True)
     refund_account_number = models.CharField('환불계좌(번호)', max_length=25, null=True, blank=True)
     refund_account_depositor = models.CharField('환불계좌(예금주)', max_length=20, null=True, blank=True)
@@ -783,7 +879,7 @@ class ContractorSensitiveInfo(models.Model):
     rrn_hash = models.CharField('식별 해시(중복검사용)', max_length=64, db_index=True)
     rrn_masked = models.CharField('마스킹 주민등록번호', max_length=14)
     legal_basis = models.CharField('수집 법적 근거', max_length=1, choices=LEGAL_BASIS_CHOICES, default='1')
-    retention_until = models.DateField('보존 만료일', null=True, blank=True)
+    retention_until = models.DateField('보존 만료일', null=True, blank=True, db_index=True)
     created = models.DateTimeField('등록일시', auto_now_add=True)
     updated = models.DateTimeField('편집일시', auto_now=True)
     creator = models.ForeignKey(
@@ -854,3 +950,38 @@ class ContractorSensitiveAccessLog(models.Model):
         ordering = ['-accessed_at', '-id']
         verbose_name = '12. 계약자 민감정보 접속기록'
         verbose_name_plural = '12. 계약자 민감정보 접속기록'
+
+
+_sensitive_purge_state = threading.local()
+
+
+@contextmanager
+def suppress_sensitive_purge_audit_signal():
+    """서비스 레이어에서 일괄 PURGE 감사 로그를 기록할 때 pre_delete 폴백 로그 중복 방지"""
+    prev = getattr(_sensitive_purge_state, 'suppressed', False)
+    _sensitive_purge_state.suppressed = True
+    try:
+        yield
+    finally:
+        _sensitive_purge_state.suppressed = prev
+
+
+@receiver(pre_delete, sender=ContractorSensitiveInfo, dispatch_uid='contract_sensitive_info_audit_pre_delete')
+def audit_sensitive_info_delete(sender, instance, **kwargs):
+    """직접 ORM/Cascade 삭제로 인한 주민등록번호 파기 시 감사 로그 누락 방지"""
+    if getattr(_sensitive_purge_state, 'suppressed', False) or getattr(instance, '_purge_logged', False):
+        return
+    contractor = getattr(instance, 'contractor', None)
+    if not contractor:
+        return
+    cont = getattr(contractor, 'contract', None) or getattr(contractor, 'prev_contract', None)
+    ContractorSensitiveAccessLog.objects.create(
+        contractor=None,
+        project_id_snapshot=cont.project_id if cont else None,
+        contractor_name_snapshot=contractor.name,
+        contract_serial_snapshot=cont.serial_number if cont else '',
+        actor=None,
+        action='PURGE',
+        purpose='직접/연쇄 삭제로 인한 식별정보 파기(시스템 기록)',
+        ip_address=None,
+    )

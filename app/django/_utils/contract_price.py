@@ -357,12 +357,53 @@ def get_payment_amount(contract, installment_order):
     return 0
 
 
-def get_contract_payment_plan(contract):
+def build_project_pricing_context(project):
+    """프로젝트 단위의 납부 계획/가격 계산용 룩업 컨텍스트를 일괄 로드합니다."""
+    all_project_insts = list(
+        InstallmentPaymentOrder.objects.filter(project=project)
+        .prefetch_related('excluded_order_groups')
+        .order_by('pay_code', 'pay_time')
+    )
+    insts_by_type = {}
+    excluded_og_ids_by_inst = {}
+    for inst in all_project_insts:
+        insts_by_type.setdefault(inst.type_sort, []).append(inst)
+        excluded_og_ids_by_inst[inst.pk] = {og.pk for og in inst.excluded_order_groups.all()}
+
+    sp_map = {
+        (sp.order_group_id, sp.unit_type_id, sp.unit_floor_type_id): sp
+        for sp in SalesPriceByGT.objects.filter(project=project)
+    }
+    ppi_map = {}
+    for ppi in PaymentPerInstallment.objects.filter(sales_price__project=project):
+        ppi_map.setdefault(ppi.sales_price_id, {})[ppi.pay_order_id] = ppi.amount
+    dp_map = {
+        (dp.order_group_id, dp.unit_type_id): dp
+        for dp in DownPayment.objects.filter(project=project)
+    }
+    budget_map = {
+        (b.order_group_id, b.unit_type_id): b
+        for b in ProjectIncBudget.objects.filter(project=project)
+    }
+    return {
+        'all_project_insts': all_project_insts,
+        'insts_by_type': insts_by_type,
+        'excluded_og_ids_by_inst': excluded_og_ids_by_inst,
+        'sp_map': sp_map,
+        'ppi_map': ppi_map,
+        'dp_map': dp_map,
+        'budget_map': budget_map,
+    }
+
+
+def get_contract_payment_plan(contract, raise_on_error: bool = False):
     if not contract: return []
     cached = contract.get_cached_payment_plan()
     if cached is not None: return cached
     ctx = getattr(contract, '_project_pricing_ctx', None)
     try:
+        if not getattr(contract, 'unit_type', None):
+            raise ValueError('유닛 타입이 지정되지 않았습니다.')
         sp = get_sales_price_by_gt(contract)
         if ctx is not None:
             manuals = ctx['ppi_map'].get(sp.pk, {}) if sp else {}
@@ -385,6 +426,8 @@ def get_contract_payment_plan(contract):
         contract.set_cached_payment_plan(plan)
         return plan
     except Exception:
+        if raise_on_error:
+            raise
         logger.exception('get_contract_payment_plan 계산 실패 (contract_pk=%s)', getattr(contract, 'pk', None))
         contract.set_cached_payment_plan([])
         return []
@@ -405,40 +448,9 @@ def get_project_payment_summary(project, order_group=None, unit_type=None):
         contracts = list(contracts_q)
         if not contracts: return {'installment_summaries': [], 'grand_total': 0, 'total_contracts': 0}
 
-        all_project_insts = list(
-            InstallmentPaymentOrder.objects.filter(project=project)
-            .prefetch_related('excluded_order_groups')
-            .order_by('pay_code', 'pay_time')
-        )
-        insts_by_type = {}
-        excluded_og_ids_by_inst = {}
-        for inst in all_project_insts:
-            insts_by_type.setdefault(inst.type_sort, []).append(inst)
-            excluded_og_ids_by_inst[inst.pk] = {og.pk for og in inst.excluded_order_groups.all()}
-
-        sp_map = {
-            (sp.order_group_id, sp.unit_type_id, sp.unit_floor_type_id): sp
-            for sp in SalesPriceByGT.objects.filter(project=project)
-        }
-        ppi_map = {}
-        for ppi in PaymentPerInstallment.objects.filter(sales_price__project=project):
-            ppi_map.setdefault(ppi.sales_price_id, {})[ppi.pay_order_id] = ppi.amount
-        dp_map = {
-            (dp.order_group_id, dp.unit_type_id): dp
-            for dp in DownPayment.objects.filter(project=project)
-        }
-        budget_map = {
-            (b.order_group_id, b.unit_type_id): b
-            for b in ProjectIncBudget.objects.filter(project=project)
-        }
-        pricing_ctx = {
-            'insts_by_type': insts_by_type,
-            'excluded_og_ids_by_inst': excluded_og_ids_by_inst,
-            'sp_map': sp_map,
-            'ppi_map': ppi_map,
-            'dp_map': dp_map,
-            'budget_map': budget_map,
-        }
+        pricing_ctx = build_project_pricing_context(project)
+        all_project_insts = pricing_ctx['all_project_insts']
+        excluded_og_ids_by_inst = pricing_ctx['excluded_og_ids_by_inst']
 
         og_pk = getattr(order_group, 'pk', order_group) if order_group else None
         ut_sort = getattr(unit_type, 'sort', None) if unit_type else None

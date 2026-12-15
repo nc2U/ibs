@@ -1,20 +1,24 @@
+import logging
+
 import django_filters
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import transaction, models
 from django.db.models import Case, When, Value, IntegerField, Count, Sum, Q, Prefetch
+from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django_filters import ChoiceFilter, ModelChoiceFilter, DateFilter, BooleanFilter
 from django_filters.rest_framework import FilterSet
-from rest_framework import viewsets, status, serializers
+from rest_framework import viewsets, mixins, status, serializers
 from rest_framework.decorators import action, api_view, permission_classes
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from _utils.contract_price import (
+    build_project_pricing_context,
     get_project_payment_summary,
     get_multiple_projects_payment_summary,
     get_contract_price,
@@ -22,8 +26,8 @@ from _utils.contract_price import (
     get_payment_summary_cache_version,
 )
 from _utils.rrn_crypto import get_client_ip
-from apiV1.permissions._utils import get_project_ids_with_permission
-from apiV1.permissions.auth_perms import permissions, IsProjectStaffOrReadOnly, IsWorkManagerOnly
+from apiV1.permissions._utils import get_project_ids_with_permission, is_project_closed, is_project_locked
+from apiV1.permissions.auth_perms import permissions, IsProjectStaffOrReadOnly, IsWorkManagerOnly, IsWorkManagerReadOnly
 from apiV1.permissions.ibs_perms import IbsModulePermission
 from contract.models import OrderGroup, DocumentType, RequiredDocument, Contractor, Contract, ContractPrice, \
     ContractFile, ContractDocument, ContractDocumentFile, ContractorAddress, ContractorContact, \
@@ -45,23 +49,52 @@ from ..serializers.contract import OrderGroupSerializer, DocumentTypeSerializer,
     ContractorSensitiveUpsertSerializer, ContractorSensitiveRevealSerializer, ContractorSensitiveAccessLogSerializer
 
 
+logger = logging.getLogger(__name__)
+
+
 def get_accessible_project_ids(user, required_perm: str = 'contract.read'):
     """[RLS] 사용자가 특정 권한(기본: contract.read)을 보유한 프로젝트 ID 목록 반환"""
     return get_project_ids_with_permission(user, required_perm)
 
 
-def ensure_contractor_project_access(user, contractor, required_perm: str):
-    """[RLS] 대상 계약자(contractor)의 소속 프로젝트에 대해 요청 사용자의 권한 검증"""
+def _ensure_project_write_access(user, project, required_perm: str):
+    """[RLS] 대상 프로젝트의 잠금/닫힘 여부 및 사용자 쓰기 권한 검증"""
+    if not project:
+        raise serializers.ValidationError({'project': '유효한 프로젝트 정보가 필요합니다.'})
+    issue_project = getattr(project, 'issue_project', None)
+    if is_project_locked(issue_project):
+        raise PermissionDenied('잠금보관 상태의 프로젝트 데이터는 변경할 수 없습니다.')
+    if is_project_closed(issue_project):
+        raise PermissionDenied('닫힘 상태의 프로젝트 데이터는 변경할 수 없습니다.')
     if user.is_superuser or getattr(user, 'work_manager', False):
         return
+    if project.pk not in get_accessible_project_ids(user, required_perm):
+        raise PermissionDenied('해당 프로젝트의 데이터를 변경할 권한이 없습니다.')
+
+
+def ensure_contractor_project_access(user, contractor, required_perm: str):
+    """[RLS] 대상 계약자(contractor)의 소속 프로젝트에 대해 잠금/닫힘 및 요청 사용자의 권한 검증"""
     if not contractor:
-        return
+        raise serializers.ValidationError({'contractor': '유효한 계약자 정보가 필요합니다.'})
     c_rel = contractor.contract or contractor.prev_contract
+    if not c_rel:
+        try:
+            curr_suc = getattr(contractor, 'curr_contractor', None)
+            c_rel = curr_suc.contract if curr_suc else None
+        except ObjectDoesNotExist:
+            c_rel = None
     project_id = getattr(c_rel, 'project_id', None)
+    if project_id:
+        issue_project = getattr(getattr(c_rel, 'project', None), 'issue_project', None)
+        if is_project_locked(issue_project):
+            raise PermissionDenied('잠금보관 상태의 프로젝트 데이터는 변경할 수 없습니다.')
+        if is_project_closed(issue_project):
+            raise PermissionDenied('닫힘 상태의 프로젝트 데이터는 변경할 수 없습니다.')
+    if user.is_superuser or getattr(user, 'work_manager', False):
+        return
     allowed_ids = get_accessible_project_ids(user, required_perm)
     if not project_id or project_id not in allowed_ids:
         raise PermissionDenied('해당 프로젝트의 계약자 데이터를 변경할 권한이 없습니다.')
-
 
 
 # Contract --------------------------------------------------------------------------
@@ -74,7 +107,7 @@ class OrderGroupViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -95,7 +128,7 @@ class OrderGroupViewSet(viewsets.ModelViewSet):
 class DocumentTypeViewSet(viewsets.ModelViewSet):
     queryset = DocumentType.objects.all()
     serializer_class = DocumentTypeSerializer
-    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly)
+    permission_classes = (permissions.IsAuthenticated, IsWorkManagerReadOnly)
     pagination_class = PageNumberPaginationFifty
 
     def perform_create(self, serializer):
@@ -120,7 +153,7 @@ class RequiredDocumentViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().select_related('document_type').exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -182,7 +215,9 @@ class ContractViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = Contract.objects.select_related('project', 'order_group', 'unit_type')
+        qs = Contract.objects.select_related('project', 'order_group', 'unit_type').exclude(
+            project__issue_project__status='9'
+        )
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -225,14 +260,13 @@ class ContractViewSet(viewsets.ModelViewSet):
         serializer.save(creator=self.request.user)
 
     def perform_update(self, serializer):
-        # from_page 정보를 임시로 저장
+        # from_page 정보를 임시로 저장 (save 전에 설정하여 시그널 등에서 참조 가능)
         from_page = self.request.data.get('from_page')
+        if from_page and serializer.instance:
+            setattr(serializer.instance, '_from_page', from_page)
         instance = serializer.save(updator=self.request.user)
-
-        # 인스턴스에 from_page 정보 임시 저장 (슬랙 알림에서 사용)
         if from_page:
             setattr(instance, '_from_page', from_page)
-
         return instance
 
     def perform_destroy(self, instance):
@@ -245,7 +279,7 @@ class ContractViewSet(viewsets.ModelViewSet):
             'project',
             'contractor',
             'unit_type',
-            'key_unit__houseunit',
+            'key_unit__houseunit__building_unit',
             'contractprice'
         ).order_by('-created')[:10]
 
@@ -264,23 +298,24 @@ class ContractViewSet(viewsets.ModelViewSet):
         except ValueError:
             return Response({'error': 'highlight_id must be integer'}, status=400)
 
-        # 현재 필터 조건을 적용한 queryset 가져오기
+        # 현재 필터 및 정렬 조건을 적용한 queryset 가져오기
         queryset = self.filter_queryset(self.get_queryset())
 
-        # 해당 ID가 존재하는지 확인
-        try:
-            target_item = queryset.get(pk=highlight_id)
-        except Contract.DoesNotExist:
+        if not queryset.filter(pk=highlight_id).exists():
             return Response({'error': 'Item not found'}, status=404)
 
-        # Contract 모델의 기본 정렬이 없으므로 ID 역순으로 정렬
-        # 해당 항목보다 앞에 있는 항목 개수 계산
-        items_before = queryset.filter(id__gt=target_item.id).count()
+        try:
+            limit = max(1, min(500, int(request.query_params.get('limit', 15))))
+        except (ValueError, TypeError):
+            limit = 15
 
-        # 페이지 크기는 15개
-        page_size = 15
-        page_number = (items_before // page_size) + 1
+        ordered_pks = list(queryset.values_list('pk', flat=True))
+        try:
+            items_before = ordered_pks.index(highlight_id)
+        except ValueError:
+            return Response({'error': 'Item not found'}, status=404)
 
+        page_number = (items_before // limit) + 1
         return Response({'page': page_number})
 
     @action(detail=False, methods=['get'], url_path='payment-summary')
@@ -305,19 +340,24 @@ class ContractViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        try:
+            pid_int = int(project_id)
+            og_int = int(order_group_id) if order_group_id else None
+            ut_int = int(unit_type_id) if unit_type_id else None
+        except (ValueError, TypeError):
+            return Response({'error': 'Invalid ID parameter'}, status=status.HTTP_400_BAD_REQUEST)
+
         user = request.user
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
-            try:
-                pid_int = int(project_id)
-            except (ValueError, TypeError):
-                return Response({'error': 'Invalid project parameter'}, status=status.HTTP_400_BAD_REQUEST)
             if pid_int not in get_accessible_project_ids(user):
                 return Response({'detail': '해당 프로젝트에 대한 권한이 없습니다.'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
-            project = Project.objects.get(id=project_id)
-            order_group = OrderGroup.objects.get(id=order_group_id) if order_group_id else None
-            unit_type = UnitType.objects.get(id=unit_type_id) if unit_type_id else None
+            project = Project.objects.select_related('issue_project').get(id=pid_int)
+            if is_project_locked(getattr(project, 'issue_project', None)):
+                return Response({'detail': '잠금보관 상태의 프로젝트에는 접근할 수 없습니다.'}, status=status.HTTP_403_FORBIDDEN)
+            order_group = OrderGroup.objects.get(id=og_int, project=project) if og_int else None
+            unit_type = UnitType.objects.get(id=ut_int, project=project) if ut_int else None
 
         except (Project.DoesNotExist, OrderGroup.DoesNotExist, UnitType.DoesNotExist):
             return Response(
@@ -327,7 +367,7 @@ class ContractViewSet(viewsets.ModelViewSet):
 
         # Generate versioned cache key (invalidated when project contracts/prices change)
         ver = get_payment_summary_cache_version(project.pk)
-        cache_key = f'payment_summary_{project_id}_v{ver}_{order_group_id}_{unit_type_id}'
+        cache_key = f'payment_summary_{project.pk}_v{ver}_{og_int}_{ut_int}'
 
         if use_cache:
             cached_result = cache.get(cache_key)
@@ -357,8 +397,8 @@ class ContractViewSet(viewsets.ModelViewSet):
         Returns:
             List of installment orders with calculated amounts for the contract.
         """
+        contract = self.get_object()
         try:
-            contract = self.get_object()
             payment_plan = get_contract_payment_plan(contract)
 
             # Serialize the data
@@ -385,12 +425,10 @@ class ContractViewSet(viewsets.ModelViewSet):
 
             return Response(result)
 
-        except Contract.DoesNotExist:
-            return Response(
-                {'error': 'Contract not found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
+        except (Http404, APIException):
+            raise
         except Exception:
+            logger.exception('payment_plan 조회 실패 (contract_pk=%s)', getattr(contract, 'pk', None))
             return Response(
                 {'error': 'Failed to get payment plan due to an internal error.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -402,9 +440,8 @@ class ContractViewSet(viewsets.ModelViewSet):
         Contract의 ContractPrice JSON 기반 납부 계획 조회 (고성능)
         기존 get_contract_payment_plan 함수 대비 6.7x 성능 향상 (0.004164s vs 0.027694s)
         """
+        contract = self.get_object()
         try:
-            contract = self.get_object()
-
             # Contract의 ContractPrice 조회
             try:
                 contract_price = contract.contractprice
@@ -418,12 +455,10 @@ class ContractViewSet(viewsets.ModelViewSet):
             serializer = ContractPriceWithPaymentPlanSerializer(contract_price)
             return Response(serializer.data)
 
-        except Contract.DoesNotExist:
-            return Response(
-                {'error': 'Contract not found'},
-                status=status.HTTP_404_NOT_FOUND
-            )
-        except Exception as e:
+        except (Http404, APIException):
+            raise
+        except Exception:
+            logger.exception('price_payment_plan 조회 실패 (contract_pk=%s)', getattr(contract, 'pk', None))
             return Response(
                 {'error': 'Failed to get payment plan due to an internal error.'},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
@@ -450,12 +485,20 @@ class ContractViewSet(viewsets.ModelViewSet):
             )
 
         try:
-            project_ids = [int(pid.strip()) for pid in project_ids_str.split(',') if pid.strip()]
+            project_ids = list(dict.fromkeys(int(pid.strip()) for pid in project_ids_str.split(',') if pid.strip()))
             if not project_ids:
                 return Response(
                     {'error': 'projects parameter must contain valid project IDs'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            if len(project_ids) > 50:
+                return Response(
+                    {'error': 'At most 50 projects can be summarized at once'},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            og_int = int(order_group_id) if order_group_id else None
+            ut_int = int(unit_type_id) if unit_type_id else None
 
             user = request.user
             if not (user.is_superuser or getattr(user, 'work_manager', False)):
@@ -463,17 +506,22 @@ class ContractViewSet(viewsets.ModelViewSet):
                 if not set(project_ids).issubset(allowed_ids):
                     return Response({'detail': '접근 권한이 없는 프로젝트가 포함되어 있습니다.'}, status=status.HTTP_403_FORBIDDEN)
 
-            projects = list(Project.objects.filter(id__in=project_ids))
-            order_group = OrderGroup.objects.get(id=order_group_id) if order_group_id else None
-            unit_type = UnitType.objects.get(id=unit_type_id) if unit_type_id else None
-
+            projects = list(Project.objects.select_related('issue_project').filter(id__in=project_ids))
             if len(projects) != len(project_ids):
                 return Response(
                     {'error': 'Some project IDs are invalid'},
                     status=status.HTTP_400_BAD_REQUEST
                 )
+            if any(is_project_locked(getattr(p, 'issue_project', None)) for p in projects):
+                return Response(
+                    {'detail': '잠금보관 상태의 프로젝트가 포함되어 있습니다.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
-        except (ValueError, OrderGroup.DoesNotExist, UnitType.DoesNotExist) as e:
+            order_group = OrderGroup.objects.get(id=og_int, project_id__in=project_ids) if og_int else None
+            unit_type = UnitType.objects.get(id=ut_int, project_id__in=project_ids) if ut_int else None
+
+        except (ValueError, TypeError, OrderGroup.DoesNotExist, UnitType.DoesNotExist):
             return Response(
                 {'error': 'Invalid parameter provided'},
                 status=status.HTTP_400_BAD_REQUEST
@@ -501,6 +549,7 @@ class ContractSetViewSet(ContractViewSet):
             'order_group',
             'unit_type',
             'key_unit__houseunit__floor_type',
+            'key_unit__houseunit__building_unit',
             'contractprice',
             'contractor__contractorcontact',
             'contractor__sensitive_info',
@@ -515,7 +564,7 @@ class ContractSetViewSet(ContractViewSet):
                     'installment_order',
                 ).order_by('deal_date', 'created_at')
             )
-        )
+        ).exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -540,28 +589,39 @@ class ContractSetViewSet(ContractViewSet):
             for entry in entries:
                 entry._related_transaction = tx_map.get(entry.transaction_id)
 
+    @staticmethod
+    def _batch_inject_pricing_contexts(contracts):
+        """목록 내 계약들의 프로젝트별 pricing context를 일괄 주입하여 get_last_paid_order N+1 방지"""
+        ctx_by_project_id = {}
+        for contract in contracts:
+            proj = getattr(contract, 'project', None)
+            if proj and contract.project_id:
+                if contract.project_id not in ctx_by_project_id:
+                    ctx_by_project_id[contract.project_id] = build_project_pricing_context(proj)
+                contract._project_pricing_ctx = ctx_by_project_id[contract.project_id]
+
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())
         page = self.paginate_queryset(queryset)
         if page is not None:
             self._batch_inject_payment_transactions(page)
+            self._batch_inject_pricing_contexts(page)
             serializer = self.get_serializer(page, many=True)
             return self.get_paginated_response(serializer.data)
 
         instances = list(queryset)
         self._batch_inject_payment_transactions(instances)
+        self._batch_inject_pricing_contexts(instances)
         serializer = self.get_serializer(instances, many=True)
         return Response(serializer.data)
 
     def perform_update(self, serializer):
-        # from_page 정보를 임시로 저장
         from_page = self.request.data.get('from_page')
+        if from_page and serializer.instance:
+            setattr(serializer.instance, '_from_page', from_page)
         instance = serializer.save(updator=self.request.user)
-
-        # 인스턴스에 from_page 정보 임시 저장 (슬랙 알림에서 사용)
         if from_page:
             setattr(instance, '_from_page', from_page)
-
         return instance
 
     @action(detail=False, methods=['get'])
@@ -576,36 +636,46 @@ class ContractSetViewSet(ContractViewSet):
         except ValueError:
             return Response({'error': 'highlight_id must be integer'}, status=400)
 
-        # 현재 필터 조건을 적용한 queryset 가져오기
-        queryset = self.filter_queryset(self.get_queryset())
+        # heavy select/prefetch를 제외한 가벼운 쿼리셋에 동일 필터/정렬 적용
+        user = self.request.user
+        base_qs = Contract.objects.exclude(project__issue_project__status='9')
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            base_qs = base_qs.filter(project_id__in=get_accessible_project_ids(user))
+        queryset = self.filter_queryset(base_qs)
 
-        # 해당 ID가 존재하는지 확인
-        try:
-            target_item = queryset.get(pk=highlight_id)
-        except Contract.DoesNotExist:
+        if not queryset.filter(pk=highlight_id).exists():
             return Response({'error': 'Item not found'}, status=404)
 
-        # limit 파라미터 가져오기 (기본값은 10)
         try:
-            limit = max(1, int(request.query_params.get('limit', 10)))
+            limit = max(1, min(500, int(request.query_params.get('limit', 10))))
         except (ValueError, TypeError):
             limit = 10
 
-        # 현재 필터 및 정렬 조건(filter_queryset)이 적용된 ID 순서에서 정확한 위치 산출
         ordered_pks = list(queryset.values_list('pk', flat=True))
-        items_before = ordered_pks.index(target_item.pk)
+        try:
+            items_before = ordered_pks.index(highlight_id)
+        except ValueError:
+            return Response({'error': 'Item not found'}, status=404)
 
         page_number = (items_before // limit) + 1
         return Response({'page': page_number})
 
 
-class SimpleContractViewSet(ContractViewSet):
+class SimpleContractViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = SimpleContractSerializer
+    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
+    required_permission = 'contract.read'
     pagination_class = PageNumberPaginationThreeThousand
+    filterset_class = ContractFilter
+    search_fields = ('serial_number', 'contractor__name')
+    ordering_fields = ('created', 'contractor__contract_date', 'serial_number', 'contractor__name')
+    ordering = ['-created', '-pk']
 
     def get_queryset(self):
         user = self.request.user
-        qs = Contract.objects.filter(is_active=True, contractor__is_active=True)
+        qs = Contract.objects.select_related('contractor').filter(
+            is_active=True, contractor__is_active=True
+        ).exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -639,6 +709,9 @@ class ContractPriceViewSet(viewsets.ModelViewSet):
             'contract__unit_type',
             'house_unit__unit_type',
             'order_group'
+        ).exclude(
+            Q(contract__project__issue_project__status='9')
+            | Q(contract__isnull=True, house_unit__unit_type__project__issue_project__status='9')
         )
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
@@ -648,8 +721,28 @@ class ContractPriceViewSet(viewsets.ModelViewSet):
             Q(contract__isnull=True, house_unit__unit_type__project_id__in=allowed_ids)
         )
 
+    @staticmethod
+    def _resolve_target_project(serializer, instance=None):
+        contract = serializer.validated_data.get('contract') or (instance.contract if instance else None)
+        if contract:
+            return contract.project
+        house_unit = serializer.validated_data.get('house_unit') or (instance.house_unit if instance else None)
+        if house_unit and house_unit.unit_type_id:
+            return house_unit.unit_type.project
+        return None
 
-class SubsSummaryViewSet(viewsets.ReadOnlyModelViewSet):
+    def perform_create(self, serializer):
+        project = self._resolve_target_project(serializer)
+        _ensure_project_write_access(self.request.user, project, 'contract.create')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        project = self._resolve_target_project(serializer, serializer.instance)
+        _ensure_project_write_access(self.request.user, project, 'contract.update')
+        serializer.save()
+
+
+class SubsSummaryViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     serializer_class = SubsSummarySerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     required_permission = 'contract.read'
@@ -657,7 +750,9 @@ class SubsSummaryViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = Contract.objects.filter(is_active=True, contractor__status=1)
+        qs = Contract.objects.filter(is_active=True, contractor__status=1).exclude(
+            project__issue_project__status='9'
+        )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             qs = qs.filter(project_id__in=get_accessible_project_ids(user))
         return qs.values('unit_type').annotate(num_cont=Count('pk'))
@@ -671,7 +766,7 @@ class ContSumFilter(FilterSet):
         fields = ('project', 'to_contract_date')
 
 
-class ContSummaryViewSet(viewsets.ReadOnlyModelViewSet):
+class ContSummaryViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     serializer_class = ContSummarySerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     required_permission = 'contract.read'
@@ -680,7 +775,9 @@ class ContSummaryViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         # status '2'(계약) 및 '3'(변경처리중) 모두 유효한 계약자 상태임
         user = self.request.user
-        qs = Contract.objects.filter(is_active=True, contractor__status__in=['2', '3'])
+        qs = Contract.objects.filter(is_active=True, contractor__status__in=['2', '3']).exclude(
+            project__issue_project__status='9'
+        )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             qs = qs.filter(project_id__in=get_accessible_project_ids(user))
         return qs.values('order_group', 'unit_type') \
@@ -704,21 +801,22 @@ class ContractAggreateView(APIView):
                 return Response({'detail': '해당 프로젝트에 대한 권한이 없습니다.'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
-            project = Project.objects.get(pk=pid_int)
+            project = Project.objects.select_related('issue_project').get(pk=pid_int)
         except Project.DoesNotExist:
             return Response({'detail': 'Project not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        # 해당 프로젝트와 연결된 계약들
-        contracts = Contract.objects.filter(project=project)
+        if is_project_locked(getattr(project, 'issue_project', None)):
+            return Response({'detail': '잠금보관 상태의 프로젝트에는 접근할 수 없습니다.'}, status=status.HTTP_403_FORBIDDEN)
 
-        # 계약 ID 목록 추출
-        contract_ids = contracts.values_list('id', flat=True)
-
-        # 계약 ID를 가진 Contractor를 기준으로 count
-        contractors = Contractor.objects.filter(contract__project=project)
-        subs_num = contractors.filter(contract_id__in=contract_ids, status='1').count()
-        # status '2'(계약) 및 '3'(변경처리중) 모두 유효한 계약자로 집계
-        conts_num = contractors.filter(contract_id__in=contract_ids, status__in=['2', '3']).count()
+        counts = Contractor.objects.filter(
+            contract__project=project,
+            contract__is_active=True,
+        ).aggregate(
+            subs_num=Count('id', filter=Q(status='1')),
+            conts_num=Count('id', filter=Q(status__in=['2', '3'])),
+        )
+        subs_num = counts['subs_num'] or 0
+        conts_num = counts['conts_num'] or 0
         non_conts_num = project.num_unit - conts_num if project.num_unit else 0
 
         data = {
@@ -767,18 +865,39 @@ class ContractorViewSet(viewsets.ModelViewSet):
             'prev_contract__project',
             'curr_contractor',
             'prev_contractor',
+            'contractorrelease',
             'contractorcontact',
             'sensitive_info',
         ).prefetch_related(
             'addresses',
         )
+        if self.action not in ('reveal_rrn', 'sensitive_info'):
+            qs = qs.exclude(
+                Q(contract__project__issue_project__status='9')
+                | Q(prev_contract__project__issue_project__status='9')
+                | Q(curr_contractor__contract__project__issue_project__status='9')
+            )
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         allowed_ids = get_accessible_project_ids(user)
         return qs.filter(Q(contract__project_id__in=allowed_ids) | Q(prev_contract__project_id__in=allowed_ids))
 
     def perform_create(self, serializer):
+        contract = serializer.validated_data.get('contract')
+        if contract:
+            _ensure_project_write_access(self.request.user, contract.project, 'contract.create')
         serializer.save(creator=self.request.user)
+
+    def perform_update(self, serializer):
+        contract = serializer.validated_data.get('contract') or getattr(serializer.instance, 'contract', None) or getattr(serializer.instance, 'prev_contract', None)
+        if contract:
+            _ensure_project_write_access(self.request.user, contract.project, 'contract.update')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        raise serializers.ValidationError({
+            'detail': '계약자 정보는 직접 삭제할 수 없습니다. 계약 해지(ContractorRelease) 또는 권리의무승계를 이용하십시오.'
+        })
 
     @action(detail=True, methods=['post', 'delete'], url_path='sensitive-info')
     def sensitive_info(self, request, pk=None):
@@ -862,32 +981,48 @@ class ContractorViewSet(viewsets.ModelViewSet):
     )
     def sensitive_logs(self, request):
         """고유식별정보 열람/등록/출력/파기 감사 로그 조회 (슈퍼유저/업무관리자 전용)"""
+        locked_project_ids = list(
+            IssueProject.objects.filter(status='9', project__isnull=False).values_list('project_id', flat=True)
+        )
         qs = ContractorSensitiveAccessLog.objects.select_related('actor__profile')
+        if locked_project_ids:
+            qs = qs.exclude(project_id_snapshot__in=locked_project_ids)
         project_id = request.query_params.get('project')
         contractor_id = request.query_params.get('contractor')
         if project_id:
             try:
-                qs = qs.filter(project_id_snapshot=int(project_id))
+                pid_int = int(project_id)
             except (TypeError, ValueError):
-                pass
+                return Response({'detail': 'project 파라미터는 정수여야 합니다.'}, status=status.HTTP_400_BAD_REQUEST)
+            if pid_int in locked_project_ids:
+                return Response({'detail': '잠금보관 상태의 프로젝트에는 접근할 수 없습니다.'}, status=status.HTTP_403_FORBIDDEN)
+            qs = qs.filter(project_id_snapshot=pid_int)
         if contractor_id:
             try:
                 qs = qs.filter(contractor_id=int(contractor_id))
             except (TypeError, ValueError):
-                pass
+                return Response({'detail': 'contractor 파라미터는 정수여야 합니다.'}, status=status.HTTP_400_BAD_REQUEST)
         page = self.paginate_queryset(qs)
         if page is not None:
             return self.get_paginated_response(ContractorSensitiveAccessLogSerializer(page, many=True).data)
         return Response(ContractorSensitiveAccessLogSerializer(qs[:200], many=True).data)
 
 
-class SimpleContractorViewSet(ContractorViewSet):
+class SimpleContractorViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = SimpleContractorSerializer
+    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
+    required_permission = 'contract.read'
     pagination_class = PageNumberPaginationThreeThousand
+    filterset_fields = ('contract__project', 'gender', 'qualification', 'status', 'is_active')
+    search_fields = ('name', 'contract__serial_number')
+    ordering = ['-id']
 
     def get_queryset(self):
         user = self.request.user
-        qs = Contractor.objects.select_related('contract', 'prev_contract')
+        qs = Contractor.objects.select_related('contract', 'prev_contract').exclude(
+            Q(contract__project__issue_project__status='9')
+            | Q(prev_contract__project__issue_project__status='9')
+        )
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         allowed_ids = get_accessible_project_ids(user)
@@ -907,7 +1042,7 @@ class ContractFileViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return 'contract.read'
         if self.action == 'upload_file':
-            return None
+            return ('contract.create', 'contract.update')
         if self.action == 'create':
             return 'contract.create'
         if self.action in ('update', 'partial_update'):
@@ -918,16 +1053,16 @@ class ContractFileViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        queryset = super().get_queryset().select_related('contractor', 'creator')
+        queryset = super().get_queryset().select_related('contractor', 'creator').exclude(
+            Q(contractor__contract__project__issue_project__status='9')
+            | Q(contractor__prev_contract__project__issue_project__status='9')
+        )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
             queryset = queryset.filter(
                 Q(contractor__contract__project_id__in=allowed_ids) |
                 Q(contractor__prev_contract__project_id__in=allowed_ids)
             )
-        contractor_id = self.request.query_params.get('contractor', None)
-        if contractor_id:
-            queryset = queryset.filter(contractor_id=contractor_id)
         return queryset
 
     def perform_create(self, serializer):
@@ -941,33 +1076,27 @@ class ContractFileViewSet(viewsets.ModelViewSet):
         ensure_contractor_project_access(self.request.user, contractor, self.required_permission or 'contract.update')
         serializer.save()
 
-    @action(detail=False, methods=['post'], url_path='upload/(?P<contractor_id>[^/.]+)')
+    @action(detail=False, methods=['post'], url_path='upload/(?P<contractor_id>[0-9]+)')
     def upload_file(self, request, contractor_id=None):
         """특정 계약자에 대한 파일 업로드"""
-        contractor = get_object_or_404(
-            Contractor.objects.select_related('contract__project__issue_project', 'prev_contract__project__issue_project'),
-            pk=contractor_id
+        qs = Contractor.objects.select_related(
+            'contract__project__issue_project', 'prev_contract__project__issue_project'
         )
+        if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+            allowed_ids = (
+                set(get_accessible_project_ids(request.user, 'contract.create'))
+                | set(get_accessible_project_ids(request.user, 'contract.update'))
+            )
+            qs = qs.filter(Q(contract__project_id__in=allowed_ids) | Q(prev_contract__project_id__in=allowed_ids))
+        contractor = get_object_or_404(qs, pk=contractor_id)
 
         c_rel = contractor.contract or contractor.prev_contract
-        project_id = getattr(c_rel, 'project_id', None)
         issue_project = getattr(getattr(c_rel, 'project', None), 'issue_project', None)
         if issue_project and issue_project.status in ('2', '9'):
             return Response(
                 {'detail': '닫힘 또는 잠금 상태의 프로젝트에는 파일을 업로드할 수 없습니다.'},
                 status=status.HTTP_403_FORBIDDEN
             )
-
-        if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
-            allowed_ids = (
-                set(get_accessible_project_ids(request.user, 'contract.create'))
-                | set(get_accessible_project_ids(request.user, 'contract.update'))
-            )
-            if not project_id or project_id not in allowed_ids:
-                return Response(
-                    {'detail': '해당 계약자에 파일을 업로드할 권한이 없습니다.'},
-                    status=status.HTTP_403_FORBIDDEN
-                )
 
         if 'file' not in request.FILES:
             return Response(
@@ -1006,7 +1135,10 @@ class ContractDocumentViewSet(viewsets.ModelViewSet):
         user = self.request.user
         queryset = super().get_queryset().select_related(
             'contractor', 'required_document__document_type'
-        ).prefetch_related('files')
+        ).prefetch_related('files__uploader').exclude(
+            Q(contractor__contract__project__issue_project__status='9')
+            | Q(contractor__prev_contract__project__issue_project__status='9')
+        )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
             queryset = queryset.filter(
@@ -1049,7 +1181,7 @@ class ContractDocumentFileViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return 'contract.read'
         if self.action == 'upload_file':
-            return None
+            return ('contract.create', 'contract.update')
         if self.action == 'create':
             return 'contract.create'
         if self.action in ('update', 'partial_update'):
@@ -1060,7 +1192,10 @@ class ContractDocumentFileViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        queryset = super().get_queryset().select_related('contract_document', 'uploader')
+        queryset = super().get_queryset().select_related('contract_document', 'uploader').exclude(
+            Q(contract_document__contractor__contract__project__issue_project__status='9')
+            | Q(contract_document__contractor__prev_contract__project__issue_project__status='9')
+        )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
             queryset = queryset.filter(
@@ -1071,6 +1206,8 @@ class ContractDocumentFileViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         doc = serializer.validated_data.get('contract_document')
+        if not doc:
+            raise serializers.ValidationError({'contract_document': '제출 서류(contract_document) 정보가 필요합니다.'})
         contractor = getattr(doc, 'contractor', None)
         ensure_contractor_project_access(self.request.user, contractor, self.required_permission or 'contract.create')
         serializer.save(uploader=self.request.user)
@@ -1081,37 +1218,32 @@ class ContractDocumentFileViewSet(viewsets.ModelViewSet):
         ensure_contractor_project_access(self.request.user, contractor, self.required_permission or 'contract.update')
         serializer.save()
 
-    @action(detail=False, methods=['post'], url_path='upload/(?P<contract_document_id>[^/.]+)')
+    @action(detail=False, methods=['post'], url_path='upload/(?P<contract_document_id>[0-9]+)')
     def upload_file(self, request, contract_document_id=None):
         """특정 제출 서류에 대한 파일 업로드"""
-        contract_document = get_object_or_404(
-            ContractDocument.objects.select_related(
-                'contractor__contract__project__issue_project',
-                'contractor__prev_contract__project__issue_project'
-            ),
-            pk=contract_document_id
+        qs = ContractDocument.objects.select_related(
+            'contractor__contract__project__issue_project',
+            'contractor__prev_contract__project__issue_project'
         )
+        if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+            allowed_ids = (
+                set(get_accessible_project_ids(request.user, 'contract.create'))
+                | set(get_accessible_project_ids(request.user, 'contract.update'))
+            )
+            qs = qs.filter(
+                Q(contractor__contract__project_id__in=allowed_ids) |
+                Q(contractor__prev_contract__project_id__in=allowed_ids)
+            )
+        contract_document = get_object_or_404(qs, pk=contract_document_id)
 
         contractor = contract_document.contractor
         c_rel = (contractor.contract or contractor.prev_contract) if contractor else None
-        project_id = getattr(c_rel, 'project_id', None)
         issue_project = getattr(getattr(c_rel, 'project', None), 'issue_project', None)
         if issue_project and issue_project.status in ('2', '9'):
             return Response(
                 {'detail': '닫힘 또는 잠금 상태의 프로젝트에는 파일을 업로드할 수 없습니다.'},
                 status=status.HTTP_403_FORBIDDEN
             )
-
-        if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
-            allowed_ids = (
-                set(get_accessible_project_ids(request.user, 'contract.create'))
-                | set(get_accessible_project_ids(request.user, 'contract.update'))
-            )
-            if not project_id or project_id not in allowed_ids:
-                return Response(
-                    {'detail': '해당 제출 서류에 파일을 업로드할 권한이 없습니다.'},
-                    status=status.HTTP_403_FORBIDDEN
-                )
 
         if 'file' not in request.FILES:
             return Response(
@@ -1148,7 +1280,10 @@ class ContAddressViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        queryset = super().get_queryset()
+        queryset = super().get_queryset().exclude(
+            Q(contractor__contract__project__issue_project__status='9')
+            | Q(contractor__prev_contract__project__issue_project__status='9')
+        )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
             queryset = queryset.filter(
@@ -1189,7 +1324,10 @@ class ContContactViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        queryset = super().get_queryset()
+        queryset = super().get_queryset().exclude(
+            Q(contractor__contract__project__issue_project__status='9')
+            | Q(contractor__prev_contract__project__issue_project__status='9')
+        )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
             queryset = queryset.filter(
@@ -1239,6 +1377,9 @@ class ContractorConsultationLogsViewSet(viewsets.ModelViewSet):
             'consultant',
             'creator',
             'updator'
+        ).exclude(
+            Q(contractor__contract__project__issue_project__status='9')
+            | Q(contractor__prev_contract__project__issue_project__status='9')
         )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
@@ -1276,10 +1417,13 @@ class SuccessionViewSet(viewsets.ModelViewSet):
         queryset = Succession.objects.select_related(
             'seller',
             'buyer__sensitive_info',
+            'buyer__contractorcontact',
             'contract__project',
             'contract__order_group',
             'contract__unit_type',
-        )
+        ).prefetch_related(
+            'buyer__addresses',
+        ).exclude(contract__project__issue_project__status='9')
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
             queryset = queryset.filter(contract__project_id__in=allowed_ids)
@@ -1291,31 +1435,30 @@ class SuccessionViewSet(viewsets.ModelViewSet):
             )
         ).order_by('-is_ongoing', '-apply_date', '-id')
 
-
     def perform_create(self, serializer):
-        contract = serializer.validated_data.get('contract')
-        if not contract:
-            raw_cid = self.request.data.get('contract')
-            try:
-                contract = Contract.objects.filter(pk=int(raw_cid)).first() if raw_cid else None
-            except (TypeError, ValueError):
-                contract = None
+        raw_cid = self.request.data.get('contract')
+        try:
+            contract = Contract.objects.select_related('project__issue_project').filter(
+                pk=int(raw_cid)
+            ).first() if raw_cid else None
+        except (TypeError, ValueError):
+            contract = None
         user = self.request.user
-        if contract and not (user.is_superuser or getattr(user, 'work_manager', False)):
-            allowed_ids = get_accessible_project_ids(user, self.required_permission or 'contract.succession')
-            if contract.project_id not in allowed_ids:
-                raise PermissionDenied('해당 프로젝트의 권리의무승계를 등록할 권한이 없습니다.')
+        if contract:
+            _ensure_project_write_access(user, contract.project, self.required_permission or 'contract.succession')
         serializer.save(creator=user)
 
     @transaction.atomic
     def perform_update(self, serializer):
-        instance = self.get_object()
+        instance = Succession.objects.select_for_update().get(pk=serializer.instance.pk)
         old_status = instance.status
         new_status = serializer.validated_data.get('status', old_status)
 
-        # 완료건(status='3')을 취소(status='9')로 직접 변경 불가 안내
-        if old_status == '3' and new_status == '9':
-            raise serializers.ValidationError({'detail': '이미 변경인가(승계 완료)가 처리된 건은 직접 취소할 수 없습니다.'})
+        # 종결 상태('3' 승계완료, '9' 승계취소)에서의 상태 변경/부활 전면 차단
+        if old_status == '3' and new_status != '3':
+            raise serializers.ValidationError({'detail': '이미 변경인가(승계 완료)가 처리된 건의 상태는 변경할 수 없습니다.'})
+        if old_status == '9' and new_status != '9':
+            raise serializers.ValidationError({'detail': '이미 취소된 승계 건의 상태는 복원할 수 없습니다.'})
 
         # 취소('9') 상태 전이 시 양도인 복구 및 양수인 비활성화는 SuccessionSerializer.update()에서 일괄 처리됨
         serializer.save(updator=self.request.user)
@@ -1323,13 +1466,13 @@ class SuccessionViewSet(viewsets.ModelViewSet):
     @transaction.atomic
     def perform_destroy(self, instance):
         if instance.status == '3':
-            raise serializers.ValidationError({'detail': '이미 변경인가(승계 완료)가 처리된 건은 직접 삭제할 수 없습니다. 먼저 승계 취소(9) 처리하십시오.'})
+            raise serializers.ValidationError({'detail': '이미 변경인가(승계 완료)가 처리된 건은 삭제할 수 없습니다.'})
 
         seller = instance.seller
         buyer = instance.buyer
 
-        # 1. 양도인(seller) 계약 상태 완전 원상 복구
-        if seller:
+        # 1. 진행 중('1', '2')인 경우에만 양도인(seller) 계약 상태 원상 복구
+        if instance.status in ('1', '2') and seller:
             seller.contract = instance.contract
             seller.prev_contract = None
             seller.status = '2'  # 정상 계약자
@@ -1341,8 +1484,8 @@ class SuccessionViewSet(viewsets.ModelViewSet):
         # 2. Succession 레코드 삭제
         instance.delete()
 
-        # 3. 양수인(buyer) 개인정보 완전 파기 (Contractor, Address, Contact, SensitiveInfo 연쇄 삭제 + 파기 로그)
-        if buyer:
+        # 3. 양수인(buyer) 개인정보 완전 파기 (미연결 양수인만 정리)
+        if buyer and not buyer.contract_id:
             ContractorSensitiveService.purge_rrn(
                 contractor=buyer,
                 actor=self.request.user,
@@ -1431,7 +1574,7 @@ class ContReleaseViewSet(viewsets.ModelViewSet):
             'contractor__contract',
             'contractor__prev_contract',
             'project',
-        )
+        ).exclude(project__issue_project__status='9')
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_ids = get_accessible_project_ids(user)
             queryset = queryset.filter(project_id__in=allowed_ids)
@@ -1443,19 +1586,22 @@ class ContReleaseViewSet(viewsets.ModelViewSet):
             )
         ).order_by('-is_ongoing', '-request_date', '-id')
 
-
     def perform_create(self, serializer):
+        project = serializer.validated_data.get('project')
+        _ensure_project_write_access(self.request.user, project, self.required_permission or 'contract.release')
         serializer.save(creator=self.request.user)
 
     @transaction.atomic
     def perform_update(self, serializer):
-        instance = self.get_object()
+        instance = ContractorRelease.objects.select_for_update().get(pk=serializer.instance.pk)
         old_status = instance.status
         new_status = serializer.validated_data.get('status', old_status)
 
-        # 1. 해지 확정건(status='4')을 신청취소(status='9')로 직접 변경 불가
-        if old_status == '4' and new_status == '9':
-            raise serializers.ValidationError({'detail': '이미 해지가 확정 완료된 건은 직접 취소할 수 없습니다.'})
+        # 1. 종결 상태('4' 해지확정, '9' 신청취소)에서의 상태 변경/부활 전면 차단
+        if old_status == '4' and new_status != '4':
+            raise serializers.ValidationError({'detail': '이미 해지가 확정 완료된 건의 상태는 변경할 수 없습니다.'})
+        if old_status == '9' and new_status != '9':
+            raise serializers.ValidationError({'detail': '이미 취소된 해지 신청 건의 상태는 복원할 수 없습니다.'})
 
         # 2. 신청/진행 중('1', '2', '3')에서 신청취소('9')로 변경 시 계약자 원래 상태('1' 또는 '2')로 정밀 복구
         if old_status in ('1', '2', '3') and new_status == '9':
@@ -1478,8 +1624,8 @@ class ContReleaseViewSet(viewsets.ModelViewSet):
 
         contractor = instance.contractor
 
-        # 2. 해지 신청 중이던 계약자 원래 상태('1' 또는 '2')로 정밀 복구
-        if contractor:
+        # 2. 진행 중('1', '2', '3') 해지 신청 건 삭제 시에만 계약자 원래 상태('1' 또는 '2')로 복구
+        if instance.status in ('1', '2', '3') and contractor:
             contractor.status = '2' if contractor.contract_date else '1'
             contractor.change_type = None
             contractor.is_active = True
@@ -1547,37 +1693,24 @@ class ContReleaseViewSet(viewsets.ModelViewSet):
 
 
 # Contract Price Bulk Update API Views
+def _parse_bool_flag(val, default=False):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ('true', '1', 'yes')
+    return bool(val)
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def bulk_update_contract_prices(request):
     """
     프로젝트 내 모든 계약 가격 일괄 업데이트
-
-    SalesPriceByGT 변경 후 기존 계약들에 새 가격 정책을 반영할 때 사용
-
-    Request Body:
-        {
-            "project": <project_id>,
-            "dry_run": <boolean, optional>,  // true일 경우 실제 업데이트 없이 미리보기만
-            "uncontracted_order_group": <order_group_id, optional>  // 미계약 세대용 차수 ID
-        }
-
-    Response:
-        {
-            "success": true,
-            "message": "업데이트 완료",
-            "data": {
-                "total_processed": 50,
-                "updated_count": 45,
-                "created_count": 5,
-                "uncontracted_created_count": 20,  // 미계약 세대 ContractPrice 생성 수
-                "updated_contracts": [1, 2, 3, ...],
-                "errors": []
-            }
-        }
     """
     project_id = request.data.get('project')
-    dry_run = request.data.get('dry_run', False)
+    dry_run = _parse_bool_flag(request.data.get('dry_run'), default=False)
     uncontracted_order_group_id = request.data.get('uncontracted_order_group')
 
     if not project_id:
@@ -1594,15 +1727,7 @@ def bulk_update_contract_prices(request):
             'message': 'project parameter must be an integer'
         }, status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        project = Project.objects.get(pk=pid_int)
-    except Project.DoesNotExist:
-        return Response({
-            'success': False,
-            'message': f'Project with ID {project_id} not found'
-        }, status=status.HTTP_404_NOT_FOUND)
-
-    # [RLS] 프로젝트 계약 변경 권한 검증
+    # 권한 검사를 Project 존재 조회보다 먼저 수행하여 존재 여부 오라클 차단
     if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
         if pid_int not in get_accessible_project_ids(request.user, 'contract.update'):
             return Response({
@@ -1610,12 +1735,34 @@ def bulk_update_contract_prices(request):
                 'message': '해당 프로젝트에 대한 계약 수정 권한이 없습니다.'
             }, status=status.HTTP_403_FORBIDDEN)
 
+    try:
+        project = Project.objects.select_related('issue_project').get(pk=pid_int)
+    except Project.DoesNotExist:
+        return Response({
+            'success': False,
+            'message': f'Project with ID {project_id} not found'
+        }, status=status.HTTP_404_NOT_FOUND)
+
+    issue_project = getattr(project, 'issue_project', None)
+    if is_project_locked(issue_project) or is_project_closed(issue_project):
+        return Response({
+            'success': False,
+            'message': '닫힘 또는 잠금보관 상태의 프로젝트 가격은 일괄 변경할 수 없습니다.'
+        }, status=status.HTTP_403_FORBIDDEN)
+
     # 미계약 세대용 차수 검증
     order_group_for_uncontracted = None
-    if uncontracted_order_group_id:
+    if uncontracted_order_group_id not in (None, ''):
+        try:
+            og_int = int(uncontracted_order_group_id)
+        except (ValueError, TypeError):
+            return Response({
+                'success': False,
+                'message': 'uncontracted_order_group parameter must be an integer'
+            }, status=status.HTTP_400_BAD_REQUEST)
         try:
             order_group_for_uncontracted = OrderGroup.objects.get(
-                pk=uncontracted_order_group_id,
+                pk=og_int,
                 project=project
             )
         except OrderGroup.DoesNotExist:
@@ -1624,13 +1771,11 @@ def bulk_update_contract_prices(request):
                 'message': f'OrderGroup with ID {uncontracted_order_group_id} not found for project {project.name}'
             }, status=status.HTTP_404_NOT_FOUND)
 
-    # ContractPriceBulkUpdateService는 이제 자동으로 프로젝트 기본 차수를 참조합니다
     service = ContractPriceBulkUpdateService(project, order_group_for_uncontracted)
 
     try:
-        # 프로젝트 유효성 검증
         validation_result = service.validate_project()
-        if not validation_result['is_valid']:
+        if not validation_result['is_valid'] and not service.order_group_for_uncontracted:
             return Response({
                 'success': False,
                 'message': '업데이트할 유효한 계약이 없습니다',
@@ -1638,8 +1783,7 @@ def bulk_update_contract_prices(request):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         if dry_run:
-            # 미리보기 모드: 실제 업데이트 없이 대상 계약만 조회
-            contracts = service.get_contracts_to_update()
+            contracts = service.get_contracts_to_update()[:200]
             contract_list = [
                 {
                     'id': contract.pk,
@@ -1652,28 +1796,34 @@ def bulk_update_contract_prices(request):
 
             return Response({
                 'success': True,
-                'message': f'{len(contract_list)}개 계약이 업데이트 대상입니다 (미리보기)',
+                'message': f'{validation_result["active_contracts_count"]}개 계약이 업데이트 대상입니다 (미리보기)',
                 'data': {
-                    'total_contracts': len(contract_list),
+                    'total_contracts': validation_result['active_contracts_count'],
                     'contracts': contract_list,
                     'project_info': validation_result
                 }
             })
 
         else:
-            # 실제 업데이트 실행
             result = service.update_all_contract_prices()
 
-            # payment_amounts는 ContractPriceBulkUpdateService의 save() 호출로 이미 계산됨
             if result['errors']:
+                sanitized_errors = [
+                    {
+                        'contract_id': err.get('contract_id'),
+                        'serial_number': err.get('serial_number'),
+                        'error': '가격 업데이트 중 오류가 발생했습니다.',
+                    }
+                    for err in result['errors']
+                ]
+                logger.warning('bulk_update_contract_prices 부분 실패: %s', result['errors'])
+                safe_result = {**result, 'errors': sanitized_errors}
                 return Response({
                     'success': True,
                     'message': f"부분적으로 완료됨. {result['updated_count'] + result['created_count']}개 성공, {len(result['errors'])}개 실패",
-                    'data': result
+                    'data': safe_result
                 }, status=status.HTTP_206_PARTIAL_CONTENT)
 
-            total_success = result['updated_count'] + result['created_count'] + result.get('uncontracted_created_count',
-                                                                                           0)
             message_parts = [f"{result['updated_count'] + result['created_count']}개 계약가격 정보가 성공적으로 업데이트되었습니다"]
 
             if result.get('uncontracted_created_count', 0) > 0:
@@ -1685,9 +1835,7 @@ def bulk_update_contract_prices(request):
                 'data': result
             })
 
-    except Exception as e:
-        import logging
-        logger = logging.getLogger(__name__)
+    except Exception:
         logger.exception('bulk_update_contract_prices 오류 발생')
         return Response({
             'success': False,
@@ -1700,13 +1848,6 @@ def bulk_update_contract_prices(request):
 def contract_price_update_preview(request):
     """
     계약 가격 업데이트 미리보기
-
-    Query Parameters:
-        project: 프로젝트 ID
-        uncontracted_order_group: 미계약 세대용 차수 ID (옵션)
-
-    Response:
-        프로젝트 정보와 업데이트 대상 계약 목록
     """
     project_id = request.GET.get('project')
     uncontracted_order_group_id = request.GET.get('uncontracted_order_group')
@@ -1725,23 +1866,36 @@ def contract_price_update_preview(request):
             'message': 'project parameter must be an integer'
         }, status=status.HTTP_400_BAD_REQUEST)
 
-    try:
-        project = Project.objects.get(pk=pid_int)
+    # 권한 검사를 Project 존재 조회보다 먼저 수행
+    if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+        if pid_int not in get_accessible_project_ids(request.user, 'contract.read'):
+            return Response({
+                'success': False,
+                'message': '해당 프로젝트에 대한 계약 조회 권한이 없습니다.'
+            }, status=status.HTTP_403_FORBIDDEN)
 
-        # [RLS] 프로젝트 계약 조회 권한 검증
-        if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
-            if pid_int not in get_accessible_project_ids(request.user, 'contract.read'):
-                return Response({
-                    'success': False,
-                    'message': '해당 프로젝트에 대한 계약 조회 권한이 없습니다.'
-                }, status=status.HTTP_403_FORBIDDEN)
+    try:
+        project = Project.objects.select_related('issue_project').get(pk=pid_int)
+
+        if is_project_locked(getattr(project, 'issue_project', None)):
+            return Response({
+                'success': False,
+                'message': '잠금보관 상태의 프로젝트에는 접근할 수 없습니다.'
+            }, status=status.HTTP_403_FORBIDDEN)
 
         # 미계약 세대용 차수 검증
         order_group_for_uncontracted = None
-        if uncontracted_order_group_id:
+        if uncontracted_order_group_id not in (None, ''):
+            try:
+                og_int = int(uncontracted_order_group_id)
+            except (ValueError, TypeError):
+                return Response({
+                    'success': False,
+                    'message': 'uncontracted_order_group parameter must be an integer'
+                }, status=status.HTTP_400_BAD_REQUEST)
             try:
                 order_group_for_uncontracted = OrderGroup.objects.get(
-                    pk=uncontracted_order_group_id,
+                    pk=og_int,
                     project=project
                 )
             except OrderGroup.DoesNotExist:
@@ -1750,7 +1904,6 @@ def contract_price_update_preview(request):
                     'message': f'OrderGroup with ID {uncontracted_order_group_id} not found for project {project.name}'
                 }, status=status.HTTP_404_NOT_FOUND)
 
-        # ContractPriceBulkUpdateService는 이제 자동으로 프로젝트 기본 차수를 참조합니다
         service = ContractPriceBulkUpdateService(project, order_group_for_uncontracted)
 
         validation_result = service.validate_project()
@@ -1758,11 +1911,9 @@ def contract_price_update_preview(request):
 
         contract_list = []
         for contract in contracts[:10]:  # 최대 10개만 미리보기
-            # 기존 가격
             current_price = getattr(contract.contractprice, 'price', None) \
                 if hasattr(contract, 'contractprice') else None
 
-            # 업데이트될 예정인 새로운 가격 계산
             try:
                 house_unit = contract.key_unit.houseunit
             except (AttributeError, ObjectDoesNotExist):
@@ -1781,9 +1932,7 @@ def contract_price_update_preview(request):
                 'price_changed': current_price != new_price if current_price and new_price else True
             })
 
-        # 미계약 세대 정보
         uncontracted_info = {}
-        # service.order_group_for_uncontracted를 사용하여 실제 사용될 차수 정보 표시
         if service.order_group_for_uncontracted:
             from items.models import HouseUnit
             uncontracted_houses = HouseUnit.objects.filter(
@@ -1797,7 +1946,7 @@ def contract_price_update_preview(request):
                 'order_group_name': service.order_group_for_uncontracted.name,
                 'order_group_id': service.order_group_for_uncontracted.pk,
                 'estimated_uncontracted_count': uncontracted_houses,
-                'is_project_default': order_group_for_uncontracted is None  # 프로젝트 기본 차수 사용 여부
+                'is_project_default': order_group_for_uncontracted is None
             }
 
         return Response({
@@ -1806,7 +1955,7 @@ def contract_price_update_preview(request):
             'data': {
                 'project_info': validation_result,
                 'sample_contracts': contract_list,
-                'total_contracts': contracts.count(),
+                'total_contracts': validation_result['active_contracts_count'],
                 'showing_sample': len(contract_list),
                 'uncontracted_info': uncontracted_info
             }
@@ -1817,11 +1966,9 @@ def contract_price_update_preview(request):
             'success': False,
             'message': f'Project with ID {project_id} not found'
         }, status=status.HTTP_404_NOT_FOUND)
-    except Exception as e:
-        import logging
-        logger = logging.getLogger(__name__)
+    except Exception:
         logger.exception('contract_price_update_preview 오류 발생')
         return Response({
             'success': False,
-            'message': '내부 서버 오류가 발생했습니다.'  # "An internal server error occurred." in Korean
+            'message': '내부 서버 오류가 발생했습니다.'
         }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)

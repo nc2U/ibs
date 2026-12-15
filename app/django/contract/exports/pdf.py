@@ -3,11 +3,11 @@ Contract PDF Export Views
 
 계약 관련 PDF 내보내기 뷰들 (고지서 등)
 """
-from datetime import date
 import html
 
 from django.http import HttpResponse
 from django.template.loader import render_to_string
+from django.utils import timezone
 from django.views.generic import View
 from weasyprint import HTML
 
@@ -46,7 +46,7 @@ class PdfExportCertOccupancy(PdfExportMixin, View):
         context = dict()
         context['contract'] = contract  # 계약 건 객체
         context['is_calc'] = True if request.GET.get('is_calc') else False  # 1 = 일반용(할인가산 포함) / '' = 확인용
-        context['pub_date'] = date.today()  # 발행일자
+        context['pub_date'] = timezone.localdate()  # 발행일자
         context['user'] = user.username if user and user.is_authenticated else 'Administrator'  # 사용자정보
 
         # ----------------------------------------------------------------

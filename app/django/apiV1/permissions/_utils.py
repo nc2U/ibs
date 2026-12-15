@@ -5,19 +5,36 @@ def get_project_pk_from_request(request, view):
     """요청으로부터 프로젝트 PK(정수)를 안전하게 추출합니다."""
     data = getattr(request, 'data', {}) if hasattr(request, 'data') else {}
     query_params = getattr(request, 'query_params', {}) if hasattr(request, 'query_params') else {}
+    kwargs = getattr(view, 'kwargs', {}) or {}
+    method = getattr(request, 'method', 'GET')
 
-    pk = (
-            view.kwargs.get('project')
-            or (data.get('project') if isinstance(data, dict) else None)
+    model = None
+    qs = getattr(view, 'queryset', None)
+    if qs is not None and hasattr(qs, 'model'):
+        model = qs.model
+    elif hasattr(view, 'serializer_class') and hasattr(getattr(view.serializer_class, 'Meta', None), 'model'):
+        model = view.serializer_class.Meta.model
+
+    has_direct_project_field = True
+    if model is not None:
+        has_direct_project_field = any(f.name == 'project' for f in model._meta.fields)
+
+    pk = kwargs.get('project') or kwargs.get('project_id')
+    if pk is None and has_direct_project_field:
+        pk = (
+            (data.get('project') if isinstance(data, dict) else None)
             or query_params.get('project')
-            or query_params.get('agency__project')
+        )
+    if pk is None:
+        pk = (
+            query_params.get('agency__project')
             or query_params.get('team__agency__project')
             or query_params.get('contract__project')
             or query_params.get('period__project')
             or query_params.get('sales_person__team__agency__project')
-    )
+        )
     if pk is None and (getattr(view, 'basename', None) == 'project' or view.__class__.__name__ == 'ProjectViewSet'):
-        pk = getattr(view, 'kwargs', {}).get('pk')
+        pk = kwargs.get('pk')
 
     if pk is not None:
         try:
@@ -184,6 +201,15 @@ def get_project_pk_from_request(request, view):
         except Exception:
             pass
 
+    # 직접 project 필드가 없는 모델의 안전한 목록 조회(GET/HEAD/OPTIONS, detail pk 없음) 시에만 ?project= 폴백
+    if not has_direct_project_field and method in ('GET', 'HEAD', 'OPTIONS') and 'pk' not in kwargs:
+        q_proj = query_params.get('project')
+        if q_proj is not None:
+            try:
+                return int(q_proj)
+            except (TypeError, ValueError):
+                pass
+
     return None
 
 
@@ -223,25 +249,37 @@ def get_project_ids_with_permission(user, required_perm: str):
     """
     [H-7] 사용자가 특정 required_perm을 실제로 보유한 IBS 프로젝트 ID 목록을 반환합니다.
 
-    단순 소속(member) 여부가 아닌 IssueProject.get_user_permissions()를 통해
-    required_perm 보유 여부를 검증합니다.
-
-    Args:
-        user: request.user
-        required_perm: 'sales.read', 'sales.policy', 'contract.read' 등
-
-    Returns:
-        list[int]: 해당 권한을 보유한 project.Project PK 목록
+    직접 멤버십뿐 아니라 상위 워크스페이스로부터의 멤버 상속(is_inherit_members=True)까지 포함하여
+    IssueProject.get_user_permissions()를 통해 required_perm 보유 여부를 검증합니다.
     """
     if not user or not user.is_authenticated:
         return []
 
     from work.models.project import IssueProject as _IssueProject
-    # 소속 IssueProject 중 IBS project가 연결된 활성(비잠금) 프로젝트만 조회
+    direct_ip_ids = set(
+        _IssueProject.objects.filter(members__user=user).values_list('pk', flat=True)
+    )
+    if not direct_ip_ids:
+        return []
+
+    candidate_ip_ids = set(direct_ip_ids)
+    frontier = list(direct_ip_ids)
+    while frontier:
+        child_ids = list(
+            _IssueProject.objects.filter(
+                parent_id__in=frontier,
+                is_inherit_members=True,
+            ).exclude(pk__in=candidate_ip_ids).values_list('pk', flat=True)
+        )
+        if not child_ids:
+            break
+        candidate_ip_ids.update(child_ids)
+        frontier = child_ids
+
     candidate_ips = _IssueProject.objects.filter(
-        members__user=user,
+        pk__in=candidate_ip_ids,
         project__isnull=False,
-    ).exclude(status='9').select_related('project')
+    ).exclude(status='9').select_related('project', 'parent')
 
     allowed_ids = []
     for ip in candidate_ips:

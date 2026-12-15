@@ -1,7 +1,8 @@
-from datetime import date, timedelta
+from datetime import timedelta
 from itertools import accumulate
 
 from django.db.models import Sum, Q, F
+from django.utils import timezone
 
 from contract.models import Contract
 from payment.models import OverDueRule, SpecialOverDueRule
@@ -10,7 +11,7 @@ from _utils.contract_price import get_due_date_per_order
 
 def get_today():
     """동적으로 현재 날짜 반환 (프로세스 캐싱 방지)"""
-    return date.today()
+    return timezone.localdate()
 
 
 class _TodayProxy:
@@ -18,7 +19,7 @@ class _TodayProxy:
 
     @property
     def _current(self):
-        return date.today()
+        return timezone.localdate()
 
     def __getattr__(self, item):
         return getattr(self._current, item)
@@ -134,7 +135,7 @@ def is_due(due_date, reference_date=None):
     :param reference_date: 기준일자 (기본값: 오늘 날짜)
     :return: bool -> 기도래 기한 여부
     """
-    ref_date = reference_date or date.today()
+    ref_date = reference_date or timezone.localdate()
     return bool(due_date and due_date <= ref_date)
 
 

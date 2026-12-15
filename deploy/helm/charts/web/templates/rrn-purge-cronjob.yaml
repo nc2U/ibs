@@ -1,0 +1,47 @@
+{{- if .Values.rrnPurge.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "web.fullname" . }}-rrn-purge
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "web.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rrn-purge
+spec:
+  schedule: {{ .Values.rrnPurge.schedule | default "0 3 * * *" | quote }}
+  timeZone: {{ .Values.rrnPurge.timeZone | default "Asia/Seoul" | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          restartPolicy: OnFailure
+          serviceAccountName: {{ include "web.serviceAccountName" . }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: rrn-purge
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              workingDir: /app/django
+              command: ["python", "manage.py", "purge_expired_rrns"]
+              envFrom:
+                - configMapRef:
+                    name: {{ include "web.fullname" . }}-config
+                - secretRef:
+                    name: {{ include "web.fullname" . }}-secret
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 300m
+                  memory: 256Mi
+{{- end }}

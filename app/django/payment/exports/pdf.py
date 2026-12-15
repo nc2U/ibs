@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import quote
@@ -6,10 +6,11 @@ from urllib.parse import quote
 from django.core.exceptions import ObjectDoesNotExist
 from django.http import HttpResponse
 from django.template.loader import render_to_string
+from django.utils import timezone
 from django.views.generic import View
 from weasyprint import HTML
 
-from apiV1.permissions._utils import get_project_ids_with_permission
+from apiV1.permissions._utils import get_project_ids_with_permission, is_project_locked
 from _pdf.mixins import PdfExportMixin
 from _pdf.utils import (get_contract, get_simple_orders, get_paid)
 from _utils.contract_price import get_contract_payment_plan, get_contract_price
@@ -21,7 +22,7 @@ from payment.models import InstallmentPaymentOrder, SpecialDownPay
 
 
 def get_today():
-    return date.today()
+    return timezone.localdate()
 
 
 def _parse_pub_date(raw_date):
@@ -49,6 +50,9 @@ class PdfExportLedgerPayment(PdfExportMixin, View):
             context['contract'] = contract = get_contract(cont_id)
         except (Contract.DoesNotExist, ValueError):
             return HttpResponse('존재하지 않는 계약 건입니다.', status=404, content_type='text/plain; charset=utf-8')
+
+        if is_project_locked(getattr(getattr(contract, 'project', None), 'issue_project', None)):
+            return HttpResponse('잠금 보관된 프로젝트의 문서는 내보낼 수 없습니다.', status=403, content_type='text/plain; charset=utf-8')
 
         user = request.user
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
@@ -319,6 +323,9 @@ class PdfExportLedgerDailyLateFee(PdfExportMixin, View):
         except (Contract.DoesNotExist, ValueError):
             return HttpResponse('존재하지 않는 계약 건입니다.', status=404, content_type='text/plain; charset=utf-8')
 
+        if is_project_locked(getattr(getattr(contract, 'project', None), 'issue_project', None)):
+            return HttpResponse('잠금 보관된 프로젝트의 문서는 내보낼 수 없습니다.', status=403, content_type='text/plain; charset=utf-8')
+
         user = request.user
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             accessible_projects = get_project_ids_with_permission(user, 'payment.read')
@@ -528,7 +535,6 @@ class PdfExportLedgerCalculation(PdfExportMixin, View):
         """
         context = dict()
 
-        project = request.GET.get('project')  # 프로젝트 ID
         # 계약 건 객체
         cont_id = request.GET.get('contract')
         if not cont_id:
@@ -537,6 +543,9 @@ class PdfExportLedgerCalculation(PdfExportMixin, View):
             context['contract'] = contract = get_contract(cont_id)
         except (Contract.DoesNotExist, ValueError):
             return HttpResponse('존재하지 않는 계약 건입니다.', status=404, content_type='text/plain; charset=utf-8')
+
+        if is_project_locked(getattr(getattr(contract, 'project', None), 'issue_project', None)):
+            return HttpResponse('잠금 보관된 프로젝트의 문서는 내보낼 수 없습니다.', status=403, content_type='text/plain; charset=utf-8')
 
         user = request.user
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
@@ -551,7 +560,7 @@ class PdfExportLedgerCalculation(PdfExportMixin, View):
         # 납부 회차 정보 (조정된 날짜 반영을 위해 필터링)
         type_sort = contract.unit_type.sort if getattr(contract, 'unit_type', None) else '1'
         payment_orders = InstallmentPaymentOrder.objects.filter(
-            project=project or contract.project_id,
+            project=contract.project_id,
             type_sort=type_sort
         ).exclude(excluded_order_groups=contract.order_group)
 

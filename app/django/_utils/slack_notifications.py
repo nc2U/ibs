@@ -278,9 +278,11 @@ def get_service_url(model_instance):
     elif isinstance(model_instance, Succession):
         # Succession 인스턴스가 위치한 페이지 번호 계산
         page_number = get_succession_page_number(model_instance)
+        active_contractor = getattr(model_instance.contract, 'contractor', None)
+        contractor_id = active_contractor.id if active_contractor else model_instance.seller_id
 
         # 페이지 정보와 project, contractor, 하이라이트 정보를 포함한 URL 생성
-        url = f"{base_url}/#/contracts/succession?page={page_number}&highlight_id={model_instance.id}&contractor={model_instance.contract.contractor.id}&project={model_instance.contract.project.id}"
+        url = f"{base_url}/#/contracts/succession?page={page_number}&highlight_id={model_instance.id}&contractor={contractor_id}&project={model_instance.contract.project.id}"
         return url
     elif isinstance(model_instance, ContractorRelease):
         # ContractorRelease 인스턴스가 위치한 페이지 번호 계산
@@ -829,3 +831,19 @@ def send_slack_notification(instance, action, user=None):
         members = get_authorized_members(issue_project)
         member_names = [member.user.username for member in members if member.user]
         logger.info(f"Slack 알림 전송 완료 - 프로젝트: {issue_project.name}, 멤버: {', '.join(member_names)}")
+
+
+def send_slack_delete_snapshot(project_id, message_data):
+    """삭제 시그널에서 미리 캡처한 스냅샷 페이로드로 Slack 알림을 전송합니다."""
+    if not getattr(settings, 'SLACK_NOTIFICATIONS_ENABLED', True) or not project_id or not message_data:
+        return
+    issue_project = IssueProject.objects.using('default').filter(
+        project_id=project_id,
+        slack_notifications_enabled=True,
+    ).first()
+    if not issue_project:
+        return
+    slack_webhook_url = get_slack_webhook_url(issue_project)
+    if not slack_webhook_url:
+        return
+    send_slack_message(slack_webhook_url, message_data)

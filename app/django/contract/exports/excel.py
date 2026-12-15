@@ -41,9 +41,12 @@ class ContractExportMixin(ExcelExportMixin):
             return None, HttpResponse("프로젝트 ID('project') 파라미터가 필요합니다.", status=400, content_type='text/plain; charset=utf-8')
 
         try:
-            project = Project.objects.get(pk=project_id)
+            project = Project.objects.select_related('issue_project').get(pk=project_id)
         except (Project.DoesNotExist, ValueError):
             return None, HttpResponse("존재하지 않거나 유효하지 않은 프로젝트 ID입니다.", status=404, content_type='text/plain; charset=utf-8')
+
+        if is_project_locked(getattr(project, 'issue_project', None)):
+            return None, HttpResponse("잠금 보관된 프로젝트의 데이터는 내보낼 수 없습니다.", status=403, content_type='text/plain; charset=utf-8')
 
         if user is not None and user.is_authenticated and not (user.is_superuser or getattr(user, 'work_manager', False)):
             allowed_project_ids = get_project_ids_with_permission(user, required_perm)
@@ -65,7 +68,7 @@ class ExportContracts(ContractExportMixin):
         col_param = request.GET.get('col')
         if col_param:
             try:
-                cols = sorted([n for n in map(int, col_param.split('-')) if 1 <= n <= 28])
+                cols = sorted({n for n in map(int, col_param.split('-')) if 1 <= n <= 28})
                 if not cols:
                     cols = list(range(1, 15))
             except (ValueError, TypeError):
@@ -150,10 +153,20 @@ class ExportContracts(ContractExportMixin):
         for i, cw in enumerate(widths):  # 각 컬럼 넙이 세팅
             worksheet.set_column(i, i, cw)
 
-        # Write header
+        # Write header (병합 중첩 방지를 위해 연속된 빈 하위 헤더만 병합)
+        merged_end = -1
         for col_num, col in enumerate(titles):  # 헤더 줄 제목 세팅
+            if col_num <= merged_end:
+                continue
             if '주소' in col:
-                worksheet.merge_range(row_num, col_num, row_num, col_num + 3, titles[col_num], h_format)
+                end_col = col_num
+                while end_col + 1 < len(titles) and end_col + 1 <= col_num + 3 and titles[end_col + 1] == '':
+                    end_col += 1
+                if end_col > col_num:
+                    worksheet.merge_range(row_num, col_num, row_num, end_col, titles[col_num], h_format)
+                    merged_end = end_col
+                else:
+                    worksheet.write(row_num, col_num, titles[col_num], h_format)
             else:
                 worksheet.write(row_num, col_num, titles[col_num], h_format)
 
@@ -199,9 +212,30 @@ class ExportContracts(ContractExportMixin):
             'contractor'
         ).order_by('contractor__contract_date')
 
-        queryset = queryset.filter(order_group=group) if group else queryset
-        queryset = queryset.filter(unit_type=unit_type) if unit_type else queryset
-        queryset = queryset.filter(key_unit__houseunit__building_unit=dong) if dong else queryset
+        for param_name, raw_val in (('group', group), ('type', unit_type), ('dong', dong)):
+            if raw_val:
+                try:
+                    int(raw_val)
+                except (ValueError, TypeError):
+                    return HttpResponse(
+                        f"유효하지 않은 '{param_name}' 파라미터입니다.",
+                        status=400,
+                        content_type='text/plain; charset=utf-8',
+                    )
+        for param_name, raw_date in (('sdate', sdate), ('edate', edate)):
+            if raw_date:
+                try:
+                    datetime.date.fromisoformat(str(raw_date).strip())
+                except (ValueError, TypeError):
+                    return HttpResponse(
+                        f"유효하지 않은 '{param_name}' 날짜 형식입니다 (YYYY-MM-DD).",
+                        status=400,
+                        content_type='text/plain; charset=utf-8',
+                    )
+
+        queryset = queryset.filter(order_group=int(group)) if group else queryset
+        queryset = queryset.filter(unit_type=int(unit_type)) if unit_type else queryset
+        queryset = queryset.filter(key_unit__houseunit__building_unit=int(dong)) if dong else queryset
         null_qry = True if is_null == '1' else False
         queryset = queryset.filter(key_unit__houseunit__isnull=null_qry) if is_null else queryset
         queryset = queryset.filter(contractor__qualification=quali) if quali else queryset
@@ -723,7 +757,7 @@ class ExportUnitStatus(ContractExportMixin):
                             contractor = getattr(contract, 'contractor', None) if contract else None
 
                             if contractor:
-                                if contractor.status in ('2', '4'):
+                                if contractor.status in ('2', '3'):
                                     status_formats = get_status_format('#DDDDDD', 'black')
                                 else:
                                     status_formats = get_status_format('#FFFF99', 'black')
@@ -821,12 +855,22 @@ class ExportCoopRegistry(ContractExportMixin):
             .prefetch_related('contractor__addresses')
             .order_by('contractor__contract_date', 'serial_number')
         )
+        for param_name, raw_val in (('group', group), ('type', unit_type)):
+            if raw_val:
+                try:
+                    int(raw_val)
+                except (ValueError, TypeError):
+                    return HttpResponse(
+                        f"유효하지 않은 '{param_name}' 파라미터입니다.",
+                        status=400,
+                        content_type='text/plain; charset=utf-8',
+                    )
         if quali:
             queryset = queryset.filter(contractor__qualification=quali)
         if group:
-            queryset = queryset.filter(order_group_id=group)
+            queryset = queryset.filter(order_group_id=int(group))
         if unit_type:
-            queryset = queryset.filter(unit_type_id=unit_type)
+            queryset = queryset.filter(unit_type_id=int(unit_type))
 
         contracts = list(queryset)
         today_str = get_today_str()

@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.test import TestCase, RequestFactory
+from django.utils import timezone
 
 from _excel.mixins import (
     ExcelExportMixin,
@@ -97,14 +98,14 @@ class ExcelExportMixinTests(TestCase):
 
     def test_today_proxy_is_dynamic(self):
         """TODAY 심볼이 현재 날짜를 동적으로 반환하는지 검증"""
-        current_today = datetime.date.today().strftime('%Y-%m-%d')
+        current_today = timezone.localdate().strftime('%Y-%m-%d')
         self.assertEqual(str(TODAY), current_today)
         self.assertEqual(TODAY, current_today)
         self.assertEqual(ExcelExportMixin.get_today_str(), current_today)
 
     def test_today_proxy_truthiness_and_string_methods(self):
         """TODAY 프록시의 참/거짓 평가(truthiness), 길이 및 문자열 메서드 지원 검증"""
-        current_today = datetime.date.today().strftime('%Y-%m-%d')
+        current_today = timezone.localdate().strftime('%Y-%m-%d')
         self.assertTrue(bool(TODAY))
         self.assertEqual(len(TODAY), 10)
         self.assertTrue(TODAY.startswith(current_today[:4]))

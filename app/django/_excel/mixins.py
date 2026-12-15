@@ -12,6 +12,7 @@ from urllib.parse import quote
 import xlsxwriter
 from django.contrib.auth.mixins import LoginRequiredMixin
 from django.http import HttpResponse
+from django.utils import timezone
 from django.views.generic import View
 
 from project.models import Project
@@ -22,7 +23,7 @@ class _TodayProxy(str):
 
     @property
     def _val(self):
-        return datetime.date.today().strftime('%Y-%m-%d')
+        return timezone.localdate().strftime('%Y-%m-%d')
 
     def __str__(self):
         return self._val
@@ -130,7 +131,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
     @staticmethod
     def get_today_str():
         """동적으로 현재 날짜 반환 (프로세스 캐싱 방지)"""
-        return datetime.date.today().strftime('%Y-%m-%d')
+        return timezone.localdate().strftime('%Y-%m-%d')
 
     @classmethod
     def sanitize_sheet_name(cls, name, default='데이터'):
