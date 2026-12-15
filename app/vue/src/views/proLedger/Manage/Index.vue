@@ -30,13 +30,13 @@ const canLedgerCreate = computed(() => {
   const p = project.value
   return (
     (p
-      ? can(PERM.LEDGER_CREATE, p) || can(PERM.LEDGER_MANAGE, p)
-      : can(PERM.LEDGER_CREATE) || can(PERM.LEDGER_MANAGE)) ||
-    canGlobal(PERM.LEDGER_MANAGE)
+      ? can(PERM.LEDGER_CREATE, p, { realEstate: true }) ||
+        can(PERM.LEDGER_MANAGE, p, { realEstate: true })
+      : canGlobal(PERM.LEDGER_CREATE)) || canGlobal(PERM.LEDGER_MANAGE)
   )
 })
 const canAccessProject = (projId?: number | null) =>
-  projId ? can(PERM.LEDGER_READ, projId) : can(PERM.LEDGER_READ)
+  projId ? can(PERM.LEDGER_READ, projId, { realEstate: true }) : canGlobal(PERM.LEDGER_READ)
 
 const listControl = ref<InstanceType<typeof ListController> | null>(null)
 const [route, router] = [useRoute() as Loaded & { name: string }, useRouter()]

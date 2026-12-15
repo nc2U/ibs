@@ -419,6 +419,141 @@ describe('proLedger module', () => {
       expect(mockedApi.get).not.toHaveBeenCalled()
     })
 
+    it('allows Status/Manage/Imprest when workStore.currentProject is an unrelated HQ workspace without LEDGER_READ', async () => {
+      const accountStore = useAccount()
+      accountStore.userInfo = {
+        pk: 1,
+        username: 'kim_minju',
+        email: 'kim@example.com',
+        is_active: true,
+        is_superuser: false,
+        work_manager: false,
+        has_staff: true,
+      } as unknown as typeof accountStore.userInfo
+
+      const workStore = useWork()
+      const hqWorkspace = {
+        pk: 1,
+        name: '대영아이비에스(본사업무)',
+        slug: 'hq-work',
+        type: '1',
+        project: null,
+        my_perms: [PERM.HQ_LEDGER_READ, PERM.HQ_HR_WORK_READ],
+      } as unknown as (typeof workStore.myProjects)[number]
+      const prProject = {
+        pk: 10,
+        name: '[인천] 동춘 조합',
+        slug: 'pr-10',
+        type: '2',
+        project: 10,
+        my_perms: [PERM.LEDGER_READ, PERM.LEDGER_CREATE],
+      } as unknown as (typeof workStore.myProjects)[number]
+      workStore.myProjects = [hqWorkspace, prProject]
+      workStore.currentProject = hqWorkspace
+
+      const permStore = usePermission()
+      permStore.setProjectPermissions(hqWorkspace.my_perms as PermissionCode[])
+
+      const projectStore = useProject()
+      projectStore.project = null
+
+      const router = await createProLedgerRouter('/project-ledger/status')
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url === '/ledger/project-transaction/balance_by_account/') {
+          return Promise.resolve({ data: [] })
+        }
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      for (const Comp of [StatusIndex, ManageIndex, ImprestIndex]) {
+        const wrapper = mount(Comp, {
+          global: {
+            plugins: [router, vuetify, CoreuiVue],
+            directives: { tooltip: tooltipDirective },
+            stubs: {
+              Loading: true,
+              ContentHeader: ContentHeaderStub,
+              ContentBody: ContentBodyStub,
+              CIcon: CIconStub,
+            },
+          },
+        })
+        await flushPromises()
+        expect(wrapper.text()).not.toContain('권한이 없습니다')
+        expect(wrapper.text()).not.toContain('Authorization not granted!')
+        wrapper.unmount()
+      }
+    })
+
+    it('resolves real estate project pk without colliding with HQ IssueProject pk=1', async () => {
+      const accountStore = useAccount()
+      accountStore.userInfo = {
+        pk: 1,
+        username: 'kim_minju',
+        email: 'kim@example.com',
+        is_active: true,
+        is_superuser: false,
+        work_manager: false,
+        has_staff: true,
+      } as unknown as typeof accountStore.userInfo
+
+      const workStore = useWork()
+      const hqWorkspace = {
+        pk: 1,
+        name: '대영아이비에스(본사업무)',
+        slug: 'hq-work',
+        type: '1',
+        project: null,
+        my_perms: [PERM.HQ_LEDGER_READ, PERM.HQ_HR_WORK_READ],
+      } as unknown as (typeof workStore.myProjects)[number]
+      const prProject = {
+        pk: 2,
+        name: '[인천] 동춘 조합',
+        slug: 'dongchun',
+        type: '2',
+        project: 1,
+        my_perms: [PERM.LEDGER_READ, PERM.LEDGER_CREATE],
+      } as unknown as (typeof workStore.myProjects)[number]
+      workStore.myProjects = [hqWorkspace, prProject]
+      workStore.currentProject = hqWorkspace
+
+      const permStore = usePermission()
+      permStore.setProjectPermissions(hqWorkspace.my_perms as PermissionCode[])
+
+      const projectStore = useProject()
+      projectStore.project = { pk: 1, name: '[인천] 동춘 조합' } as typeof projectStore.project
+
+      const router = await createProLedgerRouter('/project-ledger/status')
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url === '/project/1/') return Promise.resolve({ data: { pk: 1, name: '[인천] 동춘 조합' } })
+        if (url === '/ledger/project-transaction/balance_by_account/') {
+          return Promise.resolve({ data: [] })
+        }
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      const wrapper = mount(StatusIndex, {
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            Loading: true,
+            ContentHeader: ContentHeaderStub,
+            ContentBody: ContentBodyStub,
+            CIcon: CIconStub,
+            StatusByAccount: true,
+            TransListByDate: true,
+            SummaryForBudget: true,
+            Calculated: true,
+          },
+        },
+      })
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('권한이 없습니다')
+      expect(wrapper.text()).not.toContain('Authorization not granted!')
+      wrapper.unmount()
+    })
+
     it('Manage/Index loads base data once with highlight_id and forwards is_imprest to find_page', async () => {
       seedProjectPerms([PERM.LEDGER_READ], false, 10)
       const router = await createProLedgerRouter('/project-ledger/manage?project=10&highlight_id=88')

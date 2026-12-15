@@ -30,11 +30,11 @@ const handleDownload = (url: string, fileName: string) => {
   downloadExcel(url, fileName)
 }
 
-const { can, PERM } = usePerms()
+const { can, canGlobal, PERM } = usePerms()
 const projStore = useProject()
 const project = computed(() => (projStore.project as Project)?.pk)
 const canAccessProject = (projId?: number | null) =>
-  projId ? can(PERM.LEDGER_READ, projId) : can(PERM.LEDGER_READ)
+  projId ? can(PERM.LEDGER_READ, projId, { realEstate: true }) : canGlobal(PERM.LEDGER_READ)
 // ledger 기반 API 호출 (useLedger=true)
 const fetchProject = (proj: number) => projStore.fetchProject(proj)
 const fetchStatusOutBudgetList = (proj: number) => projStore.fetchStatusOutBudgetList(proj, true)

@@ -20,10 +20,10 @@ const account = useAccount()
 
 const isLoading = computed(() => !account.userInfo)
 
-const { can, PERM } = usePerms()
+const { can, canGlobal, PERM } = usePerms()
 const canAccess = computed(() => {
   const perm = props.requiredPerm ?? PERM.LEDGER_READ
-  return props.project ? can(perm, props.project) : can(perm)
+  return props.project ? can(perm, props.project, { realEstate: true }) : canGlobal(perm)
 })
 </script>
 

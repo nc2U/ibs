@@ -49,8 +49,8 @@ export const usePermission = defineStore('permission', () => {
   // 프로젝트 역할 속성 세팅 (프로젝트 로드 시 호출)
   const setProjectRole = (role: MyRole | null) => (projectRole.value = role)
 
-  // 대상 프로젝트 객체 탐색 헬퍼 (pk/slug 우선 매칭 후 부동산 프로젝트 FK 폴백)
-  const findTargetProject = (pid: number | string) => {
+  // 대상 프로젝트 객체 탐색 헬퍼 (pk/slug 우선 매칭 후 부동산 프로젝트 FK 폴백; realEstate=true 시 부동산 프로젝트 FK 우선)
+  const findTargetProject = (pid: number | string, preferRealEstate = false) => {
     const matchDirect = (p: IssueProject) =>
       p && (p.pk === pid || String(p.pk) === String(pid) || p.slug === pid)
 
@@ -60,16 +60,16 @@ export const usePermission = defineStore('permission', () => {
       p.project !== undefined &&
       (p.project === pid || String(p.project) === String(pid))
 
-    return (
-      workStore.myProjects.find(matchDirect) ||
-      workStore.myProjectsFlat.find(matchDirect) ||
-      workStore.allReadableProjects.find(matchDirect) ||
-      workStore.allReadableProjectsFlat.find(matchDirect) ||
-      workStore.myProjects.find(matchRealEstate) ||
-      workStore.myProjectsFlat.find(matchRealEstate) ||
-      workStore.allReadableProjects.find(matchRealEstate) ||
-      workStore.allReadableProjectsFlat.find(matchRealEstate)
-    )
+    const findBy = (matcher: (p: IssueProject) => boolean) =>
+      workStore.myProjects.find(matcher) ||
+      workStore.myProjectsFlat.find(matcher) ||
+      workStore.allReadableProjects.find(matcher) ||
+      workStore.allReadableProjectsFlat.find(matcher)
+
+    if (preferRealEstate) {
+      return findBy(matchRealEstate) || findBy(matchDirect)
+    }
+    return findBy(matchDirect) || findBy(matchRealEstate)
   }
 
   // 역할 속성 조회 로직
@@ -187,12 +187,16 @@ export const usePermission = defineStore('permission', () => {
   }
 
   // 권한 체크 로직
-  const can = (code: PermissionCode | PermissionCode[], projectIdentifier?: number | string) => {
+  const can = (
+    code: PermissionCode | PermissionCode[],
+    projectIdentifier?: number | string,
+    options?: { realEstate?: boolean },
+  ) => {
     const check = (c: PermissionCode) => {
       // 대상 프로젝트 객체 찾기
       const targetProj =
         projectIdentifier !== undefined
-          ? findTargetProject(projectIdentifier)
+          ? findTargetProject(projectIdentifier, options?.realEstate)
           : workStore.currentProject
 
       // [닫힘('2')] 워크스페이스: 하위 리소스 쓰기 권한은 슈퍼유저/관리자 포함 차단 (백엔드 work_perms.py 정합)
