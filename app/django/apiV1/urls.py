@@ -178,10 +178,14 @@ router.register(r'ledger/company-composite-transaction', ledger.CompanyComposite
                 basename='ledger-company-composite-transaction')
 router.register(r'ledger/project-composite-transaction', ledger.ProjectCompositeTransactionViewSet,
                 basename='ledger-project-composite-transaction')
-router.register(r'ledger/company-calculation', ledger.CompanyLedgerCalculationViewSet)
-router.register(r'ledger/project-calculation', ledger.ProjectLedgerCalculationViewSet)
-router.register(r'ledger/company-last-deal-date', ledger.CompanyLedgerLastDealDateViewSet)
-router.register(r'ledger/project-last-deal-date', ledger.ProjectLedgerLastDealDateViewSet)
+router.register(r'ledger/company-calculation', ledger.CompanyLedgerCalculationViewSet,
+                basename='ledger-company-calculation')
+router.register(r'ledger/project-calculation', ledger.ProjectLedgerCalculationViewSet,
+                basename='ledger-project-calculation')
+router.register(r'ledger/company-last-deal-date', ledger.CompanyLedgerLastDealDateViewSet,
+                basename='ledger-company-last-deal-date')
+router.register(r'ledger/project-last-deal-date', ledger.ProjectLedgerLastDealDateViewSet,
+                basename='ledger-project-last-deal-date')
 
 # contract
 router.register(r'order-group', contract.OrderGroupViewSet)

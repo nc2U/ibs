@@ -15,6 +15,7 @@ import datetime
 from collections import defaultdict
 
 from dateutil.relativedelta import relativedelta
+from django.db import transaction
 from django.db.models import BigIntegerField, Case, F, Sum, When
 
 from ledger.models import Affiliate, CompanyAccount, CompanyAccountingEntry, CompanyBankTransaction
@@ -23,6 +24,7 @@ SORT_IN = 1  # 입금
 SORT_OUT = 2  # 출금
 
 PERIOD_KEYS = ('prev', 'cur', 'ytd')
+MAX_SUMMARY_SPAN_DAYS = 366
 
 
 def _is_month_end(d: datetime.date) -> bool:
@@ -33,12 +35,14 @@ def resolve_periods(from_date: datetime.date, to_date: datetime.date) -> dict:
     """당기(cur) / 전월 동기(prev) / 당해 누계(ytd) 기간을 계산합니다."""
     prev_from = from_date - relativedelta(months=1)
     prev_to = to_date - relativedelta(months=1)
-    if _is_month_end(to_date):
+    # 월 초(1일)~월 말(말일) 전체 월 조회일 때만 전월 말일로 확장
+    if from_date.day == 1 and _is_month_end(to_date):
         prev_to = prev_to.replace(day=calendar.monthrange(prev_to.year, prev_to.month)[1])
+    ytd_start = min(from_date, datetime.date(to_date.year, 1, 1))
     return {
         'prev': (prev_from, prev_to),
         'cur': (from_date, to_date),
-        'ytd': (datetime.date(to_date.year, 1, 1), to_date),
+        'ytd': (ytd_start, to_date),
     }
 
 
@@ -72,15 +76,15 @@ def _bank_balance(company_id: int, *, before: datetime.date = None, upto: dateti
     return (agg['inc'] or 0) - (agg['out'] or 0)
 
 
-def _build_groups(rows: dict, acc_map: dict, root_name_of) -> list:
-    """계정별 행을 최상위 계정(대분류) 단위 그룹으로 묶습니다."""
+def _build_groups(rows: dict, acc_map: dict, root_info_of) -> list:
+    """계정별 행을 최상위 계정(대분류 PK 기준) 단위 그룹으로 묶습니다."""
     groups = {}
     for account_id, amounts in rows.items():
         acc = acc_map.get(account_id)
         if acc is None:
             continue
-        group_name = root_name_of(account_id)
-        group = groups.setdefault(group_name, {'name': group_name, 'rows': [], **_zero()})
+        root_id, group_name = root_info_of(account_id)
+        group = groups.setdefault(root_id, {'name': group_name, 'rows': [], **_zero()})
         group['rows'].append({
             'account': account_id,
             'code': acc.code,
@@ -106,126 +110,135 @@ def _sum_groups(groups: list) -> dict:
 
 
 def build_company_monthly_summary(company_id: int, from_date: datetime.date, to_date: datetime.date) -> dict:
+    if from_date > to_date:
+        raise ValueError('from_date는 to_date보다 이후일 수 없습니다.')
+    if (to_date - from_date).days > MAX_SUMMARY_SPAN_DAYS:
+        raise ValueError(f'조회 기간은 최대 {MAX_SUMMARY_SPAN_DAYS}일을 초과할 수 없습니다.')
+
     periods = resolve_periods(from_date, to_date)
     query_start = min(start for start, _ in periods.values())
 
-    tx_qs = CompanyBankTransaction.objects.filter(
-        company_id=company_id, deal_date__gte=query_start, deal_date__lte=to_date)
-    tx_map = {
-        t['transaction_id']: t
-        for t in tx_qs.values('transaction_id', 'sort_id', 'deal_date', 'amount')
-    }
-    entries = CompanyAccountingEntry.objects.filter(
-        company_id=company_id,
-        transaction_id__in=tx_qs.values('transaction_id'),
-    ).values('transaction_id', 'account_id', 'amount', 'affiliate_id')
+    with transaction.atomic():
+        tx_qs = CompanyBankTransaction.objects.filter(
+            company_id=company_id, deal_date__gte=query_start, deal_date__lte=to_date)
+        tx_map = {
+            t['transaction_id']: t
+            for t in tx_qs.values('transaction_id', 'sort_id', 'deal_date', 'amount')
+        }
+        entries = list(CompanyAccountingEntry.objects.filter(
+            company_id=company_id,
+            transaction_id__in=list(tx_map.keys()),
+        ).values('transaction_id', 'account_id', 'amount', 'affiliate_id'))
 
-    acc_map = {a.pk: a for a in CompanyAccount.objects.only('id', 'code', 'name', 'category', 'parent_id')}
+        acc_map = {a.pk: a for a in CompanyAccount.objects.only('id', 'code', 'name', 'category', 'parent_id')}
 
-    root_cache = {}
+        root_cache = {}
 
-    def root_name_of(account_id):
-        if account_id in root_cache:
-            return root_cache[account_id]
-        acc = acc_map.get(account_id)
-        visited = set()
-        while acc is not None and acc.parent_id and acc.pk not in visited:
-            visited.add(acc.pk)
-            acc = acc_map.get(acc.parent_id)
-        name = acc.name if acc else '기타'
-        root_cache[account_id] = name
-        return name
+        def root_info_of(account_id):
+            if account_id in root_cache:
+                return root_cache[account_id]
+            acc = acc_map.get(account_id)
+            visited = set()
+            while acc is not None and acc.parent_id and acc.pk not in visited:
+                visited.add(acc.pk)
+                acc = acc_map.get(acc.parent_id)
+            info = (acc.pk if acc else 0, acc.name if acc else '기타')
+            root_cache[account_id] = info
+            return info
 
-    sections = {
-        ('income', 'revenue'): defaultdict(_zero),
-        ('income', 'other'): defaultdict(_zero),
-        ('expense', 'cost'): defaultdict(_zero),
-        ('expense', 'other'): defaultdict(_zero),
-    }
-    side_totals = {  # 참고 항목: transfer / cancel
-        ('transfer', 'in'): _zero(), ('transfer', 'out'): _zero(),
-        ('cancel', 'in'): _zero(), ('cancel', 'out'): _zero(),
-    }
-    entry_sum_by_tx = defaultdict(int)
-    affiliate_rows = defaultdict(lambda: {'cur': defaultdict(int), 'ytd': defaultdict(int)})
+        sections = {
+            ('income', 'revenue'): defaultdict(_zero),
+            ('income', 'other'): defaultdict(_zero),
+            ('expense', 'cost'): defaultdict(_zero),
+            ('expense', 'other'): defaultdict(_zero),
+        }
+        side_totals = {  # 참고 항목: transfer / cancel
+            ('transfer', 'in'): _zero(), ('transfer', 'out'): _zero(),
+            ('cancel', 'in'): _zero(), ('cancel', 'out'): _zero(),
+        }
+        entry_sum_by_tx = defaultdict(int)
+        affiliate_rows = defaultdict(lambda: {'cur': defaultdict(int), 'ytd': defaultdict(int)})
 
-    for entry in entries:
-        tx = tx_map.get(entry['transaction_id'])
-        if tx is None:
-            continue
-        acc = acc_map.get(entry['account_id'])
-        if acc is None:
-            continue
-        amount = entry['amount'] or 0
-        entry_sum_by_tx[entry['transaction_id']] += amount
-        keys = _periods_of(tx['deal_date'], periods)
-        section, sub = _classify(acc.category, tx['sort_id'])
+        for entry in entries:
+            tx = tx_map.get(entry['transaction_id'])
+            if tx is None:
+                continue
+            acc = acc_map.get(entry['account_id'])
+            if acc is None:
+                continue
+            amount = entry['amount'] or 0
+            entry_sum_by_tx[entry['transaction_id']] += amount
+            keys = _periods_of(tx['deal_date'], periods)
+            section, sub = _classify(acc.category, tx['sort_id'])
 
-        if section in ('transfer', 'cancel'):
-            for key in keys:
-                side_totals[(section, sub)][key] += amount
-        else:
-            for key in keys:
-                sections[(section, sub)][entry['account_id']][key] += amount
-
-        if entry['affiliate_id'] and section not in ('transfer', 'cancel'):
-            if acc.category == 'asset':
-                kind = 'lend' if tx['sort_id'] == SORT_OUT else 'collect'
-            elif acc.category == 'liability':
-                kind = 'borrow' if tx['sort_id'] == SORT_IN else 'repay'
+            if section in ('transfer', 'cancel'):
+                for key in keys:
+                    side_totals[(section, sub)][key] += amount
             else:
-                kind = 'other_in' if tx['sort_id'] == SORT_IN else 'other_out'
-            for key in keys:
-                if key in ('cur', 'ytd'):
-                    affiliate_rows[entry['affiliate_id']][key][kind] += amount
+                for key in keys:
+                    sections[(section, sub)][entry['account_id']][key] += amount
 
-    # 미분류(은행 거래 금액 - 분개 합계), 은행 총 입출금
-    unclassified = {'in': _zero(), 'out': _zero()}
-    bank_flow = {'in': _zero(), 'out': _zero()}
-    for tx_id, tx in tx_map.items():
-        direction = 'in' if tx['sort_id'] == SORT_IN else 'out'
-        diff = (tx['amount'] or 0) - entry_sum_by_tx.get(tx_id, 0)
-        for key in _periods_of(tx['deal_date'], periods):
-            bank_flow[direction][key] += tx['amount'] or 0
-            if diff:
-                unclassified[direction][key] += diff
+            if entry['affiliate_id'] and section not in ('transfer', 'cancel'):
+                if acc.category == 'asset':
+                    kind = 'lend' if tx['sort_id'] == SORT_OUT else 'collect'
+                elif acc.category == 'liability':
+                    kind = 'borrow' if tx['sort_id'] == SORT_IN else 'repay'
+                else:
+                    kind = 'other_in' if tx['sort_id'] == SORT_IN else 'other_out'
+                for key in keys:
+                    if key in ('cur', 'ytd'):
+                        affiliate_rows[entry['affiliate_id']][key][kind] += amount
 
-    revenue_groups = _build_groups(sections[('income', 'revenue')], acc_map, root_name_of)
-    income_other_groups = _build_groups(sections[('income', 'other')], acc_map, root_name_of)
-    cost_groups = _build_groups(sections[('expense', 'cost')], acc_map, root_name_of)
-    expense_other_groups = _build_groups(sections[('expense', 'other')], acc_map, root_name_of)
+        # 미분류(은행 거래 금액 - 분개 합계), 과다배분 별도 추적(상쇄 은폐 방지), 은행 총 입출금
+        unclassified = {'in': _zero(), 'out': _zero()}
+        over_allocated = {'in': _zero(), 'out': _zero()}
+        bank_flow = {'in': _zero(), 'out': _zero()}
+        for tx_id, tx in tx_map.items():
+            direction = 'in' if tx['sort_id'] == SORT_IN else 'out'
+            diff = (tx['amount'] or 0) - entry_sum_by_tx.get(tx_id, 0)
+            for key in _periods_of(tx['deal_date'], periods):
+                bank_flow[direction][key] += tx['amount'] or 0
+                if diff:
+                    unclassified[direction][key] += diff
+                    if diff < 0:
+                        over_allocated[direction][key] += abs(diff)
 
-    revenue_total = _sum_groups(revenue_groups)
-    income_other_total = _sum_groups(income_other_groups)
-    cost_total = _sum_groups(cost_groups)
-    expense_other_total = _sum_groups(expense_other_groups)
+        revenue_groups = _build_groups(sections[('income', 'revenue')], acc_map, root_info_of)
+        income_other_groups = _build_groups(sections[('income', 'other')], acc_map, root_info_of)
+        cost_groups = _build_groups(sections[('expense', 'cost')], acc_map, root_info_of)
+        expense_other_groups = _build_groups(sections[('expense', 'other')], acc_map, root_info_of)
 
-    income_total = {k: revenue_total[k] + income_other_total[k] for k in PERIOD_KEYS}
-    expense_total = {k: cost_total[k] + expense_other_total[k] for k in PERIOD_KEYS}
+        revenue_total = _sum_groups(revenue_groups)
+        income_other_total = _sum_groups(income_other_groups)
+        cost_total = _sum_groups(cost_groups)
+        expense_other_total = _sum_groups(expense_other_groups)
 
-    # 관계회사/프로젝트별 자금 이동
-    affiliate_list = []
-    if affiliate_rows:
-        aff_objs = Affiliate.objects.filter(pk__in=affiliate_rows.keys()).select_related('company', 'project')
-        for aff in aff_objs:
-            data = affiliate_rows[aff.pk]
-            label = str(aff)
-            row = {'affiliate': aff.pk, 'label': label, 'sort': aff.sort}
-            for period in ('cur', 'ytd'):
-                d = data[period]
-                inflow = d['collect'] + d['borrow'] + d['other_in']
-                outflow = d['lend'] + d['repay'] + d['other_out']
-                row[period] = {
-                    'lend': d['lend'], 'collect': d['collect'],
-                    'borrow': d['borrow'], 'repay': d['repay'],
-                    'other_in': d['other_in'], 'other_out': d['other_out'],
-                    'net': inflow - outflow,
-                }
-            affiliate_list.append(row)
-        affiliate_list.sort(key=lambda r: r['label'])
+        income_total = {k: revenue_total[k] + income_other_total[k] for k in PERIOD_KEYS}
+        expense_total = {k: cost_total[k] + expense_other_total[k] for k in PERIOD_KEYS}
 
-    opening_balance = _bank_balance(company_id, before=from_date)
-    closing_balance = _bank_balance(company_id, upto=to_date)
+        # 관계회사/프로젝트별 자금 이동
+        affiliate_list = []
+        if affiliate_rows:
+            aff_objs = Affiliate.objects.filter(pk__in=affiliate_rows.keys()).select_related('company', 'project')
+            for aff in aff_objs:
+                data = affiliate_rows[aff.pk]
+                label = str(aff)
+                row = {'affiliate': aff.pk, 'label': label, 'sort': aff.sort}
+                for period in ('cur', 'ytd'):
+                    d = data[period]
+                    inflow = d['collect'] + d['borrow'] + d['other_in']
+                    outflow = d['lend'] + d['repay'] + d['other_out']
+                    row[period] = {
+                        'lend': d['lend'], 'collect': d['collect'],
+                        'borrow': d['borrow'], 'repay': d['repay'],
+                        'other_in': d['other_in'], 'other_out': d['other_out'],
+                        'net': inflow - outflow,
+                    }
+                affiliate_list.append(row)
+            affiliate_list.sort(key=lambda r: r['label'])
+
+        opening_balance = _bank_balance(company_id, before=from_date)
+        closing_balance = _bank_balance(company_id, upto=to_date)
 
     return {
         'company': company_id,
@@ -249,6 +262,7 @@ def build_company_monthly_summary(company_id: int, from_date: datetime.date, to_
         'transfer': {'in': side_totals[('transfer', 'in')], 'out': side_totals[('transfer', 'out')]},
         'cancel': {'in': side_totals[('cancel', 'in')], 'out': side_totals[('cancel', 'out')]},
         'unclassified': unclassified,
+        'over_allocated': over_allocated,
         'bank_flow': bank_flow,
         'affiliates': affiliate_list,
     }

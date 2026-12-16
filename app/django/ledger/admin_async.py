@@ -1,8 +1,10 @@
+import os
+
 from celery.result import AsyncResult
 from django.contrib import admin
 from django.contrib import messages
 from django.core.exceptions import PermissionDenied
-from django.http import JsonResponse
+from django.http import HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import redirect, get_object_or_404
 from django.template.response import TemplateResponse
 from django.urls import path
@@ -17,6 +19,10 @@ from .models import (
     ImportJob
 )
 from .tasks import async_import_ledger_account, async_export_ledger_account
+
+
+MAX_IMPORT_FILE_SIZE = 20 * 1024 * 1024  # 20MB
+ALLOWED_IMPORT_EXTENSIONS = ('.xlsx', '.xls', '.csv')
 
 
 class AsyncImportExportMixin(ImportExportMixin):
@@ -78,6 +84,13 @@ class AsyncImportExportMixin(ImportExportMixin):
                 return TemplateResponse(request, self.async_import_template, context)
 
             import_file = request.FILES['import_file']
+            ext = os.path.splitext(import_file.name or '')[1].lower()
+            if ext not in ALLOWED_IMPORT_EXTENSIONS:
+                messages.error(request, '허용되지 않는 파일 형식입니다. (.xlsx, .xls, .csv만 허용)')
+                return TemplateResponse(request, self.async_import_template, context)
+            if import_file.size > MAX_IMPORT_FILE_SIZE:
+                messages.error(request, '파일 크기가 너무 큽니다. (최대 20MB)')
+                return TemplateResponse(request, self.async_import_template, context)
 
             # 파일 크기 확인
             if import_file.size > self.async_threshold_size:
@@ -92,7 +105,6 @@ class AsyncImportExportMixin(ImportExportMixin):
 
     def _handle_async_import(self, request, import_file):
         """비동기 가져오기 처리"""
-        # 모델에 따른 resource_type 매핑
         resource_type_mapping = {
             CompanyAccount: 'company_account',
             ProjectAccount: 'project_account',
@@ -115,13 +127,14 @@ class AsyncImportExportMixin(ImportExportMixin):
         task = async_import_ledger_account.delay(
             file_path=job.file.name,
             user_id=request.user.id,
-            resource_type=resource_type
+            resource_type=resource_type,
+            job_id=job.id,
         )
 
         job.task_id = task.id
         job.status = ImportJob.PROCESSING
         job.started_at = timezone.now()
-        job.save()
+        job.save(update_fields=['task_id', 'status', 'started_at'])
 
         messages.success(
             request,
@@ -150,36 +163,48 @@ class AsyncImportExportMixin(ImportExportMixin):
 
     @staticmethod
     def async_progress_api(request, job_id):
-        """비동기 작업 진행률 API"""
+        """비동기 작업 진행률 API (완료 상태에서는 DB 쓰기 없이 조회만 수행)"""
         job = get_object_or_404(ImportJob, id=job_id, creator=request.user)
 
-        # Celery 태스크 상태 확인
-        if job.task_id:
+        if job.task_id and job.status not in (ImportJob.COMPLETED, ImportJob.FAILED):
             task_result = AsyncResult(job.task_id)
 
             if task_result.state == 'SUCCESS':
                 result = task_result.result if isinstance(task_result.result, dict) else {}
                 if result.get('success'):
                     job.status = ImportJob.COMPLETED
-                    job.total_records = result.get('total_rows', 0)
-                    job.processed_records = result.get('new_records', 0) + result.get('updated_records', 0)
-                    job.success_count = job.processed_records
-                    job.error_count = result.get('error_count', 0)
-                    if result.get('errors'):
-                        job.error_message = '\n'.join(result['errors'][:10])  # 처음 10개 오류만
-                else:  # if not result or not result.get('success')
+                    if job.job_type == 'export':
+                        record_count = result.get('record_count', 0)
+                        job.total_records = record_count
+                        job.processed_records = record_count
+                        job.success_count = record_count
+                    else:
+                        job.total_records = result.get('total_rows', 0)
+                        job.processed_records = result.get('new_records', 0) + result.get('updated_records', 0)
+                        job.success_count = job.processed_records
+                        job.error_count = result.get('error_count', 0)
+                        if result.get('errors'):
+                            job.error_message = '\n'.join(str(e)[:200] for e in result['errors'][:10])
+                else:
                     job.status = ImportJob.FAILED
                     job.error_count = result.get('error_count', 0)
-                    job.error_message = '\n'.join(result.get('errors', [])[:10])  # Keep summary
-                    job.error_details = result.get('row_errors')  # Save structured data
+                    raw_errors = result.get('errors') or ([result['error']] if result.get('error') else [])
+                    job.error_message = '\n'.join(str(e)[:200] for e in raw_errors[:10])
                 job.completed_at = timezone.now()
                 job.save()
 
             elif task_result.state == 'FAILURE':
                 job.status = ImportJob.FAILED
                 job.completed_at = timezone.now()
-                job.error_message = str(task_result.result)
+                job.error_message = '작업 처리 중 오류가 발생했습니다. 관리자에게 문의하세요.'
                 job.save()
+
+        download_url = None
+        if job.result_file:
+            try:
+                download_url = job.result_file.url
+            except Exception:
+                download_url = None
 
         return JsonResponse({
             'status': job.status,
@@ -189,27 +214,42 @@ class AsyncImportExportMixin(ImportExportMixin):
             'success_count': job.success_count,
             'error_count': job.error_count,
             'error_message': job.error_message,
+            'download_url': download_url,
             'completed': job.status in [ImportJob.COMPLETED, ImportJob.FAILED],
             'duration': str(job.duration) if job.duration else None,
         })
 
     def async_export_view(self, request):
-        """비동기 내보내기 처리"""
+        """비동기 내보내기 처리 (POST 전용 + 호출자 RLS 교차 검증)"""
         if not self.has_export_permission(request):
             raise PermissionDenied
+        if request.method != 'POST':
+            return HttpResponseNotAllowed(['POST'])
 
-        # 선택된 객체들의 ID 가져오기
-        selected_ids = request.GET.getlist('ids')
-        if not selected_ids:
+        raw_ids = request.POST.getlist('ids')
+        if not raw_ids:
             messages.error(request, '내보낼 항목을 선택해주세요.')
             return redirect('admin:%s_%s_changelist' % (
                 self.model._meta.app_label,
                 self.model._meta.model_name
             ))
 
-        # 대용량 내보내기인지 확인 (1000개 이상)
-        if len(selected_ids) >= 1000:
-            # 모델에 따른 resource_type 매핑
+        parsed_ids = []
+        for raw_id in raw_ids:
+            try:
+                parsed_ids.append(int(raw_id))
+            except (ValueError, TypeError):
+                continue
+
+        # 호출자의 get_queryset(request)로 교차 필터링하여 크로스-테넌트 IDOR 차단
+        authorized_ids = list(
+            self.get_queryset(request).filter(pk__in=parsed_ids).values_list('pk', flat=True)
+        ) if parsed_ids else []
+
+        if not authorized_ids:
+            raise PermissionDenied('내보내기 권한이 있는 항목이 없습니다.')
+
+        if len(authorized_ids) >= 1000:
             resource_type_mapping = {
                 CompanyAccount: 'company_account',
                 ProjectAccount: 'project_account',
@@ -225,19 +265,20 @@ class AsyncImportExportMixin(ImportExportMixin):
                 resource_type=resource_type,
                 status=ImportJob.PENDING,
                 creator=request.user,
-                total_records=len(selected_ids)
+                total_records=len(authorized_ids)
             )
 
             task = async_export_ledger_account.delay(
-                queryset_ids=[int(id) for id in selected_ids],
+                queryset_ids=authorized_ids,
                 user_id=request.user.id,
-                resource_type=resource_type
+                resource_type=resource_type,
+                job_id=job.id,
             )
 
             job.task_id = task.id
             job.status = ImportJob.PROCESSING
             job.started_at = timezone.now()
-            job.save()
+            job.save(update_fields=['task_id', 'status', 'started_at'])
 
             messages.success(
                 request,
@@ -249,7 +290,6 @@ class AsyncImportExportMixin(ImportExportMixin):
                 self.model._meta.model_name
             ), job_id=job.id)
         else:
-            # 일반 내보내기로 리다이렉트
             return redirect('admin:%s_%s_export' % (
                 self.model._meta.app_label,
                 self.model._meta.model_name
@@ -265,6 +305,12 @@ class ImportJobAdmin(admin.ModelAdmin):
     list_filter = ('job_type', 'resource_type', 'status', 'created_at')
     search_fields = ('task_id', 'creator__username', 'error_message')
     readonly_fields = ('task_id', 'created_at', 'started_at', 'completed_at', 'duration_display')
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        if request.user.is_superuser:
+            return qs
+        return qs.filter(creator=request.user)
 
     def progress_bar(self, obj):
         """진행률 표시"""

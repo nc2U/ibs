@@ -348,16 +348,13 @@ def get_company_ids_with_permission(user, required_perm: str = None):
         else:
             allowed_company_ids.add(ip.company_id)
 
-    # 2. required_perm이 지정되지 않은 일반 소속 조회에서만 Staff 소속 보완 (잠금 HQ 제외)
+    # 2. required_perm이 지정되지 않은 일반 소속 조회에서만 Staff 소속 보완 (퇴사자 및 잠금 HQ 제외)
     if not required_perm:
-        locked_company_ids = set(
-            IssueProject.objects.filter(
-                type='1', status='9', company__isnull=False
-            ).values_list('company_id', flat=True)
-        )
-        if hasattr(user, 'staff') and user.staff and user.staff.company_id:
-            if user.staff.company_id not in locked_company_ids:
-                allowed_company_ids.add(user.staff.company_id)
+        locked_company_ids = set(get_locked_hq_company_ids())
+        staff = getattr(user, 'staff', None)
+        if staff and getattr(staff, 'status', None) != '4' and staff.company_id:
+            if staff.company_id not in locked_company_ids:
+                allowed_company_ids.add(staff.company_id)
         staff_q = Q(user=user)
         user_email = (getattr(user, 'email', '') or '').strip()
         if user_email:
@@ -365,11 +362,49 @@ def get_company_ids_with_permission(user, required_perm: str = None):
         for cid in Staff.objects.filter(
             staff_q,
             company__isnull=False,
-        ).values_list('company_id', flat=True):
+        ).exclude(status='4').values_list('company_id', flat=True):
             if cid not in locked_company_ids:
                 allowed_company_ids.add(cid)
 
     return list(allowed_company_ids)
+
+
+def get_locked_hq_company_ids():
+    """잠금 보관(status='9')된 본사 워크스페이스(type='1')를 가진 회사 ID 목록(서브쿼리 호환 QuerySet)을 반환합니다."""
+    from work.models.project import IssueProject
+    return IssueProject.objects.filter(
+        type='1', status='9', company__isnull=False
+    ).values_list('company_id', flat=True)
+
+
+def has_company_ledger_manage_perm(user, company_id) -> bool:
+    """
+    특정 회사(company_id)에 대해 본사 원장 관리자('hq.ledger.manage') 권한이 있는지 검증합니다.
+    - 본사 보안 격리 원칙: work_manager 전역 우회를 허용하지 않고 is_superuser만 예외 허용
+    - 잠금 보관(status='9') 본사 워크스페이스는 슈퍼유저를 포함해 차단
+    - 회사 스코프 고정: 타 회사의 hq.ledger.manage 권한이 전이되지 않음
+    """
+    if not user or not getattr(user, 'is_authenticated', False) or not company_id:
+        return False
+
+    from work.models.project import IssueProject
+    hq_projects = list(
+        IssueProject.objects.filter(type='1', company_id=company_id).order_by('id')
+    )
+    if any(is_project_locked(ip) for ip in hq_projects):
+        # 잠금된 본사 워크스페이스가 있는 회사는 활성 본사 워크스페이스가 남지 않으면 차단
+        if not [ip for ip in hq_projects if not is_project_locked(ip)]:
+            return False
+
+    if user.is_superuser:
+        return True
+
+    for ip in hq_projects:
+        if is_project_locked(ip) or is_project_closed(ip):
+            continue
+        if 'hq.ledger.manage' in set(ip.get_user_permissions(user)):
+            return True
+    return False
 
 
 def build_accessible_document_queryset(user, base_qs=None):

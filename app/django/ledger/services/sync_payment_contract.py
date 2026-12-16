@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import logging
 import threading
 
@@ -26,12 +27,23 @@ def set_bulk_import_active(active=True):
     _thread_locals.bulk_import_active = active
 
 
-@transaction.atomic
+@contextmanager
+def bulk_import_context():
+    """예외 발생 시에도 bulk_import_active 플래그가 안전하게 원복되는 컨텍스트 매니저"""
+    prev = is_bulk_import_active()
+    set_bulk_import_active(True)
+    try:
+        yield
+    finally:
+        set_bulk_import_active(prev)
+
+
+@transaction.atomic(using='default')
 def _sync_contract_payment_for_entry(instance, installment_order_id=None):
     """
     Helper function to synchronize ContractPayment based on a ProjectAccountingEntry instance.
     """
-    if not instance.account:
+    if not instance.account_id:
         return
 
     # ✅ 런타임 안전 모델 로딩
@@ -56,14 +68,16 @@ def _sync_contract_payment_for_entry(instance, installment_order_id=None):
 
     is_payment_account = instance.account.is_payment
 
-    # ✅ ProjectBankTransaction을 Master DB에서 명시적으로 재조회하여 최신 deal_date를 보장
+    # ✅ ProjectBankTransaction을 Master DB에서 명시적으로 재조회하여 최신 deal_date/sort를 보장
     # ✅ 두 분기에서 공통으로 사용하므로 분기 전에 단일 조회
     ProjectBankTransaction = apps.get_model('ledger', 'ProjectBankTransaction')
     bank_transaction = None
     if instance.transaction_id:
         try:
-            bank_transaction = ProjectBankTransaction.objects.using('default').get(
-                transaction_id=instance.transaction_id
+            bank_transaction = (
+                ProjectBankTransaction.objects.using('default')
+                .select_related('sort')
+                .get(transaction_id=instance.transaction_id)
             )
         except ProjectBankTransaction.DoesNotExist:
             logger.warning(
@@ -71,7 +85,19 @@ def _sync_contract_payment_for_entry(instance, installment_order_id=None):
                 f"Cannot sync ContractPayment deal_date."
             )
 
-    if is_payment_account:
+    from ledger.models import get_bank_sort_direction
+
+    sort_dir = (
+        get_bank_sort_direction(bank_transaction.sort)
+        if (bank_transaction and bank_transaction.sort_id)
+        else None
+    )
+    # 출금 거래는 분양대금 수납(양수 ContractPayment)으로 인정하지 않고 불일치(mismatch)로 처리
+    is_valid_payment = bool(
+        is_payment_account and (bank_transaction is None or sort_dir != 'withdraw')
+    )
+
+    if is_valid_payment:
         creator = bank_transaction.creator if bank_transaction else None
         deal_date = bank_transaction.deal_date if bank_transaction else None
         defaults = {

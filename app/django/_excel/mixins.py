@@ -86,7 +86,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
     raise_exception = False
 
     def dispatch(self, request, *args, **kwargs):
-        # 1. 미인증 사용자인 경우 토큰 기반 인증 시도 (Authorization 헤더, 쿠키, 쿼리 파라미터)
+        # 1. 미인증 사용자인 경우 토큰 기반 인증 시도 (Authorization 헤더, 쿠키)
         if not request.user.is_authenticated:
             raw_token = None
             auth_header = request.META.get('HTTP_AUTHORIZATION', '')
@@ -95,9 +95,6 @@ class ExcelExportMixin(LoginRequiredMixin, View):
 
             if not raw_token:
                 raw_token = request.COOKIES.get('accessToken') or request.COOKIES.get('token')
-
-            if not raw_token:
-                raw_token = request.GET.get('token')
 
             if raw_token:
                 from rest_framework_simplejwt.authentication import JWTAuthentication
@@ -116,7 +113,6 @@ class ExcelExportMixin(LoginRequiredMixin, View):
                 request.META.get('HTTP_AUTHORIZATION') or
                 request.COOKIES.get('accessToken') or
                 request.COOKIES.get('token') or
-                request.GET.get('token') or
                 request.headers.get('x-requested-with') == 'XMLHttpRequest' or
                 'application/json' in request.META.get('HTTP_ACCEPT', '')
             ):
@@ -127,6 +123,30 @@ class ExcelExportMixin(LoginRequiredMixin, View):
                 )
 
         return super().dispatch(request, *args, **kwargs)
+
+    @staticmethod
+    def sanitize_excel_cell(value):
+        """엑셀 수식 인젝션 방어 (=, +, -, @, 탭, CR로 시작하는 문자열 이스케이프)"""
+        if isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r'):
+            return f"'{value}"
+        return value
+
+    @staticmethod
+    def build_content_disposition(filename, default='export', ext='.xlsx'):
+        """HTTP Response Splitting, 경로 문자 및 길이 초과를 방어하는 Content-Disposition 생성"""
+        raw = str(filename or '').strip()
+        # 제어문자, 따옴표, 슬래시, 역슬래시, 세미콜론 제거 및 상위 경로(..) 차단
+        clean_name = re.sub(r'[\x00-\x1f\x7f"\\/;:]', '', raw).replace('..', '').strip()
+        if clean_name.lower().endswith('.xlsx'):
+            clean_name = clean_name[:-5]
+        elif clean_name.lower().endswith('.xls'):
+            clean_name = clean_name[:-4]
+        clean_name = clean_name[:100].strip() or default
+
+        encoded_filename = quote(f'{clean_name}{ext}')
+        ascii_name = clean_name.encode('ascii', 'ignore').decode('ascii').strip() or 'download'
+        ascii_name = ascii_name[:100]
+        return f'attachment; filename="{ascii_name}{ext}"; filename*=UTF-8\'\'{encoded_filename}'
 
     @staticmethod
     def get_today_str():
@@ -360,7 +380,6 @@ class ExcelExportMixin(LoginRequiredMixin, View):
     @staticmethod
     def create_response(output, workbook, filename):
         """HTTP 응답 생성 (중복 close 방지 및 파일명 인젝션 방어)"""
-        # 중복 close 방어 (하위 뷰에서 이미 close()를 호출한 경우 발생할 수 있는 UserWarning 차단)
         if not getattr(workbook, 'fileclosed', 0):
             try:
                 workbook.close()
@@ -372,19 +391,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
             output.getvalue(),
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         )
-        # HTTP Response Splitting 및 특수문자 정제
-        clean_name = re.sub(r'["\r\n]', '', str(filename)).strip() or 'export'
-        if clean_name.lower().endswith('.xlsx'):
-            clean_name = clean_name[:-5]
-
-        encoded_filename = quote(f'{clean_name}.xlsx')
-        ascii_name = clean_name.encode('ascii', 'ignore').decode('ascii').strip()
-        if not ascii_name:
-            ascii_name = 'download'
-
-        response['Content-Disposition'] = (
-            f'attachment; filename="{ascii_name}.xlsx"; filename*=UTF-8\'\'{encoded_filename}'
-        )
+        response['Content-Disposition'] = ExcelExportMixin.build_content_disposition(filename)
         return response
 
 

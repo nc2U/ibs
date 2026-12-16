@@ -2251,6 +2251,820 @@ class AdminHtmlRenderingTests(LedgerTestBase):
         self.assertIn('잔고영계좌A', names_all)
 
 
+class LedgerAuditHardeningRegressionTests(LedgerTestBase):
+    """원장 앱 감사 조치 전반에 대한 회귀 테스트"""
+
+    def setUp(self):
+        super().setUp()
+        self.sort_withdraw, _ = AccountSort.objects.get_or_create(pk=2, defaults={'name': '출금'})
+        self.perm_hq_create, _ = Permission.objects.get_or_create(
+            code='hq.ledger.create', defaults={'name': '본사 원장 등록', 'module': 'ledger', 'is_for_hq': True}
+        )
+        self.hq_role_read = Role.objects.create(
+            name='본사 읽기 전용', creator=self.admin_user, category='ibs_hq_manage'
+        )
+        self.hq_role_read.permissions.add(self.perm_hq_read, self.perm_hq_create)
+
+        self.hq_role_manage = Role.objects.create(
+            name='본사 원장 관리자', creator=self.admin_user, category='ibs_hq_manage'
+        )
+        self.hq_role_manage.permissions.add(self.perm_hq_read, self.perm_hq_create, self.perm_hq_manage)
+
+        self.com_acc_rev = CompanyAccount.objects.create(
+            code='4100', name='수수료수입', category='revenue', direction='deposit',
+            is_active=True, is_category_only=False,
+        )
+        self.com_acc_exp = CompanyAccount.objects.create(
+            code='5100', name='지급임차료', category='expense', direction='withdraw',
+            is_active=True, is_category_only=False,
+        )
+        self.com_bank_a = CompanyBankAccount.objects.create(
+            company=self.company, bankcode=self.bank_code,
+            alias_name='본사A주계좌', number='100-200-300', holder='테스트건설',
+        )
+
+    def test_hq_work_manager_closing_date_bypass_and_cross_company_manage_blocked(self):
+        """work_manager 및 타사 hq.ledger.manage 보유자의 본사 마감일 우회 차단 검증"""
+        from company.models import Company, Staff
+        from apiV1.permissions._utils import has_company_ledger_manage_perm
+
+        CompanyLedgerCalculation.objects.create(
+            company=self.company, calculated=date(2026, 6, 30), creator=self.admin_user
+        )
+
+        # 1. work_manager라도 해당 본사에 hq.ledger.manage가 없으면 마감일 우회 불가
+        wm_hq_member = Member.objects.create(project=self.hq_issue_project, user=self.work_manager_user)
+        wm_hq_member.roles.add(self.hq_role_read)
+        self.assertFalse(has_company_ledger_manage_perm(self.work_manager_user, self.company.pk))
+
+        # 2. 회사 A에서 hq.ledger.manage 보유자는 회사 B에서 권한 없음 (크로스-테넌트 권한 상승 차단)
+        company_b = Company.objects.create(
+            name='타사B', tax_number='222-81-22222', ceo='이대표', org_number='222222-2222222'
+        )
+        hq_ws_b = IssueProject.objects.create(
+            company=company_b, name='타사B 본사', slug='hq-b-ws', type='1', creator=self.admin_user
+        )
+        CompanyLedgerCalculation.objects.create(
+            company=company_b, calculated=date(2026, 6, 30), creator=self.admin_user
+        )
+        com_bank_b = CompanyBankAccount.objects.create(
+            company=company_b, bankcode=self.bank_code,
+            alias_name='본사B계좌', number='900-800-700', holder='타사B',
+        )
+
+        hq_mgr_a = User.objects.create_user(username='hq_mgr_a', email='hqmgra@test.com', password='pw')
+        Staff.objects.create(
+            company=self.company, user=hq_mgr_a, name='김본사', id_number='900101-1234567',
+            personal_phone='010-1111-2222', date_join=date(2025, 1, 1), status='1',
+        )
+        m_a = Member.objects.create(project=self.hq_issue_project, user=hq_mgr_a)
+        m_a.roles.add(self.hq_role_manage)
+        m_b = Member.objects.create(project=hq_ws_b, user=hq_mgr_a)
+        m_b.roles.add(self.hq_role_read)
+
+        self.assertTrue(has_company_ledger_manage_perm(hq_mgr_a, self.company.pk))
+        self.assertFalse(has_company_ledger_manage_perm(hq_mgr_a, company_b.pk))
+
+        # 회사 B에 마감기간 거래 생성 시(타사 manage 권한 미보유) 마감일 차단(400)
+        self.client.force_authenticate(user=hq_mgr_a)
+        res_b = self.client.post(
+            '/api/v1/ledger/company-composite-transaction/',
+            {
+                'company': company_b.pk,
+                'bank_account': com_bank_b.pk,
+                'deal_date': '2026-06-15',
+                'amount': 100000,
+                'sort': self.sort_deposit.pk,
+                'content': '타사 마감 우회 시도',
+                'accounting_entries': [{'account': self.com_acc_rev.pk, 'amount': 100000}],
+            },
+            format='json',
+        )
+        self.assertEqual(res_b.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 본사 A에서는 hq.ledger.manage 보유자이므로 마감일 거래 생성 허용
+        res_a = self.client.post(
+            '/api/v1/ledger/company-composite-transaction/',
+            {
+                'company': self.company.pk,
+                'bank_account': self.com_bank_a.pk,
+                'deal_date': '2026-06-15',
+                'amount': 100000,
+                'sort': self.sort_deposit.pk,
+                'content': '자사 마감 관리자 등록',
+                'accounting_entries': [{'account': self.com_acc_rev.pk, 'amount': 100000}],
+            },
+            format='json',
+        )
+        self.assertEqual(res_a.status_code, http_status.HTTP_201_CREATED)
+
+    def test_multi_company_idor_retired_staff_and_locked_workspace_blocked(self):
+        """다중 회사 IDOR, 퇴직 직원 차단 및 잠금 워크스페이스(status=9) 슈퍼유저 포함 전면 차단 검증"""
+        from company.models import Company, Staff
+        from rest_framework_simplejwt.tokens import AccessToken
+
+        company_b = Company.objects.create(
+            name='관계사C', tax_number='333-81-33333', ceo='박대표', org_number='333333-3333333'
+        )
+        hq_ws_c = IssueProject.objects.create(
+            company=company_b, name='관계사C 본사', slug='hq-c-ws', type='1', creator=self.admin_user
+        )
+        com_bank_c = CompanyBankAccount.objects.create(
+            company=company_b, bankcode=self.bank_code,
+            alias_name='관계사C계좌', number='333-444-555', holder='관계사C',
+        )
+        tx_c = CompanyBankTransaction.objects.create(
+            company=company_b, bank_account=com_bank_c, deal_date=date(2026, 8, 1),
+            sort=self.sort_deposit, amount=50000, content='C사 입금', creator=self.admin_user,
+        )
+        tx_a = CompanyBankTransaction.objects.create(
+            company=self.company, bank_account=self.com_bank_a, deal_date=date(2026, 8, 1),
+            sort=self.sort_deposit, amount=60000, content='A사 입금', creator=self.admin_user,
+        )
+        aff_a = Affiliate.objects.create(sort='company', company=self.company)
+        aff_c = Affiliate.objects.create(sort='company', company=company_b)
+        aff_proj_b = Affiliate.objects.create(sort='project', project=self.project_b)
+
+        # 1. A사 본사 권한만 있는 직원은 C사 조회/잔고/최근거래/엑셀 IDOR 차단
+        user_hq_a = User.objects.create_user(username='hq_reader_a', email='hqra@test.com', password='pw')
+        Staff.objects.create(
+            company=self.company, user=user_hq_a, name='박재직', id_number='910101-1234567',
+            personal_phone='010-2222-3333', date_join=date(2025, 1, 1), status='1',
+        )
+        m_hq_a = Member.objects.create(project=self.hq_issue_project, user=user_hq_a)
+        m_hq_a.roles.add(self.hq_role_read)
+
+        self.client.force_authenticate(user=user_hq_a)
+        self.assertEqual(
+            self.client.get(f'/api/v1/ledger/company-transaction/{tx_c.pk}/').status_code,
+            http_status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.client.get(f'/api/v1/ledger/company-transaction/?company={company_b.pk}').status_code,
+            http_status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.get(f'/api/v1/ledger/company-transaction/balance_by_account/?company={company_b.pk}&date=2026-08-31').status_code,
+            http_status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.get(f'/api/v1/ledger/company-transaction/last_deal/?company={company_b.pk}').status_code,
+            http_status.HTTP_403_FORBIDDEN,
+        )
+        token_a = str(AccessToken.for_user(user_hq_a))
+        self.client.cookies['accessToken'] = token_a
+        self.assertEqual(
+            self.client.get(f'/excel/com-trans/?company={company_b.pk}').status_code,
+            http_status.HTTP_403_FORBIDDEN,
+        )
+        self.client.cookies.clear()
+
+        # 2. 퇴직(status='4') 직원은 회사 본사 원장 접근 불가
+        retired_user = User.objects.create_user(username='retired_staff', email='ret@test.com', password='pw')
+        Staff.objects.create(
+            company=self.company, user=retired_user, name='최퇴직', id_number='880101-1234567',
+            personal_phone='010-3333-4444', date_join=date(2020, 1, 1),
+            date_leave=date(2026, 1, 1), status='4',
+        )
+        self.client.force_authenticate(user=retired_user)
+        res_ret = self.client.get('/api/v1/ledger/company-transaction/')
+        self.assertIn(res_ret.status_code, (http_status.HTTP_200_OK, http_status.HTTP_403_FORBIDDEN))
+        if res_ret.status_code == http_status.HTTP_200_OK:
+            self.assertEqual(len(res_ret.data['results']), 0)
+
+        # 3. 잠금보관(status='9') HQ/프로젝트 워크스페이스는 슈퍼유저/work_manager도 전면 차단
+        self.hq_issue_project.status = '9'
+        self.hq_issue_project.save()
+        self.issue_project_b.status = '9'
+        self.issue_project_b.save()
+
+        ProjectBankTransaction.objects.create(
+            project=self.project_b, bank_account=self.bank_acc_b, deal_date=date(2026, 8, 2),
+            sort=self.sort_deposit, amount=70000, content='B잠금거래', creator=self.admin_user,
+        )
+
+        for privileged in (self.admin_user, self.work_manager_user):
+            self.client.force_authenticate(user=privileged)
+            self.assertIn(
+                self.client.get(f'/api/v1/ledger/company-transaction/{tx_a.pk}/').status_code,
+                (http_status.HTTP_403_FORBIDDEN, http_status.HTTP_404_NOT_FOUND),
+            )
+            self.assertEqual(
+                self.client.get(f'/api/v1/ledger/company-transaction/balance_by_account/?company={self.company.pk}&date=2026-08-31').status_code,
+                http_status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                self.client.get(f'/api/v1/ledger/company-transaction/last_deal/?company={self.company.pk}').status_code,
+                http_status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                self.client.get(f'/api/v1/ledger/project-transaction/balance_by_account/?project={self.project_b.pk}&date=2026-08-31').status_code,
+                http_status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                self.client.get(f'/api/v1/ledger/project-transaction/last_deal/?project={self.project_b.pk}').status_code,
+                http_status.HTTP_403_FORBIDDEN,
+            )
+            aff_res = self.client.get('/api/v1/ledger/affiliate/')
+            if privileged.is_superuser:
+                self.assertEqual(aff_res.status_code, http_status.HTTP_200_OK)
+                aff_ids = {row['pk'] for row in aff_res.data['results']}
+                self.assertNotIn(aff_a.pk, aff_ids)
+                self.assertNotIn(aff_proj_b.pk, aff_ids)
+                self.assertIn(aff_c.pk, aff_ids)
+            else:
+                self.assertEqual(aff_res.status_code, http_status.HTTP_403_FORBIDDEN)
+
+            self.client.force_login(privileged)
+            self.assertEqual(
+                self.client.get(f'/excel/com-trans/?company={self.company.pk}').status_code,
+                http_status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                self.client.get(f'/excel/pro-trans/?project={self.project_b.pk}').status_code,
+                http_status.HTTP_403_FORBIDDEN,
+            )
+            self.client.logout()
+
+    def test_transaction_tenant_immutability_and_composite_entry_pk_validation(self):
+        """기존 거래의 company/project 변경 차단 및 잘못된/중복/타거래 분개 pk·누락 필드 400 방어"""
+        from company.models import Company
+
+        company_b = Company.objects.create(
+            name='타사D', tax_number='444-81-44444', ceo='최대표', org_number='444444-4444444'
+        )
+        IssueProject.objects.create(
+            company=company_b, name='타사D 본사', slug='hq-d-ws', type='1', creator=self.admin_user
+        )
+
+        self.client.force_authenticate(user=self.admin_user)
+
+        # 1. 회사/프로젝트 불변성 검사 (400)
+        com_res = self.client.post(
+            '/api/v1/ledger/company-composite-transaction/',
+            {
+                'company': self.company.pk,
+                'bank_account': self.com_bank_a.pk,
+                'deal_date': '2026-08-10',
+                'amount': 100000,
+                'sort': self.sort_deposit.pk,
+                'content': '본사 원거래',
+                'accounting_entries': [{'account': self.com_acc_rev.pk, 'amount': 100000}],
+            },
+            format='json',
+        )
+        self.assertEqual(com_res.status_code, http_status.HTTP_201_CREATED)
+        com_tx_pk = com_res.data['bank_transaction']['pk']
+
+        res_com_move = self.client.patch(
+            f'/api/v1/ledger/company-composite-transaction/{com_tx_pk}/',
+            {'company': company_b.pk},
+            format='json',
+        )
+        self.assertEqual(res_com_move.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 가짜 pk로 생성 시도 (400)
+        res_fake_pk_create = self.client.post(
+            '/api/v1/ledger/project-composite-transaction/',
+            {
+                'project': self.project_a.pk,
+                'bank_account': self.bank_acc_a.pk,
+                'deal_date': '2026-08-10',
+                'amount': 100000,
+                'sort': self.sort_deposit.pk,
+                'content': '가짜 PK 생성',
+                'accounting_entries': [{'pk': 999999, 'account': self.account_deposit.pk, 'amount': 100000}],
+            },
+            format='json',
+        )
+        self.assertEqual(res_fake_pk_create.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 정상 프로젝트 거래 2건 생성
+        tx1 = self.client.post(
+            '/api/v1/ledger/project-composite-transaction/',
+            {
+                'project': self.project_a.pk,
+                'bank_account': self.bank_acc_a.pk,
+                'deal_date': '2026-08-11',
+                'amount': 100000,
+                'sort': self.sort_deposit.pk,
+                'content': '거래1',
+                'accounting_entries': [{'account': self.account_deposit.pk, 'amount': 100000}],
+            },
+            format='json',
+        )
+        self.assertEqual(tx1.status_code, http_status.HTTP_201_CREATED)
+        tx1_pk = tx1.data['bank_transaction']['pk']
+        tx1_entry_pk = tx1.data['accounting_entries'][0]['pk']
+
+        tx2 = self.client.post(
+            '/api/v1/ledger/project-composite-transaction/',
+            {
+                'project': self.project_a.pk,
+                'bank_account': self.bank_acc_a.pk,
+                'deal_date': '2026-08-11',
+                'amount': 200000,
+                'sort': self.sort_deposit.pk,
+                'content': '거래2',
+                'accounting_entries': [{'account': self.account_deposit.pk, 'amount': 200000}],
+            },
+            format='json',
+        )
+        self.assertEqual(tx2.status_code, http_status.HTTP_201_CREATED)
+        tx2_entry_pk = tx2.data['accounting_entries'][0]['pk']
+
+        # project 변경 차단 (400)
+        res_proj_move = self.client.patch(
+            f'/api/v1/ledger/project-composite-transaction/{tx1_pk}/',
+            {'project': self.project_b.pk},
+            format='json',
+        )
+        self.assertEqual(res_proj_move.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 타 거래 분개 pk 포함 PATCH 차단 (400)
+        res_foreign_pk = self.client.patch(
+            f'/api/v1/ledger/project-composite-transaction/{tx1_pk}/',
+            {'accounting_entries': [{'pk': tx2_entry_pk, 'amount': 100000}]},
+            format='json',
+        )
+        self.assertEqual(res_foreign_pk.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 중복 pk 포함 PATCH 차단 (400)
+        res_dup_pk = self.client.patch(
+            f'/api/v1/ledger/project-composite-transaction/{tx1_pk}/',
+            {'accounting_entries': [{'pk': tx1_entry_pk, 'amount': 50000}, {'pk': tx1_entry_pk, 'amount': 50000}]},
+            format='json',
+        )
+        self.assertEqual(res_dup_pk.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 신규 분개(pk 없음) account/amount 누락 차단 (400)
+        res_missing_fields = self.client.patch(
+            f'/api/v1/ledger/project-composite-transaction/{tx1_pk}/',
+            {'accounting_entries': [{'trader': '무계정'}]},
+            format='json',
+        )
+        self.assertEqual(res_missing_fields.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+    def test_withdrawal_is_payment_blocked_sync_mismatch_and_closing_switch_blocked(self):
+        """출금 거래의 공급대금(is_payment) 차단, 불일치 동기화 및 마감기간 계정 전환 차단 검증"""
+        from django.core.exceptions import ValidationError
+        from ledger.services.sync_payment_contract import _sync_contract_payment_for_entry
+        from payment.models import ContractPayment
+
+        self.client.force_authenticate(user=self.admin_user)
+
+        # 1. API: 출금 거래에 is_payment=True 계정 생성 차단 (400)
+        res_out_pay = self.client.post(
+            '/api/v1/ledger/project-composite-transaction/',
+            {
+                'project': self.project_a.pk,
+                'bank_account': self.bank_acc_a.pk,
+                'deal_date': '2026-08-12',
+                'amount': 50000,
+                'sort': self.sort_withdraw.pk,
+                'content': '출금 수납 시도',
+                'accounting_entries': [{'account': self.account_sales.pk, 'amount': 50000, 'contract': self.contract_a.pk}],
+            },
+            format='json',
+        )
+        self.assertEqual(res_out_pay.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 2. 모델 레벨에서도 출금 거래에 is_payment=True 분개 생성 차단
+        tx_out = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a, deal_date=date(2026, 8, 12),
+            sort=self.sort_withdraw, amount=50000, content='출금 원장', creator=self.admin_user,
+        )
+        with self.assertRaises(ValidationError):
+            ProjectAccountingEntry.objects.create(
+                project=self.project_a, transaction_id=tx_out.transaction_id,
+                account=self.account_sales, amount=50000, contract=self.contract_a,
+            )
+
+        # 3. 입금 거래로 정상 수납 후 DB가 출금으로 변경된 경우 _sync_contract_payment_for_entry가 mismatch 표시
+        tx_in = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a, deal_date=date(2026, 8, 12),
+            sort=self.sort_deposit, amount=50000, content='입금 수납', creator=self.admin_user,
+        )
+        entry_in = ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_in.transaction_id,
+            account=self.account_sales, amount=50000, contract=self.contract_a,
+        )
+        cp = ContractPayment.objects.get(accounting_entry=entry_in)
+        self.assertFalse(cp.is_payment_mismatch)
+
+        ProjectBankTransaction.objects.filter(pk=tx_in.pk).update(sort=self.sort_withdraw)
+        _sync_contract_payment_for_entry(entry_in)
+        cp.refresh_from_db()
+        self.assertTrue(cp.is_payment_mismatch)
+
+        # 4. 마감기간 거래의 일반계정 -> 수납계정 전환(비관리자) 차단
+        ProjectLedgerCalculation.objects.create(
+            project=self.project_a, calculated=date(2026, 8, 31), creator=self.admin_user
+        )
+        tx_closed = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a, deal_date=date(2026, 8, 15),
+            sort=self.sort_deposit, amount=40000, content='마감전 일반입금', creator=self.admin_user,
+        )
+        entry_closed = ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_closed.transaction_id,
+            account=self.account_deposit, amount=40000,
+        )
+        self.client.force_authenticate(user=self.user_a)
+        res_switch = self.client.patch(
+            f'/api/v1/ledger/project-composite-transaction/{tx_closed.pk}/',
+            {'accounting_entries': [{'pk': entry_closed.pk, 'account': self.account_sales.pk, 'contract': self.contract_a.pk}]},
+            format='json',
+        )
+        self.assertIn(res_switch.status_code, (http_status.HTTP_400_BAD_REQUEST, http_status.HTTP_403_FORBIDDEN))
+
+    def test_account_cycle_detection_depth_recalculation_and_traversal_guards(self):
+        """계정과목 상위 순환 참조 차단, 하위 depth 자동 재계산 및 순환 방어 탐색 검증"""
+        from django.core.exceptions import ValidationError
+
+        root = CompanyAccount.objects.create(
+            code='9100', name='테스트대분류', category='asset', is_category_only=True,
+        )
+        child = CompanyAccount.objects.create(
+            code='9110', name='테스트중분류', category='asset', parent=root, is_category_only=True,
+        )
+        grandchild = CompanyAccount.objects.create(
+            code='9111', name='테스트세목', category='asset', parent=child, direction='deposit',
+        )
+        other_root = CompanyAccount.objects.create(
+            code='9200', name='다른대분류', category='asset', is_category_only=True,
+        )
+        other_mid = CompanyAccount.objects.create(
+            code='9210', name='다른중분류', category='asset', parent=other_root, is_category_only=True,
+        )
+
+        # 1. API 순환 참조 거부 (400)
+        self.client.force_authenticate(user=self.admin_user)
+        res_cycle = self.client.patch(
+            f'/api/v1/ledger/company-account/{root.pk}/',
+            {'parent': grandchild.pk},
+            format='json',
+        )
+        self.assertEqual(res_cycle.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 2. 모델 save() 순환 참조 거부
+        root.parent = grandchild
+        with self.assertRaises(ValidationError):
+            root.save()
+        root.parent = None
+
+        # 3. 상위 이동 시 본인 및 자손 depth 재계산 검증
+        child.parent = other_mid  # other_mid depth=2 -> child depth=3 -> grandchild depth=4
+        child.save()
+        child.refresh_from_db()
+        grandchild.refresh_from_db()
+        self.assertEqual(child.depth, 3)
+        self.assertEqual(grandchild.depth, 4)
+
+        # 4. DB 오염으로 순환 참조가 생겨도 무한 재귀 없이 안전 반환
+        CompanyAccount.objects.filter(pk=other_root.pk).update(parent=grandchild)
+        other_root.refresh_from_db()
+        self.assertTrue(isinstance(other_root.get_full_path(), str))
+        other_root.get_computed_direction()
+        CompanyAccount.objects.filter(pk=other_root.pk).update(parent=None)
+
+    def test_bulk_queryset_delete_bigint_balance_and_monthly_summary_limits(self):
+        """대량 QuerySet.delete() 분개 정리, 21억 초과 BigInt 잔액 합산 및 월별요약 기간/과다분개 검증"""
+        from payment.models import ContractPayment
+
+        # 1. QuerySet.delete() 시 연관 분개 및 ContractPayment 연쇄 삭제
+        tx_proj = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a, deal_date=date(2026, 8, 20),
+            sort=self.sort_deposit, amount=50000, content='대량삭제 프로젝트', creator=self.admin_user,
+        )
+        entry_proj = ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_proj.transaction_id,
+            account=self.account_sales, amount=50000, contract=self.contract_a,
+        )
+        self.assertTrue(ContractPayment.objects.filter(accounting_entry=entry_proj).exists())
+        ProjectBankTransaction.objects.filter(pk=tx_proj.pk).delete()
+        self.assertFalse(ProjectAccountingEntry.objects.filter(pk=entry_proj.pk).exists())
+        self.assertFalse(ContractPayment.objects.filter(accounting_entry_id=entry_proj.pk).exists())
+
+        tx_com = CompanyBankTransaction.objects.create(
+            company=self.company, bank_account=self.com_bank_a, deal_date=date(2026, 8, 20),
+            sort=self.sort_deposit, amount=50000, content='대량삭제 본사', creator=self.admin_user,
+        )
+        entry_com = CompanyAccountingEntry.objects.create(
+            company=self.company, transaction_id=tx_com.transaction_id,
+            account=self.com_acc_rev, amount=50000,
+        )
+        CompanyBankTransaction.objects.filter(pk=tx_com.pk).delete()
+        self.assertFalse(CompanyAccountingEntry.objects.filter(pk=entry_com.pk).exists())
+
+        # 2. 21억 초과 금액(30억) 분개 합산 시 IntegerField 오버플로우 없이 is_balanced=true 동작
+        tx_big = CompanyBankTransaction.objects.create(
+            company=self.company, bank_account=self.com_bank_a, deal_date=date(2026, 8, 21),
+            sort=self.sort_deposit, amount=3000000000, content='30억 거액 입금', creator=self.admin_user,
+        )
+        CompanyAccountingEntry.objects.create(
+            company=self.company, transaction_id=tx_big.transaction_id,
+            account=self.com_acc_rev, amount=3000000000,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        res_big = self.client.get(
+            f'/api/v1/ledger/company-transaction/?company={self.company.pk}&is_balanced=true'
+        )
+        self.assertEqual(res_big.status_code, http_status.HTTP_200_OK)
+        self.assertIn(tx_big.pk, [r['pk'] for r in res_big.data['results']])
+
+        # 3. monthly_summary 366일 초과 차단 (400) & 초과 분배(over_allocated) 추적
+        res_span = self.client.get(
+            f'/api/v1/ledger/company-transaction/monthly_summary/?company={self.company.pk}&from_date=2025-01-01&to_date=2026-12-31'
+        )
+        self.assertEqual(res_span.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        tx_over = CompanyBankTransaction.objects.create(
+            company=self.company, bank_account=self.com_bank_a, deal_date=date(2026, 8, 22),
+            sort=self.sort_deposit, amount=100000, content='과다분배 원장', creator=self.admin_user,
+        )
+        CompanyAccountingEntry.objects.create(
+            company=self.company, transaction_id=tx_over.transaction_id,
+            account=self.com_acc_rev, amount=150000,
+        )
+        res_summary = self.client.get(
+            f'/api/v1/ledger/company-transaction/monthly_summary/?company={self.company.pk}&from_date=2026-08-01&to_date=2026-08-31'
+        )
+        self.assertEqual(res_summary.status_code, http_status.HTTP_200_OK)
+        self.assertIn('over_allocated', res_summary.data)
+        self.assertTrue(any(v >= 50000 for v in res_summary.data['over_allocated']['in'].values()))
+
+    def test_input_validation_protected_delete_and_mass_assignment_defense(self):
+        """잘못된 파라미터 400 방어, BankCode ProtectedError, 타사 부서/회차 검증 및 creator 변조 차단"""
+        from company.models import Company, Department
+
+        self.client.force_authenticate(user=self.admin_user)
+
+        # LastDealDateViewSet 및 잘못된 파라미터 방어
+        self.assertIn(
+            self.client.get('/api/v1/ledger/company-last-deal-date/').status_code,
+            (http_status.HTTP_200_OK,),
+        )
+        self.assertEqual(
+            self.client.get('/api/v1/ledger/project-account/?parent=abc').status_code,
+            http_status.HTTP_400_BAD_REQUEST,
+        )
+        res_bad_uuid = self.client.get('/api/v1/ledger/project-accounting-entry/?transaction_id=not-a-uuid')
+        self.assertEqual(res_bad_uuid.status_code, http_status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self.client.get(f'/api/v1/ledger/company-transaction/balance_by_account/?company={self.company.pk}&date=invalid-date').status_code,
+            http_status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.get(f'/api/v1/ledger/company-transaction/monthly_summary/?company={self.company.pk}&from_date=bad&to_date=2026-08-31').status_code,
+            http_status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertIn(
+            self.client.patch('/api/v1/ledger/project-composite-transaction/abc/', {}, format='json').status_code,
+            (http_status.HTTP_400_BAD_REQUEST, http_status.HTTP_404_NOT_FOUND),
+        )
+        self.client.force_login(self.admin_user)
+        self.assertEqual(
+            self.client.get(f'/excel/com-balance/?company={self.company.pk}&date=invalid-date').status_code,
+            http_status.HTTP_400_BAD_REQUEST,
+        )
+        self.client.logout()
+
+        # BankCode ProtectedError -> 400
+        self.client.force_authenticate(user=self.admin_user)
+        res_del_bank = self.client.delete(f'/api/v1/ledger/bank-code/{self.bank_code.pk}/')
+        self.assertEqual(res_del_bank.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 타사 Department를 본사 계좌 depart에 지정 시 400
+        company_b = Company.objects.create(
+            name='타사E', tax_number='555-81-55555', ceo='정대표', org_number='555555-5555555'
+        )
+        dept_b = Department.objects.create(company=company_b, name='타사부서')
+        res_cross_dept = self.client.post(
+            '/api/v1/ledger/company-bank-account/',
+            {
+                'company': self.company.pk,
+                'depart': dept_b.pk,
+                'bankcode': self.bank_code.pk,
+                'alias_name': '타사부서계좌',
+                'number': '555-666-777',
+                'holder': '테스트건설',
+            },
+            format='json',
+        )
+        self.assertEqual(res_cross_dept.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 존재하지 않는 installment_order -> 400
+        res_bad_order = self.client.post(
+            '/api/v1/ledger/project-composite-transaction/',
+            {
+                'project': self.project_a.pk,
+                'bank_account': self.bank_acc_a.pk,
+                'deal_date': '2026-08-23',
+                'amount': 100000,
+                'sort': self.sort_deposit.pk,
+                'content': '잘못된 회차',
+                'accounting_entries': [{
+                    'account': self.account_sales.pk,
+                    'amount': 100000,
+                    'contract': self.contract_a.pk,
+                    'installment_order': 999999,
+                }],
+            },
+            format='json',
+        )
+        self.assertEqual(res_bad_order.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # creator mass assignment 무시 (request.user로 저장됨)
+        res_creator = self.client.post(
+            '/api/v1/ledger/project-composite-transaction/',
+            {
+                'project': self.project_a.pk,
+                'bank_account': self.bank_acc_a.pk,
+                'deal_date': '2026-08-23',
+                'amount': 100000,
+                'sort': self.sort_deposit.pk,
+                'content': '작성자 변조 시도',
+                'creator': self.user_b.pk,
+                'accounting_entries': [{'account': self.account_deposit.pk, 'amount': 100000}],
+            },
+            format='json',
+        )
+        self.assertEqual(res_creator.status_code, http_status.HTTP_201_CREATED)
+        tx_created = ProjectBankTransaction.objects.get(pk=res_creator.data['bank_transaction']['pk'])
+        self.assertEqual(tx_created.creator_id, self.admin_user.pk)
+
+    def test_resource_bulk_import_context_and_admin_async_export_security(self):
+        """Resource bulk_import_context 예외 안전, 4.4.1 after_save_instance, 크로스-테넌트 덮어쓰기 차단 및 Admin 비동기 내보내기 POST/RLS"""
+        import tablib
+        from django.contrib.admin.sites import AdminSite
+        from django.urls import reverse
+        from ledger.admin import CompanyBankTransactionAdmin
+        from ledger.resources import ProjectAccountingEntryResource
+        from ledger.services.sync_payment_contract import bulk_import_context, is_bulk_import_active
+
+        # 1. bulk_import_context 예외 발생 시에도 플래그 원복
+        self.assertFalse(is_bulk_import_active())
+        with self.assertRaises(RuntimeError):
+            with bulk_import_context():
+                self.assertTrue(is_bulk_import_active())
+                raise RuntimeError('import aborted')
+        self.assertFalse(is_bulk_import_active())
+
+        # 2. django-import-export 4.4.1 after_save_instance 및 크로스-테넌트 덮어쓰기 차단
+        tx_b = ProjectBankTransaction.objects.create(
+            project=self.project_b, bank_account=self.bank_acc_b, deal_date=date(2026, 8, 25),
+            sort=self.sort_deposit, amount=90000, content='B프로젝트 거래', creator=self.admin_user,
+        )
+        entry_b = ProjectAccountingEntry.objects.create(
+            project=self.project_b, transaction_id=tx_b.transaction_id,
+            account=self.account_deposit, amount=90000,
+        )
+
+        resource = ProjectAccountingEntryResource(user=self.user_a)
+        dataset = tablib.Dataset(
+            [entry_b.pk, self.project_a.pk, str(tx_b.transaction_id), self.account_deposit.pk, 90000, '위조'],
+            headers=['id', 'project', 'transaction_id', 'account', 'amount', 'trader'],
+        )
+        result = resource.import_data(dataset, dry_run=True)
+        self.assertTrue(result.has_errors() or result.has_validation_errors())
+
+        # 정상 row import_data 시 4.4.1 after_save_instance 시그니처 TypeError 미발생 검증
+        tx_a = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a, deal_date=date(2026, 8, 25),
+            sort=self.sort_deposit, amount=80000, content='A프로젝트 거래', creator=self.admin_user,
+        )
+        ok_dataset = tablib.Dataset(
+            ['', self.project_a.pk, str(tx_a.transaction_id), self.account_sales.pk, self.contract_a.pk, 80000, '홍길동'],
+            headers=['id', 'project', 'transaction_id', 'account', 'contract', 'amount', 'trader'],
+        )
+        ok_res = ProjectAccountingEntryResource(user=self.user_a).import_data(ok_dataset, dry_run=False)
+        self.assertFalse(ok_res.has_errors(), ok_res.row_errors())
+        self.assertFalse(ok_res.has_validation_errors())
+
+        # 3. async_export_view GET 차단(405) 및 POST RLS 교차 필터 검증
+        admin_url = reverse('admin:ledger_companybanktransaction_async_export')
+        self.client.force_login(self.admin_user)
+        self.assertEqual(self.client.get(admin_url).status_code, http_status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        # has_export_permission이 있는 비슈퍼유저 스태프의 get_queryset 교차 필터링 직접 확인
+        from django.contrib.auth.models import Permission as DjangoPerm
+        from django.contrib.contenttypes.models import ContentType
+        from django.test import RequestFactory
+        from unittest.mock import patch
+
+        staff_user = User.objects.create_user(
+            username='admin_staff_a', email='admstaff@test.com', password='pw', is_staff=True
+        )
+        ct = ContentType.objects.get_for_model(CompanyBankTransaction)
+        staff_user.user_permissions.add(
+            DjangoPerm.objects.get(content_type=ct, codename='view_companybanktransaction'),
+            DjangoPerm.objects.get(content_type=ct, codename='change_companybanktransaction'),
+        )
+        m_a = Member.objects.create(project=self.hq_issue_project, user=staff_user)
+        m_a.roles.add(self.hq_role_read)
+
+        from company.models import Company
+        company_b = Company.objects.create(
+            name='타사F', tax_number='666-81-66666', ceo='윤대표', org_number='666666-6666666'
+        )
+        IssueProject.objects.create(
+            company=company_b, name='타사F 본사', slug='hq-f-ws', type='1', creator=self.admin_user
+        )
+        com_bank_f = CompanyBankAccount.objects.create(
+            company=company_b, bankcode=self.bank_code,
+            alias_name='타사F계좌', number='666-777-888', holder='타사F',
+        )
+        tx_allow = CompanyBankTransaction.objects.create(
+            company=self.company, bank_account=self.com_bank_a, deal_date=date(2026, 8, 25),
+            sort=self.sort_deposit, amount=10000, content='허용거래', creator=self.admin_user,
+        )
+        tx_deny = CompanyBankTransaction.objects.create(
+            company=company_b, bank_account=com_bank_f, deal_date=date(2026, 8, 25),
+            sort=self.sort_deposit, amount=20000, content='타사비허용거래', creator=self.admin_user,
+        )
+
+        admin_inst = CompanyBankTransactionAdmin(CompanyBankTransaction, AdminSite())
+        rf = RequestFactory()
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+
+        req_deny = rf.post(admin_url, {'ids': [str(tx_deny.pk)]})
+        req_deny.user = staff_user
+        req_deny.session = self.client.session
+        req_deny._messages = FallbackStorage(req_deny)
+        with self.assertRaises(DjangoPermissionDenied):
+            admin_inst.async_export_view(req_deny)
+
+        req_mix = rf.post(admin_url, {'ids': [str(tx_allow.pk), str(tx_deny.pk)]})
+        req_mix.user = staff_user
+        req_mix.session = self.client.session
+        req_mix._messages = FallbackStorage(req_mix)
+        resp = admin_inst.async_export_view(req_mix)
+        self.assertEqual(resp.status_code, http_status.HTTP_302_FOUND)
+        self.assertEqual(
+            list(admin_inst.get_queryset(req_mix).filter(pk__in=[tx_allow.pk, tx_deny.pk]).values_list('pk', flat=True)),
+            [tx_allow.pk],
+        )
+
+    def test_excel_formula_sanitization_project_balance_false_and_empty_budget(self):
+        """엑셀 수식 주입('=SUM) 이스케이프, 프로젝트 잔고 is_balance=false 및 0건 예산집행 엑셀 생성 검증"""
+        from io import BytesIO
+        import openpyxl
+
+        # 1. 수식 문자열이 포함된 거래가 .xlsx 출력 시 "'" 접두어로 무력화됨
+        CompanyBankTransaction.objects.create(
+            company=self.company, bank_account=self.com_bank_a, deal_date=date(2026, 8, 26),
+            sort=self.sort_deposit, amount=12000, content='=SUM(A1:A2)', note='+CMD()', creator=self.admin_user,
+        )
+        tx_pro_formula = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a, deal_date=date(2026, 8, 26),
+            sort=self.sort_deposit, amount=15000, content='=1+1', note='@test', creator=self.admin_user,
+        )
+
+        self.client.force_login(self.admin_user)
+
+        res_com = self.client.get(f'/excel/com-trans/?company={self.company.pk}')
+        self.assertEqual(res_com.status_code, http_status.HTTP_200_OK)
+        wb_com = openpyxl.load_workbook(BytesIO(res_com.content))
+        vals_com = [c.value for r in wb_com.active.iter_rows() for c in r if c.value is not None]
+        self.assertIn("'=SUM(A1:A2)", vals_com)
+        self.assertIn("'+CMD()", vals_com)
+
+        res_pro = self.client.get(f'/excel/pro-trans/?project={self.project_a.pk}')
+        self.assertEqual(res_pro.status_code, http_status.HTTP_200_OK)
+        wb_pro = openpyxl.load_workbook(BytesIO(res_pro.content))
+        vals_pro = [c.value for r in wb_pro.active.iter_rows() for c in r if c.value is not None]
+        self.assertIn("'=1+1", vals_pro)
+        self.assertIn("'@test", vals_pro)
+
+        # 2. ExportProjectLedgerBalance is_balance=false 시 잔고 0 계좌 포함
+        zero_proj_bank = ProjectBankAccount.objects.create(
+            project=self.project_a, bankcode=self.bank_code,
+            alias_name='프로젝트잔고영계좌', number='777-111-222', directpay=False,
+        )
+        ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=zero_proj_bank, deal_date=date(2026, 8, 26),
+            sort=self.sort_withdraw, amount=15000, content='잔액상쇄출금', creator=self.admin_user,
+        )
+        # tx_pro_formula는 self.bank_acc_a(유잔고), zero_proj_bank는 입금 후 출금으로 잔액 0 만들기
+        ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=zero_proj_bank, deal_date=date(2026, 8, 25),
+            sort=self.sort_deposit, amount=15000, content='잔액상쇄입금', creator=self.admin_user,
+        )
+        res_bal = self.client.get(f'/excel/pro-balance/?project={self.project_a.pk}&date=2026-08-26&is_balance=false')
+        self.assertEqual(res_bal.status_code, http_status.HTTP_200_OK)
+        wb_bal = openpyxl.load_workbook(BytesIO(res_bal.content))
+        vals_bal = [c.value for r in wb_bal.active.iter_rows() for c in r if c.value is not None]
+        self.assertIn('프로젝트잔고영계좌', vals_bal)
+
+        # 3. ExportLedgerBudgetExecutionStatus 0건 예산 프로젝트에서도 200 OK
+        res_budget = self.client.get(f'/excel/pro-budget/?project={self.project_b.pk}')
+        self.assertEqual(res_budget.status_code, http_status.HTTP_200_OK)
+        wb_budget = openpyxl.load_workbook(BytesIO(res_budget.content))
+        self.assertIsNotNone(wb_budget.active)
+
+
+
 
 
 

@@ -56,11 +56,11 @@ class ExcelExportMixinTests(TestCase):
         response = view(request)
         self.assertEqual(response.status_code, 401)
 
-        # 3. 잘못된 쿼리 파라미터 토큰
+        # 3. 잘못된 쿼리 파라미터 토큰 (쿼리 파라미터 토큰 인증 폐지 -> 로그인 리다이렉트)
         request = self.factory.get('/excel/contracts/?token=invalid_token_xyz')
         request.user = AnonymousUser()
         response = view(request)
-        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.status_code, 302)
 
     def test_authenticated_via_jwt_cookie_and_header(self):
         """JWT 토큰(쿠키 및 헤더)을 통한 ExcelExportMixin 인증 성공 검증"""
@@ -81,11 +81,11 @@ class ExcelExportMixinTests(TestCase):
         response = view(request)
         self.assertEqual(response.status_code, 405)
 
-        # 3. 쿼리 파라미터 token
+        # 3. 쿼리 파라미터 token (쿼리 파라미터 토큰 인증 폐지 -> 로그인 리다이렉트)
         request = self.factory.get(f'/excel/contracts/?token={token}')
         request.user = AnonymousUser()
         response = view(request)
-        self.assertEqual(response.status_code, 405)
+        self.assertEqual(response.status_code, 302)
 
     def test_authenticated_access_is_allowed(self):
         """인증된 사용자의 엑셀 요청은 정상 처리되는지 검증"""
@@ -381,7 +381,10 @@ class LedgerTransactionExportTests(TestCase):
         self.assertEqual(response['Content-Type'], 'text/plain; charset=utf-8')
 
     def test_company_transaction_export_authenticated_success(self):
-        """인증된 유저의 본사 입출금 내역 엑셀 내보내기 정상 동작 및 RFC 6266 헤더 검증"""
+        """인증된 유저의 본사 입출금 내역 엑셀(.xlsx) 내보내기 정상 동작 및 RFC 6266 헤더 검증"""
+        from io import BytesIO
+        from urllib.parse import quote
+        import openpyxl
         from ledger.exports import ExportCompanyTransactions
         from rest_framework_simplejwt.tokens import AccessToken
         token = str(AccessToken.for_user(self.user))
@@ -393,14 +396,21 @@ class LedgerTransactionExportTests(TestCase):
         response = view(request)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response['Content-Type'], 'application/vnd.ms-excel')
+        self.assertEqual(
+            response['Content-Type'],
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
         disposition = response['Content-Disposition']
         self.assertIn("filename*=UTF-8''", disposition)
-        from urllib.parse import quote
-        self.assertIn(quote("본사출납내역.xls"), disposition)
+        self.assertIn(quote("본사출납내역.xlsx"), disposition)
+        wb = openpyxl.load_workbook(BytesIO(response.content))
+        self.assertIsNotNone(wb.active)
 
     def test_project_transaction_export_authenticated_success(self):
-        """인증된 유저의 프로젝트 입출금 내역 엑셀 내보내기 정상 동작 및 RFC 6266 헤더 검증"""
+        """인증된 유저의 프로젝트 입출금 내역 엑셀(.xlsx) 내보내기 정상 동작 및 RFC 6266 헤더 검증"""
+        from io import BytesIO
+        from urllib.parse import quote
+        import openpyxl
         from ledger.exports import ExportProjectTransactions
         from rest_framework_simplejwt.tokens import AccessToken
         token = str(AccessToken.for_user(self.user))
@@ -412,11 +422,15 @@ class LedgerTransactionExportTests(TestCase):
         response = view(request)
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response['Content-Type'], 'application/vnd.ms-excel')
+        self.assertEqual(
+            response['Content-Type'],
+            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
         disposition = response['Content-Disposition']
         self.assertIn("filename*=UTF-8''", disposition)
-        from urllib.parse import quote
-        self.assertIn(quote("프로젝트출납내역.xls"), disposition)
+        self.assertIn(quote("프로젝트출납내역.xlsx"), disposition)
+        wb = openpyxl.load_workbook(BytesIO(response.content))
+        self.assertIsNotNone(wb.active)
 
     def test_company_balance_export_is_balance_filtering(self):
         """본사 계좌별 잔고 엑셀 내보내기 시 is_balance=true 파라미터로 잔고 0 계좌가 제외되는지 검증"""

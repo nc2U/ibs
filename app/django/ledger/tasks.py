@@ -5,14 +5,23 @@ import tempfile
 from celery import shared_task
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.files.base import ContentFile
 from django.core.files.storage import default_storage
 from django.core.mail import send_mail
 from django.db import transaction
+from django.utils import timezone
 
+from apiV1.permissions._utils import (
+    get_company_ids_with_permission,
+    get_locked_hq_company_ids,
+    get_project_ids_with_permission,
+)
+from ledger.services.sync_payment_contract import bulk_import_context
 from .models import (
     CompanyAccount, ProjectAccount,
     CompanyBankTransaction, ProjectBankTransaction,
-    CompanyAccountingEntry, ProjectAccountingEntry
+    CompanyAccountingEntry, ProjectAccountingEntry,
+    ImportJob,
 )
 from .resources import (
     CompanyAccountResource, ProjectAccountResource,
@@ -22,6 +31,52 @@ from .resources import (
 
 logger = logging.getLogger(__name__)
 User = get_user_model()
+MAX_EXPORT_RECORDS = 100000
+
+
+def _authorize_export_queryset(model_class, queryset_ids, user):
+    """호출자 권한(HQ 격리 및 status='9' 잠금 제외 포함)에 맞게 Export 대상을 재필터링"""
+    qs = model_class.objects.filter(id__in=queryset_ids[:MAX_EXPORT_RECORDS])
+
+    if model_class in (CompanyBankTransaction, CompanyAccountingEntry):
+        qs = qs.exclude(company_id__in=get_locked_hq_company_ids())
+        if not user.is_superuser:
+            qs = qs.filter(company_id__in=get_company_ids_with_permission(user, 'hq.ledger.read'))
+    elif model_class in (ProjectBankTransaction, ProjectAccountingEntry):
+        qs = qs.exclude(project__issue_project__status='9')
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            qs = qs.filter(project_id__in=get_project_ids_with_permission(user, 'ledger.read'))
+
+    if model_class is CompanyBankTransaction:
+        qs = qs.select_related('company', 'bank_account', 'sort', 'creator')
+    elif model_class is ProjectBankTransaction:
+        qs = qs.select_related('project', 'bank_account', 'sort', 'creator')
+    elif model_class is CompanyAccountingEntry:
+        qs = qs.select_related('company', 'account', 'affiliate')
+    elif model_class is ProjectAccountingEntry:
+        qs = qs.select_related('project', 'account', 'contract')
+    elif model_class in (CompanyAccount, ProjectAccount):
+        qs = qs.select_related('parent')
+
+    return qs
+
+
+def _detect_import_format(file_path: str) -> str:
+    ext = os.path.splitext(file_path or '')[1].lower()
+    if ext == '.csv':
+        return 'csv'
+    if ext == '.xls':
+        return 'xls'
+    return 'xlsx'
+
+
+def _update_import_job(job_id, **fields):
+    if not job_id:
+        return
+    try:
+        ImportJob.objects.filter(pk=job_id).update(**fields)
+    except Exception:
+        logger.warning(f"Failed to update ImportJob(pk={job_id})", exc_info=True)
 
 
 @shared_task(
@@ -32,35 +87,17 @@ User = get_user_model()
     max_retries=3,
     retry_jitter=True
 )
-def async_import_ledger_account(self, file_path: str, user_id: int, resource_type: str = 'company_bank_transaction') -> dict:
-    """
-    Ledger 관련 데이터를 비동기로 가져오기
-
-    Args:
-        file_path: 업로드된 파일 경로
-        user_id: 사용자 ID
-        resource_type: 리소스 타입
-            - 'company_bank_transaction': 본사 은행 거래
-            - 'project_bank_transaction': 프로젝트 은행 거래
-            - 'company_accounting_entry': 본사 회계 분개
-            - 'project_accounting_entry': 프로젝트 회계 분개
-
-    Returns:
-        dict: 가져오기 결과
-    """
-    tmp_file_path = None
-
+def async_import_ledger_account(
+    self,
+    file_path: str,
+    user_id: int,
+    resource_type: str = 'company_bank_transaction',
+    job_id: int = None,
+) -> dict:
+    """Ledger 관련 데이터를 비동기로 가져오기"""
     try:
-        # 사용자 정보 가져오기
         user = User.objects.get(id=user_id)
 
-        # 임시 파일로 다운로드
-        with tempfile.NamedTemporaryFile(delete=False, suffix='.xlsx') as tmp_file:
-            with default_storage.open(file_path, 'rb') as uploaded_file:
-                tmp_file.write(uploaded_file.read())
-            tmp_file_path = tmp_file.name
-
-        # 리소스 클래스 선택
         resource_mapping = {
             'company_account': (CompanyAccountResource, 'CompanyAccount'),
             'project_account': (ProjectAccountResource, 'ProjectAccount'),
@@ -74,74 +111,90 @@ def async_import_ledger_account(self, file_path: str, user_id: int, resource_typ
             raise ValueError(f"Unknown resource_type: {resource_type}")
 
         resource_class, model_name = resource_mapping[resource_type]
+        if issubclass(resource_class, (CompanyBankTransactionResource, ProjectBankTransactionResource,
+                                       CompanyAccountingEntryResource, ProjectAccountingEntryResource)):
+            resource = resource_class(user=user)
+        else:
+            resource = resource_class()
 
-        # 데이터 가져오기 실행
-        resource = resource_class()
+        file_format = _detect_import_format(file_path)
+        with default_storage.open(file_path, 'rb') as uploaded_file:
+            raw_bytes = uploaded_file.read()
 
-        with open(tmp_file_path, 'rb') as file:
-            from tablib import Dataset
-            dataset = Dataset()
-            dataset.load(file.read(), format='xlsx')
+        from tablib import Dataset
+        dataset = Dataset()
+        dataset.load(raw_bytes, format=file_format)
 
-            # Clean empty rows from the dataset more thoroughly
-            original_row_count = len(dataset)
-            cleaned_dataset = Dataset(headers=dataset.headers)
-            removed_rows = 0
+        original_row_count = len(dataset)
+        cleaned_dataset = Dataset(headers=dataset.headers)
+        removed_rows = 0
 
-            for row in dataset:
-                # Check if row has any meaningful data
-                has_data = False
-                for field in row:
-                    if field is not None:
-                        # Convert to string and strip whitespace
-                        field_str = str(field).strip()
-                        # Check if it's not empty and not just whitespace/special chars
-                        if field_str and field_str not in ['', 'None', 'null', 'NaN']:
-                            has_data = True
-                            break
+        for row in dataset:
+            has_data = False
+            for field in row:
+                if field is not None:
+                    field_str = str(field).strip()
+                    if field_str and field_str not in ['', 'None', 'null', 'NaN']:
+                        has_data = True
+                        break
 
-                if has_data:
-                    cleaned_dataset.append(row)
-                else:
-                    removed_rows += 1
+            if has_data:
+                cleaned_dataset.append(row)
+            else:
+                removed_rows += 1
 
-            dataset = cleaned_dataset
-            logger.info(f"Removed {removed_rows} empty rows from {original_row_count} total rows. Final dataset: {len(dataset)} rows")
+        dataset = cleaned_dataset
+        logger.info(f"Removed {removed_rows} empty rows from {original_row_count} total rows. Final dataset: {len(dataset)} rows")
 
-            # 1. Dry run to validate data first
-            dry_run_result = resource.import_data(dataset, dry_run=True, raise_errors=False)
+        # 1. Dry run 검증 (django-import-export 4.4.1 에러 API 준수)
+        dry_run_result = resource.import_data(dataset, dry_run=True, raise_errors=False)
 
-            if dry_run_result.has_validation_errors():
-                # If validation errors are found, do not import. Return errors.
-                base_errors = [str(e.error) for e in dry_run_result.base_errors]
-                row_errors = [
-                    {'row_number': num, 'row_data': row_data, 'errors': [str(e) for e in errs]}
-                    for num, row_data, errs in dry_run_result.row_errors()
-                ]
+        if dry_run_result.has_errors() or dry_run_result.has_validation_errors():
+            base_errors = [str(getattr(e, 'error', e))[:200] for e in dry_run_result.base_errors]
+            row_errors = [
+                {'row_number': num, 'errors': [str(getattr(err, 'error', err))[:200] for err in errs]}
+                for num, errs in dry_run_result.row_errors()
+            ]
+            invalid_errors = [
+                {'row_number': getattr(inv, 'number', None), 'errors': [str(inv.error)[:200]]}
+                for inv in getattr(dry_run_result, 'invalid_rows', [])
+            ]
+            all_row_errors = row_errors + invalid_errors
+            error_summary = base_errors + [
+                f"Row {item['row_number']}: {', '.join(item['errors'])}" for item in all_row_errors[:10]
+            ]
 
-                import_result = {
-                    'success': False,
-                    'model': model_name,
-                    'total_rows': len(dataset),
-                    'new_records': 0,
-                    'updated_records': 0,
-                    'skipped_records': len(dataset),
-                    'error_count': len(base_errors) + len(row_errors),
-                    'errors': base_errors,  # For the text summary
-                    'row_errors': row_errors,  # For the detailed table
-                    'user_email': user.email,
-                }
-                logger.warning(f"Import validation failed for user {user.username}: {base_errors} | {row_errors}")
-                # Send failure email if needed, then return
-                if hasattr(settings, 'EMAIL_HOST') and settings.EMAIL_HOST:
-                    send_import_error_email(user.email, f"Validation failed. Errors: {base_errors[:5]}")
-                return import_result
+            import_result = {
+                'success': False,
+                'model': model_name,
+                'total_rows': len(dataset),
+                'new_records': 0,
+                'updated_records': 0,
+                'skipped_records': len(dataset),
+                'error_count': len(base_errors) + len(all_row_errors),
+                'errors': error_summary,
+                'row_errors': all_row_errors[:100],
+            }
+            _update_import_job(
+                job_id,
+                status=ImportJob.FAILED,
+                total_records=len(dataset),
+                error_count=import_result['error_count'],
+                error_message='\n'.join(error_summary[:10]),
+                error_details=import_result['row_errors'],
+                completed_at=timezone.now(),
+            )
+            logger.warning(f"Import validation failed for user {user.username}: {error_summary[:5]}")
+            if hasattr(settings, 'EMAIL_HOST') and settings.EMAIL_HOST:
+                send_import_error_email(user.email, '\n'.join(error_summary[:5]))
+            return import_result
 
-            # 2. If dry run is successful, proceed with actual import
+        # 2. 검증 통과 시 원자적 실행 (bulk_import_context로 예외 시 플래그 안전 복구)
+        with bulk_import_context():
             with transaction.atomic():
-                result = resource.import_data(dataset, dry_run=False, raise_errors=True)  # raise_errors=True for safety
+                result = resource.import_data(dataset, dry_run=False, raise_errors=True)
 
-        # This part is now for a guaranteed successful import
+        success_count = result.totals.get('new', 0) + result.totals.get('update', 0)
         import_result = {
             'success': True,
             'model': model_name,
@@ -151,10 +204,17 @@ def async_import_ledger_account(self, file_path: str, user_id: int, resource_typ
             'skipped_records': result.totals.get('skip', 0),
             'error_count': 0,
             'errors': [],
-            'user_email': user.email,
         }
+        _update_import_job(
+            job_id,
+            status=ImportJob.COMPLETED,
+            total_records=len(dataset),
+            processed_records=success_count,
+            success_count=success_count,
+            error_count=0,
+            completed_at=timezone.now(),
+        )
 
-        # 성공 이메일 발송
         if hasattr(settings, 'EMAIL_HOST') and settings.EMAIL_HOST:
             send_import_success_email(user.email, import_result)
 
@@ -165,58 +225,45 @@ def async_import_ledger_account(self, file_path: str, user_id: int, resource_typ
         error_msg = f"Import failed for user {user_id}: {str(e)}"
         logger.error(error_msg, exc_info=True)
 
-        # Celery 재시도 로직 (이메일은 최종 실패 시에만 발송)
         if self.request.retries < self.max_retries:
-            countdown = 2 ** self.request.retries  # 지수 백오프
+            countdown = 2 ** self.request.retries
             logger.warning(
-                f"Retrying import task in {countdown} seconds (attempt {self.request.retries + 1}/{self.max_retries})")
+                f"Retrying import task in {countdown} seconds (attempt {self.request.retries + 1}/{self.max_retries})"
+            )
             raise self.retry(exc=e, countdown=countdown)
 
-        # [L-5] 최종 실패 시에만 오류 이메일 발송 (재시도마다 중복 발송 방지)
+        _update_import_job(
+            job_id,
+            status=ImportJob.FAILED,
+            error_message='데이터 가져오기 중 오류가 발생했습니다. 관리자에게 문의하세요.',
+            completed_at=timezone.now(),
+        )
         try:
             user = User.objects.get(id=user_id)
             if hasattr(settings, 'EMAIL_HOST') and settings.EMAIL_HOST:
-                send_import_error_email(user.email, error_msg)
+                send_import_error_email(user.email, '데이터 가져오기 처리 중 오류가 발생했습니다.')
         except Exception as email_err:
             logger.warning(f"Failed to send import error email: {email_err}")
 
         return {
             'success': False,
-            'error': str(e),
+            'error': '데이터 가져오기 처리 중 오류가 발생했습니다.',
             'user_id': user_id,
-            'file_path': file_path
         }
-
-    finally:
-        # 임시 파일 정리
-        if tmp_file_path and os.path.exists(tmp_file_path):
-            try:
-                os.unlink(tmp_file_path)
-            except OSError:
-                logger.warning(f"Failed to delete temporary file: {tmp_file_path}")
 
 
 @shared_task(bind=True)
-def async_export_ledger_account(self, queryset_ids: list, user_id: int, resource_type: str = 'company_bank_transaction') -> dict:
-    """
-    Ledger 관련 데이터를 비동기로 내보내기
-
-    Args:
-        queryset_ids: 내보낼 객체의 ID 목록
-        user_id: 사용자 ID
-        resource_type: 리소스 타입
-            - 'company_bank_transaction': 본사 은행 거래
-            - 'project_bank_transaction': 프로젝트 은행 거래
-            - 'company_accounting_entry': 본사 회계 분개
-            - 'project_accounting_entry': 프로젝트 회계 분개
-
-    Returns:
-        dict: 내보내기 결과
-    """
+def async_export_ledger_account(
+    self,
+    queryset_ids: list,
+    user_id: int,
+    resource_type: str = 'company_bank_transaction',
+    job_id: int = None,
+) -> dict:
+    """Ledger 관련 데이터를 비동기로 내보내기 (호출자 RLS 재검증 및 ImportJob 결과 저장)"""
     try:
         user = User.objects.get(id=user_id)
 
-        # 리소스 클래스 및 모델 선택
         resource_model_mapping = {
             'company_account': (CompanyAccountResource, CompanyAccount, 'CompanyAccount'),
             'project_account': (ProjectAccountResource, ProjectAccount, 'ProjectAccount'),
@@ -235,64 +282,65 @@ def async_export_ledger_account(self, queryset_ids: list, user_id: int, resource
 
         resource_class, model_class, model_name = resource_model_mapping[resource_type]
 
-        # 쿼리셋 생성
-        queryset = model_class.objects.filter(id__in=queryset_ids)
+        # 태스크 내부에서 호출자 권한/잠금 재필터링 + select_related 적용 + 최대 건수 제한
+        queryset = _authorize_export_queryset(model_class, queryset_ids, user)
+        record_count = queryset.count()
 
-        # 데이터 내보내기
         resource = resource_class()
         dataset = resource.export(queryset)
 
-        # 파일로 저장
         file_format = 'xlsx'
         export_data = dataset.export(file_format)
+        file_name = f'{model_name.lower()}_{user_id}_{self.request.id or "sync"}.{file_format}'
 
-        # 임시 파일로 저장 후 스토리지 업로드 (예외 발생 시에도 임시 파일 정리 보장)
-        tmp_file_path = None
-        try:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=f'.{file_format}', mode='wb') as tmp_file:
-                tmp_file.write(export_data)
-                tmp_file_path = tmp_file.name
-
-            with open(tmp_file_path, 'rb') as file:
-                file_name = f'exports/{model_name.lower()}_{user_id}_{self.request.id}.{file_format}'
-                saved_path = default_storage.save(file_name, file)
-        finally:
-            if tmp_file_path and os.path.exists(tmp_file_path):
-                try:
-                    os.unlink(tmp_file_path)
-                except OSError:
-                    pass
+        if job_id:
+            job = ImportJob.objects.filter(pk=job_id).first()
+            if job:
+                job.result_file.save(file_name, ContentFile(export_data), save=False)
+                job.status = ImportJob.COMPLETED
+                job.total_records = record_count
+                job.processed_records = record_count
+                job.success_count = record_count
+                job.completed_at = timezone.now()
+                job.save()
+                saved_path = job.result_file.name
+            else:
+                saved_path = default_storage.save(f'exports/{file_name}', ContentFile(export_data))
+        else:
+            saved_path = default_storage.save(f'exports/{file_name}', ContentFile(export_data))
 
         export_result = {
             'success': True,
             'model': model_name,
             'file_path': saved_path,
             'file_url': default_storage.url(saved_path) if hasattr(default_storage, 'url') else None,
-            'record_count': len(queryset),
-            'user_email': user.email,
+            'record_count': record_count,
         }
 
-        # 성공 이메일 발송
         if hasattr(settings, 'EMAIL_HOST') and settings.EMAIL_HOST:
             send_export_success_email(user.email, export_result)
 
-        logger.info(f"Export completed successfully for user {user.username}: {export_result}")
+        logger.info(f"Export completed successfully for user {user.username}: {model_name} ({record_count} rows)")
         return export_result
 
     except Exception as e:
-        error_msg = f"Export failed for user {user_id}: {str(e)}"
-        logger.error(error_msg, exc_info=True)
-
+        logger.error(f"Export failed for user {user_id}: {str(e)}", exc_info=True)
+        _update_import_job(
+            job_id,
+            status=ImportJob.FAILED,
+            error_message='데이터 내보내기 처리 중 오류가 발생했습니다.',
+            completed_at=timezone.now(),
+        )
         try:
             user = User.objects.get(id=user_id)
             if hasattr(settings, 'EMAIL_HOST') and settings.EMAIL_HOST:
-                send_export_error_email(user.email, error_msg)
-        except Exception as e:
-            logger.warning(f"Failed to send export error email: {e}")
+                send_export_error_email(user.email, '데이터 내보내기 처리 중 오류가 발생했습니다.')
+        except Exception as email_err:
+            logger.warning(f"Failed to send export error email: {email_err}")
 
         return {
             'success': False,
-            'error': str(e),
+            'error': '데이터 내보내기 처리 중 오류가 발생했습니다.',
             'user_id': user_id
         }
 

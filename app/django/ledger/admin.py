@@ -1,8 +1,17 @@
 from django.contrib import admin
+from django.db import transaction
+from django.db.models import Q
 from django.utils.html import format_html, format_html_join
 from import_export.admin import ImportExportMixin
 from rangefilter.filters import DateRangeFilter
 
+from apiV1.permissions._utils import (
+    get_company_ids_with_permission,
+    get_locked_hq_company_ids,
+    get_project_ids_with_permission,
+)
+from company.models import Company, Department
+from contract.models import Contract, Contractor
 from ledger.admin_async import AsyncImportExportMixin
 from ledger.models import (
     CompanyAccount, ProjectAccount, Affiliate,
@@ -11,13 +20,27 @@ from ledger.models import (
     CompanyAccountingEntry, ProjectAccountingEntry,
     CompanyLedgerCalculation, ProjectLedgerCalculation,
 )
-from django.db.models import Q
 from ledger.resources import (
     CompanyBankTransactionResource, ProjectBankTransactionResource,
     CompanyAccountingEntryResource, ProjectAccountingEntryResource
 )
 from ledger.services.company_transaction import prefetch_company_transactions
 from ledger.services.project_transaction import prefetch_project_transactions
+from project.models import Project
+
+
+def _filter_hq_company_fk(user, queryset):
+    queryset = queryset.exclude(pk__in=get_locked_hq_company_ids())
+    if not user.is_superuser:
+        queryset = queryset.filter(pk__in=get_company_ids_with_permission(user, 'hq.ledger.read'))
+    return queryset
+
+
+def _filter_project_fk(user, queryset):
+    queryset = queryset.exclude(issue_project__status='9')
+    if not (user.is_superuser or getattr(user, 'work_manager', False)):
+        queryset = queryset.filter(pk__in=get_project_ids_with_permission(user, 'ledger.read'))
+    return queryset
 
 
 def preload_bank_transactions(entries, model_cls):
@@ -152,8 +175,8 @@ class BaseAccountAdmin(ImportExportMixin, admin.ModelAdmin):
         # 동적으로 모델명 가져오기
         model_name = obj._meta.model_name
 
-        children = obj.children.all()
-        if not children.exists():
+        children = list(obj.children.all())
+        if not children:
             return format_html(
                 '<em>하위 계정 없음</em><br>'
                 '<a href="/admin/ledger/{}/add/?parent={}" target="_blank">+ 하위 계정 추가</a>',
@@ -283,11 +306,20 @@ class CompanyBankAccountAdmin(ImportExportMixin, admin.ModelAdmin):
     ordering = ('order', 'id')
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
+        qs = super().get_queryset(request).exclude(company_id__in=get_locked_hq_company_ids())
         if request.user.is_superuser:
             return qs
-        from apiV1.views.ledger import get_accessible_company_ids
-        return qs.filter(company_id__in=get_accessible_company_ids(request.user))
+        return qs.filter(company_id__in=get_company_ids_with_permission(request.user, 'hq.ledger.read'))
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'company':
+            kwargs['queryset'] = _filter_hq_company_fk(request.user, Company.objects.all())
+        elif db_field.name == 'depart':
+            depts = Department.objects.exclude(company_id__in=get_locked_hq_company_ids())
+            if not request.user.is_superuser:
+                depts = depts.filter(company_id__in=get_company_ids_with_permission(request.user, 'hq.ledger.read'))
+            kwargs['queryset'] = depts
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 @admin.register(ProjectBankAccount)
@@ -302,11 +334,15 @@ class ProjectBankAccountAdmin(ImportExportMixin, admin.ModelAdmin):
     ordering = ('order', 'id')
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
+        qs = super().get_queryset(request).exclude(project__issue_project__status='9')
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return qs
-        from apiV1.views.ledger import get_accessible_project_ids
-        return qs.filter(project_id__in=get_accessible_project_ids(request.user))
+        return qs.filter(project_id__in=get_project_ids_with_permission(request.user, 'ledger.read'))
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'project':
+            kwargs['queryset'] = _filter_project_fk(request.user, Project.objects.all())
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 # ============================================
@@ -319,8 +355,8 @@ def _render_related_accounting_entries(obj, model_cls, model_slug):
     if not obj.pk:
         return "저장 후 회계분개를 확인할 수 있습니다."
 
-    entries = model_cls.objects.filter(transaction_id=obj.transaction_id)
-    if not entries.exists():
+    entries = list(model_cls.objects.filter(transaction_id=obj.transaction_id).select_related('account'))
+    if not entries:
         return format_html(
             '<a href="/admin/ledger/{}/add/?transaction_id={}" target="_blank">'
             '+ 회계분개 추가</a>',
@@ -328,11 +364,12 @@ def _render_related_accounting_entries(obj, model_cls, model_slug):
             str(obj.transaction_id),
         )
 
+    sort_name = obj.sort.name if getattr(obj, 'sort', None) else '미분류'
     entries_args = [
         (
             model_slug,
             entry.pk,
-            entry.sort.name if entry.sort else '미분류',
+            sort_name,
             f"{entry.amount:,}",
             f"{entry.account.code} {entry.account.name}" if entry.account else "계정 없음",
         )
@@ -363,7 +400,33 @@ class CompanyBankTransactionAdmin(AsyncImportExportMixin, admin.ModelAdmin):
     search_fields = ('transaction_id', 'content', 'note')
     date_hierarchy = 'deal_date'
     ordering = ('-deal_date', '-created_at')
+    raw_id_fields = ('bank_account', 'creator', 'updator')
     readonly_fields = ('transaction_id', 'created_at', 'updated_at', 'related_accounting_entries', 'validation_detail')
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is None:
+            return ('created_at', 'updated_at', 'related_accounting_entries', 'validation_detail')
+        return self.readonly_fields
+
+    def get_resource_kwargs(self, request, *args, **kwargs):
+        return {'user': request.user}
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic(using='default'):
+            tx_ids = list(queryset.values_list('transaction_id', flat=True))
+            if tx_ids:
+                CompanyAccountingEntry.objects.using('default').filter(transaction_id__in=tx_ids).delete()
+            queryset.delete()
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'company':
+            kwargs['queryset'] = _filter_hq_company_fk(request.user, Company.objects.all())
+        elif db_field.name == 'bank_account':
+            bas = CompanyBankAccount.objects.exclude(company_id__in=get_locked_hq_company_ids())
+            if not request.user.is_superuser:
+                bas = bas.filter(company_id__in=get_company_ids_with_permission(request.user, 'hq.ledger.read'))
+            kwargs['queryset'] = bas
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     def related_accounting_entries(self, obj):
         """연관된 회계분개 항목들을 표시"""
@@ -382,11 +445,10 @@ class CompanyBankTransactionAdmin(AsyncImportExportMixin, admin.ModelAdmin):
         return response
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
+        qs = super().get_queryset(request).exclude(company_id__in=get_locked_hq_company_ids())
         if request.user.is_superuser:
             return qs
-        from apiV1.views.ledger import get_accessible_company_ids
-        return qs.filter(company_id__in=get_accessible_company_ids(request.user))
+        return qs.filter(company_id__in=get_company_ids_with_permission(request.user, 'hq.ledger.read'))
 
     @admin.display(description='거래 ID')
     def transaction_id_short(self, obj):
@@ -452,8 +514,34 @@ class ProjectBankTransactionAdmin(AsyncImportExportMixin, admin.ModelAdmin):
     search_fields = ('transaction_id', 'content', 'note', 'project__name')
     date_hierarchy = 'deal_date'
     ordering = ('-deal_date', '-created_at')
+    raw_id_fields = ('bank_account', 'creator', 'updator')
     readonly_fields = ('transaction_id', 'created_at', 'updated_at',
                        'related_accounting_entries', 'validation_detail')
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is None:
+            return ('created_at', 'updated_at', 'related_accounting_entries', 'validation_detail')
+        return self.readonly_fields
+
+    def get_resource_kwargs(self, request, *args, **kwargs):
+        return {'user': request.user}
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic(using='default'):
+            tx_ids = list(queryset.values_list('transaction_id', flat=True))
+            if tx_ids:
+                ProjectAccountingEntry.objects.using('default').filter(transaction_id__in=tx_ids).delete()
+            queryset.delete()
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'project':
+            kwargs['queryset'] = _filter_project_fk(request.user, Project.objects.all())
+        elif db_field.name == 'bank_account':
+            bas = ProjectBankAccount.objects.exclude(project__issue_project__status='9')
+            if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+                bas = bas.filter(project_id__in=get_project_ids_with_permission(request.user, 'ledger.read'))
+            kwargs['queryset'] = bas
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     def related_accounting_entries(self, obj):
         """연관된 회계분개 항목들을 표시"""
@@ -472,11 +560,10 @@ class ProjectBankTransactionAdmin(AsyncImportExportMixin, admin.ModelAdmin):
         return response
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
+        qs = super().get_queryset(request).exclude(project__issue_project__status='9')
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return qs
-        from apiV1.views.ledger import get_accessible_project_ids
-        return qs.filter(project_id__in=get_accessible_project_ids(request.user))
+        return qs.filter(project_id__in=get_project_ids_with_permission(request.user, 'ledger.read'))
 
     @admin.display(description='거래 ID')
     def transaction_id_short(self, obj):
@@ -538,7 +625,7 @@ class ProjectBankTransactionAdmin(AsyncImportExportMixin, admin.ModelAdmin):
 @admin.register(CompanyAccountingEntry)
 class CompanyAccountingEntryAdmin(AsyncImportExportMixin, admin.ModelAdmin):
     resource_class = CompanyAccountingEntryResource
-    list_select_related = ('company', 'account', 'affiliate')
+    list_select_related = ('company', 'account', 'affiliate', 'affiliate__company', 'affiliate__project')
     list_display = ('id', 'transaction_id_short', 'company', 'account_display',
                     'affiliate_display', 'formatted_amount', 'trader', 'evidence_type', 'created_at')
     list_display_links = ('transaction_id_short',)
@@ -565,6 +652,19 @@ class CompanyAccountingEntryAdmin(AsyncImportExportMixin, admin.ModelAdmin):
         }),
     )
 
+    def get_readonly_fields(self, request, obj=None):
+        if obj is None:
+            return ('created_at', 'updated_at')
+        return self.readonly_fields
+
+    def get_resource_kwargs(self, request, *args, **kwargs):
+        return {'user': request.user}
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'company':
+            kwargs['queryset'] = _filter_hq_company_fk(request.user, Company.objects.all())
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
     def get_changeform_initial_data(self, request):
         """URL 파라미터에서 초기값 설정"""
         initial = super().get_changeform_initial_data(request)
@@ -573,13 +673,14 @@ class CompanyAccountingEntryAdmin(AsyncImportExportMixin, admin.ModelAdmin):
         if 'transaction_id' in request.GET:
             initial['transaction_id'] = request.GET['transaction_id']
 
-            # CompanyBankTransaction에서 company 정보 가져오기
+            # CompanyBankTransaction에서 company 정보 가져오기 (RLS 스코프 준수)
             try:
-                bank_transaction = CompanyBankTransaction.objects.get(
-                    transaction_id=request.GET['transaction_id']
-                )
+                tx_qs = CompanyBankTransaction.objects.exclude(company_id__in=get_locked_hq_company_ids())
+                if not request.user.is_superuser:
+                    tx_qs = tx_qs.filter(company_id__in=get_company_ids_with_permission(request.user, 'hq.ledger.read'))
+                bank_transaction = tx_qs.get(transaction_id=request.GET['transaction_id'])
                 initial['company'] = bank_transaction.company
-            except CompanyBankTransaction.DoesNotExist:
+            except (CompanyBankTransaction.DoesNotExist, ValueError):
                 pass
 
         return initial
@@ -619,11 +720,10 @@ class CompanyAccountingEntryAdmin(AsyncImportExportMixin, admin.ModelAdmin):
         return response
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
+        qs = super().get_queryset(request).exclude(company_id__in=get_locked_hq_company_ids())
         if request.user.is_superuser:
             return qs
-        from apiV1.views.ledger import get_accessible_company_ids
-        return qs.filter(company_id__in=get_accessible_company_ids(request.user))
+        return qs.filter(company_id__in=get_company_ids_with_permission(request.user, 'hq.ledger.read'))
 
 
 @admin.register(ProjectAccountingEntry)
@@ -655,6 +755,31 @@ class ProjectAccountingEntryAdmin(AsyncImportExportMixin, admin.ModelAdmin):
             'classes': ('collapse',)
         }),
     )
+
+    def get_readonly_fields(self, request, obj=None):
+        if obj is None:
+            return ('created_at', 'updated_at')
+        return self.readonly_fields
+
+    def get_resource_kwargs(self, request, *args, **kwargs):
+        return {'user': request.user}
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'project':
+            kwargs['queryset'] = _filter_project_fk(request.user, Project.objects.all())
+        elif db_field.name == 'contract':
+            contracts = Contract.objects.exclude(project__issue_project__status='9')
+            if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+                contracts = contracts.filter(project_id__in=get_project_ids_with_permission(request.user, 'ledger.read'))
+            kwargs['queryset'] = contracts
+        elif db_field.name == 'contractor':
+            contractors = Contractor.objects.exclude(contract__project__issue_project__status='9')
+            if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+                contractors = contractors.filter(
+                    contract__project_id__in=get_project_ids_with_permission(request.user, 'ledger.read')
+                )
+            kwargs['queryset'] = contractors
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     @admin.display(description='거래 ID')
     def transaction_id_short(self, obj):
@@ -697,11 +822,10 @@ class ProjectAccountingEntryAdmin(AsyncImportExportMixin, admin.ModelAdmin):
         return response
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request)
+        qs = super().get_queryset(request).exclude(project__issue_project__status='9')
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return qs
-        from apiV1.views.ledger import get_accessible_project_ids
-        return qs.filter(project_id__in=get_accessible_project_ids(request.user))
+        return qs.filter(project_id__in=get_project_ids_with_permission(request.user, 'ledger.read'))
 
 
 # ============================================
@@ -733,6 +857,25 @@ class AffiliateAdmin(ImportExportMixin, admin.ModelAdmin):
             'classes': ('collapse',)
         }),
     )
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).exclude(
+            Q(sort='company', company_id__in=get_locked_hq_company_ids())
+        ).exclude(
+            Q(sort='project', project__issue_project__status='9')
+        )
+        if request.user.is_superuser:
+            return qs
+        c_ids = get_company_ids_with_permission(request.user, 'hq.ledger.read')
+        p_ids = get_project_ids_with_permission(request.user, 'ledger.read')
+        return qs.filter(Q(sort='company', company_id__in=c_ids) | Q(sort='project', project_id__in=p_ids))
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'company':
+            kwargs['queryset'] = _filter_hq_company_fk(request.user, Company.objects.all())
+        elif db_field.name == 'project':
+            kwargs['queryset'] = _filter_project_fk(request.user, Project.objects.all())
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
     @admin.display(description='구분')
     def sort_display(self, obj):
@@ -770,6 +913,17 @@ class CompanyLedgerCalculationAdmin(admin.ModelAdmin):
         }),
     )
 
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).exclude(company_id__in=get_locked_hq_company_ids())
+        if request.user.is_superuser:
+            return qs
+        return qs.filter(company_id__in=get_company_ids_with_permission(request.user, 'hq.ledger.read'))
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'company':
+            kwargs['queryset'] = _filter_hq_company_fk(request.user, Company.objects.all())
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
 
 @admin.register(ProjectLedgerCalculation)
 class ProjectLedgerCalculationAdmin(admin.ModelAdmin):
@@ -787,4 +941,15 @@ class ProjectLedgerCalculationAdmin(admin.ModelAdmin):
             'fields': ('creator', 'created_at', 'updated_at')
         }),
     )
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).exclude(project__issue_project__status='9')
+        if request.user.is_superuser or getattr(request.user, 'work_manager', False):
+            return qs
+        return qs.filter(project_id__in=get_project_ids_with_permission(request.user, 'ledger.read'))
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'project':
+            kwargs['queryset'] = _filter_project_fk(request.user, Project.objects.all())
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 

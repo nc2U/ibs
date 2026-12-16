@@ -4,24 +4,29 @@
 """
 import calendar
 import datetime
-import re
+import os
+import tempfile
 from collections import defaultdict
-from urllib.parse import quote
 
-import xlwt
+import xlsxwriter
 from dateutil.relativedelta import relativedelta
 from django.core.exceptions import PermissionDenied
-from django.db.models import Sum, When, F, PositiveBigIntegerField, Case, Q
-from django.http import HttpResponse
+from django.db.models import Sum, When, F, PositiveBigIntegerField, Case
+from django.http import Http404, HttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 
-from _excel.mixins import ExcelExportMixin, XlwtStyleMixin, TODAY
-from apiV1.permissions._utils import get_project_ids_with_permission, is_project_locked
-from apiV1.permissions.ibs_perms import HqProjectModulePermission
-from apiV1.views.ledger import get_accessible_company_ids
+from _excel.mixins import ExcelExportMixin
+from apiV1.permissions._utils import (
+    get_company_ids_with_permission,
+    get_project_ids_with_permission,
+    is_project_locked,
+)
 from company.models import Company
-from ledger.models import CompanyBankTransaction, CompanyAccountingEntry, ProjectBankTransaction, \
-    ProjectAccountingEntry
+from ledger.models import (
+    CompanyBankTransaction, CompanyAccountingEntry,
+    ProjectBankTransaction, ProjectAccountingEntry,
+)
 from ledger.services.company_monthly_summary import build_company_monthly_summary
 from ledger.services.company_transaction import get_company_transactions
 from ledger.services.project_transaction import get_project_transactions, prefetch_project_transactions
@@ -29,7 +34,47 @@ from project.models import Project, ProjectOutBudget
 
 
 def _get_today_str():
-    return datetime.date.today().strftime('%Y-%m-%d')
+    return timezone.localdate().strftime('%Y-%m-%d')
+
+
+def _clean_cell(value):
+    return ExcelExportMixin.sanitize_excel_cell('' if value is None else value)
+
+
+def _is_truthy(val):
+    return str(val or '').strip().lower() in ('true', '1', 'yes')
+
+
+def _parse_date_param(request, param='date'):
+    raw = request.GET.get(param)
+    if not raw or raw == 'undefined':
+        d = timezone.localdate()
+        return d, d.strftime('%Y-%m-%d'), None
+    try:
+        d = datetime.date.fromisoformat(str(raw).strip())
+        return d, d.strftime('%Y-%m-%d'), None
+    except (ValueError, TypeError):
+        return None, None, HttpResponse(
+            f'유효하지 않은 날짜 형식입니다({param}). YYYY-MM-DD 형식을 사용해 주세요.',
+            status=400,
+            content_type='text/plain; charset=utf-8',
+        )
+
+
+def _compute_run_lengths(items, key_fn):
+    """정렬된 리스트에서 인접한 동일 키의 연속 길이 맵(start_idx -> count)을 계산 (비연속 병합 오류 방지)"""
+    runs = {}
+    n = len(items)
+    i = 0
+    while i < n:
+        key = key_fn(items[i])
+        j = i + 1
+        while j < n and key is not None and key_fn(items[j]) == key:
+            j += 1
+        if key is not None:
+            runs[i] = j - i
+        i = j
+    return runs
 
 
 def _write_or_merge_range(worksheet, first_row, first_col, last_row, last_col, data, cell_format):
@@ -41,27 +86,30 @@ def _write_or_merge_range(worksheet, first_row, first_col, last_row, last_col, d
 
 
 def _get_authorized_company(request):
-    """요청 사용자의 본사 원장 조회 권한 및 소속 회사 접근 권한(RLS)을 검증하고 Company를 반환합니다."""
+    """요청 사용자의 본사 원장 조회 권한 및 소속 회사 접근 권한(RLS, 잠금 제외)을 검증하고 Company를 반환합니다."""
     user = getattr(request, 'user', None)
     if not user or not user.is_authenticated:
         raise PermissionDenied('로그인이 필요합니다.')
-    company = get_object_or_404(Company, pk=request.GET.get('company'))
-    if user.is_superuser:
-        return company
-    if company.pk not in get_accessible_company_ids(user):
+    try:
+        company_id = int(request.GET.get('company'))
+    except (ValueError, TypeError):
+        raise Http404('유효하지 않은 회사 식별자입니다.')
+    company = get_object_or_404(Company, pk=company_id)
+    if company.pk not in get_company_ids_with_permission(user, 'hq.ledger.read'):
         raise PermissionDenied('해당 회사의 원장 데이터를 조회할 권한이 없습니다.')
-    hq_perms = HqProjectModulePermission._get_all_hq_user_permissions(user)
-    if 'hq.ledger.read' not in hq_perms and 'hq.ledger.manage' not in hq_perms:
-        raise PermissionDenied('본사 원장 조회 권한이 없습니다.')
     return company
 
 
 def _get_authorized_project(request):
-    """요청 사용자의 프로젝트 원장 조회 권한(ledger.read) 및 접근 권한(RLS)을 검증하고 Project를 반환합니다."""
+    """요청 사용자의 프로젝트 원장 조회 권한(ledger.read) 및 접근 권한(RLS, 잠금 제외)을 검증하고 Project를 반환합니다."""
     user = getattr(request, 'user', None)
     if not user or not user.is_authenticated:
         raise PermissionDenied('로그인이 필요합니다.')
-    project = get_object_or_404(Project.objects.select_related('issue_project'), pk=request.GET.get('project'))
+    try:
+        project_id = int(request.GET.get('project'))
+    except (ValueError, TypeError):
+        raise Http404('유효하지 않은 프로젝트 식별자입니다.')
+    project = get_object_or_404(Project.objects.select_related('issue_project'), pk=project_id)
     if getattr(project, 'issue_project', None) and is_project_locked(project.issue_project):
         raise PermissionDenied('잠금보관된 프로젝트의 데이터에는 접근할 수 없습니다.')
     if user.is_superuser or getattr(user, 'work_manager', False):
@@ -75,16 +123,15 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
     """본사 계좌별 잔고 내역 (원장 기반)"""
 
     def get(self, request):
-        # 권한 및 대상 회사 검증
         company = _get_authorized_company(request)
         com_name = company.name.replace('주식회사 ', '(주)')
-        date = request.GET.get('date') or _get_today_str()
-        is_balance = request.GET.get('is_balance', '')
+        date_obj, date, err_resp = _parse_date_param(request, 'date')
+        if err_resp:
+            return err_resp
+        is_balance = _is_truthy(request.GET.get('is_balance'))
 
-        # 워크북 생성
         output, workbook, worksheet = self.create_workbook('본사_계좌별_자금현황')
 
-        # 포맷 생성
         title_format = self.create_title_format(workbook)
         h_format = self.create_header_format(workbook)
         number_format = self.create_number_format(workbook)
@@ -92,18 +139,15 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
         left_format = self.create_left_format(workbook)
         sume_format = self.create_sum_format(workbook)
 
-        # 1. Title
         row_num = 0
         worksheet.set_row(row_num, 50)
-        worksheet.write(row_num, 0, com_name + ' 계좌별 자금현황', title_format)
+        worksheet.write(row_num, 0, _clean_cell(com_name + ' 계좌별 자금현황'), title_format)
         row_num += 1
 
-        # 2. Header
         worksheet.set_row(row_num, 18)
         worksheet.write(row_num, 6, date + ' 현재', workbook.add_format({'align': 'right'}))
         row_num += 1
 
-        # 3. Header
         worksheet.set_column(0, 0, 10)
         worksheet.merge_range(row_num, 0, row_num, 2, '계좌 구분', h_format)
         worksheet.set_column(1, 1, 30)
@@ -117,38 +161,37 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
         worksheet.set_column(6, 6, 20)
         worksheet.write(row_num, 6, '금일잔고', h_format)
 
-        # 4. Contents - CompanyBankTransaction 기반 데이터 조회 (Vue API와 동일한 로직)
-        qs = CompanyBankTransaction.objects.filter(deal_date__lte=date).order_by('bank_account')
-        if company:
-            qs = qs.filter(company_id=company.pk)
+        qs = CompanyBankTransaction.objects.filter(
+            company_id=company.pk,
+            deal_date__lte=date_obj,
+        ).order_by('bank_account')
 
         balance_set = qs.values(
+            bank_id=F('bank_account_id'),
             bank_acc=F('bank_account__alias_name'),
             bank_num=F('bank_account__number')
         ).annotate(
-            # 누적 합계 (Vue API와 동일한 로직)
             inc_sum=Sum(Case(
-                When(sort_id=1, then=F('amount')),  # 1 = 입금
+                When(sort_id=1, then=F('amount')),
                 default=0
             )),
             out_sum=Sum(Case(
-                When(sort_id=2, then=F('amount')),  # 2 = 출금
+                When(sort_id=2, then=F('amount')),
                 default=0
             )),
-            # 당일 합계 (Vue API와 동일한 로직)
             date_inc=Sum(Case(
-                When(sort_id=1, deal_date=date, then=F('amount')),
+                When(sort_id=1, deal_date=date_obj, then=F('amount')),
                 default=0
             )),
             date_out=Sum(Case(
-                When(sort_id=2, deal_date=date, then=F('amount')),
+                When(sort_id=2, deal_date=date_obj, then=F('amount')),
                 default=0
             ))
         ).annotate(
             balance=F('inc_sum') - F('out_sum')
         )
 
-        if is_balance == 'true':
+        if is_balance:
             balance_set = balance_set.exclude(balance=0)
 
         total_inc = 0
@@ -156,7 +199,6 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
         total_inc_sum = 0
         total_out_sum = 0
 
-        # Turn off the warnings:
         worksheet.ignore_errors({'number_stored_as_text': 'B:C'})
 
         balance_list = list(balance_set)
@@ -164,10 +206,10 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
 
         for row, balance in enumerate(balance_list):
             row_num += 1
-            inc_sum = balance['inc_sum'] if balance['inc_sum'] else 0
-            out_sum = balance['out_sum'] if balance['out_sum'] else 0
-            date_inc = balance['date_inc'] if balance['date_inc'] else 0
-            date_out = balance['date_out'] if balance['date_out'] else 0
+            inc_sum = balance['inc_sum'] or 0
+            out_sum = balance['out_sum'] or 0
+            date_inc = balance['date_inc'] or 0
+            date_out = balance['date_out'] or 0
 
             total_inc += date_inc
             total_out += date_out
@@ -180,9 +222,9 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
                 if col == 0 and row == 1:
                     _write_or_merge_range(worksheet, row_num, col, balance_count + 2, col, '보통예금', center_format)
                 if col == 1:
-                    worksheet.write(row_num, col, balance['bank_acc'], left_format)
+                    worksheet.write(row_num, col, _clean_cell(balance['bank_acc']), left_format)
                 if col == 2:
-                    worksheet.write(row_num, col, balance['bank_num'], left_format)
+                    worksheet.write(row_num, col, _clean_cell(balance['bank_num']), left_format)
                 if col == 3:
                     worksheet.write(row_num, col, inc_sum - out_sum - date_inc + date_out, number_format)
                 if col == 4:
@@ -192,7 +234,6 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
                 if col == 6:
                     worksheet.write(row_num, col, inc_sum - out_sum, number_format)
 
-        # 5. Sum row
         row_num += 1
         worksheet.merge_range(row_num, 0, row_num, 2, '현금성 자산 계', sume_format)
         worksheet.write(row_num, 3, total_inc_sum - total_out_sum - total_inc + total_out, sume_format)
@@ -200,9 +241,6 @@ class ExportLedgerBalanceByAcc(ExcelExportMixin):
         worksheet.write(row_num, 5, total_out, sume_format)
         worksheet.write(row_num, 6, total_inc_sum - total_out_sum, sume_format)
 
-        # data end ----------------------------------------------- #
-
-        # Close the workbook before sending the data.
         filename = request.GET.get('filename')
         filename = f'{filename}-{date}' if filename else f'balance-{date}'
         return ExcelExportMixin.create_response(output, workbook, filename)
@@ -212,16 +250,14 @@ class ExportLedgerDateCashbook(ExcelExportMixin):
     """본사 일별 입출금 내역 (원장 기반)"""
 
     def get(self, request):
-        # 권한 및 대상 회사 검증
         company = _get_authorized_company(request)
         com_name = company.name.replace('주식회사 ', '(주)')
-        date = request.GET.get('date') or _get_today_str()
-        is_balance = request.GET.get('is_balance', '')
+        date_obj, date, err_resp = _parse_date_param(request, 'date')
+        if err_resp:
+            return err_resp
 
-        # 워크북 생성
         output, workbook, worksheet = self.create_workbook('당일_입출금내역')
 
-        # 포맷 생성
         title_format = self.create_title_format(workbook)
         h_format = self.create_header_format(workbook)
         number_format = self.create_number_format(workbook)
@@ -229,17 +265,14 @@ class ExportLedgerDateCashbook(ExcelExportMixin):
         left_format = self.create_left_format(workbook)
         sum_format = self.create_sum_format(workbook)
 
-        # 1. Title
         row_num = 0
         worksheet.set_row(row_num, 50)
-        worksheet.write(row_num, 0, com_name + ' 당일 입출금내역 [' + date + ' 기준]', title_format)
+        worksheet.write(row_num, 0, _clean_cell(com_name + ' 당일 입출금내역 [' + date + ' 기준]'), title_format)
         row_num += 1
 
-        # 2. Header
         worksheet.set_row(row_num, 18)
         row_num += 1
 
-        # 3. Header - 10 columns: Bank Transaction (6) + Classification (4)
         worksheet.set_column(0, 0, 12)
         worksheet.write(row_num, 0, '일시', h_format)
         worksheet.set_column(1, 1, 20)
@@ -261,82 +294,64 @@ class ExportLedgerDateCashbook(ExcelExportMixin):
         worksheet.set_column(9, 9, 15)
         worksheet.write(row_num, 9, '증빙', h_format)
 
-        # 4. Contents - CompanyBankTransaction 기반 데이터 조회 (Vue API daily_transactions와 동일한 로직)
-        transactions = CompanyBankTransaction.objects.filter(
+        transactions = list(CompanyBankTransaction.objects.filter(
             company_id=company.pk,
-            deal_date=date
+            deal_date=date_obj
         ).select_related(
             'bank_account', 'sort', 'creator'
-        ).order_by('sort_id', 'created_at')
+        ).order_by('sort_id', 'created_at'))
 
-        # 수동으로 prefetch 하기 (Vue API와 동일)
         transaction_ids = [t.transaction_id for t in transactions]
         entries_map = defaultdict(list)
 
         if transaction_ids:
-            # 관련된 모든 회계 분개를 한 번의 쿼리로 가져오기
             accounting_entries = CompanyAccountingEntry.objects.filter(
-                transaction_id__in=transaction_ids
+                company_id=company.pk,
+                transaction_id__in=transaction_ids,
             ).select_related('account')
 
-            # transaction_id를 키로 하는 딕셔너리 생성
             for entry in accounting_entries:
                 entries_map[entry.transaction_id].append(entry)
 
         inc_sum = 0
         out_sum = 0
 
-        # Process each transaction (Vue API와 동일한 로직)
         for trans in transactions:
             entries = entries_map.get(trans.transaction_id, [])
 
-            # 합계 계산
-            if trans.sort_id == 1:  # 입금
+            if trans.sort_id == 1:
                 inc_sum += trans.amount or 0
-            elif trans.sort_id == 2:  # 출금
+            elif trans.sort_id == 2:
                 out_sum += trans.amount or 0
 
-            if not entries:  # 거래는 있으나 분개가 없는 경우
+            bank_alias = _clean_cell(trans.bank_account.alias_name if trans.bank_account else '')
+            note_val = _clean_cell(trans.note)
+            content_val = _clean_cell(trans.content)
+            deal_str = trans.deal_date.strftime('%Y-%m-%d')
+
+            if not entries:
                 row_num += 1
-                worksheet.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), center_format)
-                worksheet.write(row_num, 1, trans.note or '', left_format)
-                worksheet.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', left_format)
-                worksheet.write(row_num, 3, trans.content or '', left_format)
+                worksheet.write(row_num, 0, deal_str, center_format)
+                worksheet.write(row_num, 1, note_val, left_format)
+                worksheet.write(row_num, 2, bank_alias, left_format)
+                worksheet.write(row_num, 3, content_val, left_format)
                 worksheet.write(row_num, 4, trans.amount if trans.sort_id == 1 else 0, number_format)
                 worksheet.write(row_num, 5, trans.amount if trans.sort_id == 2 else 0, number_format)
                 worksheet.write(row_num, 6, '', left_format)
                 worksheet.write(row_num, 7, '', left_format)
                 worksheet.write(row_num, 8, '', number_format)
                 worksheet.write(row_num, 9, '', center_format)
-            elif len(entries) == 1:  # 단일 분개
-                entry = entries[0]
-                row_num += 1
-                # Bank transaction columns
-                worksheet.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), center_format)
-                worksheet.write(row_num, 1, trans.note or '', left_format)
-                worksheet.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', left_format)
-                worksheet.write(row_num, 3, trans.content or '', left_format)
-                worksheet.write(row_num, 4, trans.amount if trans.sort_id == 1 else 0, number_format)
-                worksheet.write(row_num, 5, trans.amount if trans.sort_id == 2 else 0, number_format)
-                # Classification columns
-                worksheet.write(row_num, 6, entry.account.name if entry.account else '', left_format)
-                worksheet.write(row_num, 7, entry.trader or '', left_format)
-                worksheet.write(row_num, 8, entry.amount or 0, number_format)
-                worksheet.write(row_num, 9, entry.get_evidence_type_display() or '', center_format)
-            else:  # 복수 분개
+            else:
                 for i, acc_entry in enumerate(entries):
                     row_num += 1
                     if i == 0:
-                        # Bank transaction columns - only on the first row
-                        worksheet.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), center_format)
-                        worksheet.write(row_num, 1, trans.note or '', left_format)
-                        worksheet.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '',
-                                        left_format)
-                        worksheet.write(row_num, 3, trans.content or '', left_format)
+                        worksheet.write(row_num, 0, deal_str, center_format)
+                        worksheet.write(row_num, 1, note_val, left_format)
+                        worksheet.write(row_num, 2, bank_alias, left_format)
+                        worksheet.write(row_num, 3, content_val, left_format)
                         worksheet.write(row_num, 4, trans.amount if trans.sort_id == 1 else 0, number_format)
                         worksheet.write(row_num, 5, trans.amount if trans.sort_id == 2 else 0, number_format)
                     else:
-                        # Empty bank transaction columns for subsequent rows
                         worksheet.write(row_num, 0, '', center_format)
                         worksheet.write(row_num, 1, '', left_format)
                         worksheet.write(row_num, 2, '', left_format)
@@ -344,13 +359,11 @@ class ExportLedgerDateCashbook(ExcelExportMixin):
                         worksheet.write(row_num, 4, '', number_format)
                         worksheet.write(row_num, 5, '', number_format)
 
-                    # Classification columns are always written
-                    worksheet.write(row_num, 6, acc_entry.account.name if acc_entry.account else '', left_format)
-                    worksheet.write(row_num, 7, acc_entry.trader or '', left_format)
+                    worksheet.write(row_num, 6, _clean_cell(acc_entry.account.name if acc_entry.account else ''), left_format)
+                    worksheet.write(row_num, 7, _clean_cell(acc_entry.trader), left_format)
                     worksheet.write(row_num, 8, acc_entry.amount or 0, number_format)
-                    worksheet.write(row_num, 9, acc_entry.get_evidence_type_display() or '', center_format)
+                    worksheet.write(row_num, 9, _clean_cell(acc_entry.get_evidence_type_display()), center_format)
 
-        # 5. Sum row
         row_num += 1
         worksheet.merge_range(row_num, 0, row_num, 3, '합계', sum_format)
         worksheet.write(row_num, 4, inc_sum, sum_format)
@@ -360,152 +373,132 @@ class ExportLedgerDateCashbook(ExcelExportMixin):
         worksheet.write(row_num, 8, '', sum_format)
         worksheet.write(row_num, 9, '', sum_format)
 
-        # data end ----------------------------------------------- #
-
-        # Close the workbook before sending the data.
         filename = request.GET.get('filename')
         filename = f'{filename}-{date}' if filename else f'date-transactions-{date}'
         return ExcelExportMixin.create_response(output, workbook, filename)
 
 
+def _create_streaming_tx_styles(workbook):
+    """xlsxwriter constant_memory 모드용 최소 스타일 사전 생성 (루프 내 format 생성 금지)"""
+    return {
+        'title': workbook.add_format({'bold': True, 'font_size': 15, 'valign': 'vcenter'}),
+        'header': workbook.add_format({
+            'bold': True, 'border': 1, 'bg_color': '#C0C0C0',
+            'align': 'center', 'valign': 'vcenter',
+        }),
+        'date': workbook.add_format({'border': 1, 'align': 'center', 'valign': 'vcenter'}),
+        'default': workbook.add_format({'border': 1, 'valign': 'vcenter'}),
+        'amount': workbook.add_format({'border': 1, 'valign': 'vcenter', 'num_format': '#,##0'}),
+    }
+
+
 def export_com_transaction_xls(request):
-    """본사 입출금 내역 (공용 서비스 함수 사용)"""
+    """본사 입출금 내역 (xlsxwriter constant_memory 스트리밍 .xlsx 변환)"""
     company = _get_authorized_company(request)
     com_name = company.name.replace('주식회사 ', '(주)')
 
-    raw_filename = request.GET.get('filename')
-    clean_name = re.sub(r'["\r\n]', '', str(raw_filename)).strip() if raw_filename else f'cashbook-{_get_today_str()}'
-    if clean_name.lower().endswith('.xls'):
-        clean_name = clean_name[:-4]
-
-    encoded_filename = quote(f'{clean_name}.xls')
-    ascii_name = clean_name.encode('ascii', 'ignore').decode('ascii').strip() or 'download'
-
-    response = HttpResponse(content_type='application/vnd.ms-excel')
-    response['Content-Disposition'] = (
-        f'attachment; filename="{ascii_name}.xls"; filename*=UTF-8\'\'{encoded_filename}'
-    )
-
-    wb = xlwt.Workbook(encoding='utf-8')
-    ws = wb.add_sheet('본사_입출금_내역')
-
-    # --- 데이터 조회 로직 (공용 서비스 함수 직접 호출 + 회사 스코프 고정) ---
     base_qs = CompanyBankTransaction.objects.filter(company_id=company.pk)
-    obj_list = get_company_transactions(request.GET, base_qs=base_qs)
-    obj_list = list(obj_list.order_by('deal_date', 'created_at'))
-    # -----------------------------------------
+    obj_list = list(get_company_transactions(request.GET, base_qs=base_qs).order_by('deal_date', 'created_at'))
 
-    # --- N+1 문제 해결을 위한 수동 Prefetch ---
-    transaction_ids = [t.transaction_id for t in obj_list]
+    entries_map = defaultdict(list)
+    transaction_ids = [t.transaction_id for t in obj_list if t.transaction_id]
     if transaction_ids:
         accounting_entries = CompanyAccountingEntry.objects.filter(
-            transaction_id__in=transaction_ids
+            company_id=company.pk,
+            transaction_id__in=transaction_ids,
         ).select_related('account')
-
-        entries_map = defaultdict(list)
         for entry in accounting_entries:
             entries_map[entry.transaction_id].append(entry)
 
-        for transaction in obj_list:
-            transaction.prefetched_entries = entries_map.get(transaction.transaction_id, [])
-    # ------------------------------------
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as tf:
+            tmp_path = tf.name
 
-    # Sheet Title, first row
-    row_num = 0
+        wb = xlsxwriter.Workbook(
+            tmp_path,
+            {
+                'constant_memory': True,
+                'strings_to_formulas': False,
+                'strings_to_urls': False,
+            },
+        )
+        ws = wb.add_worksheet('본사_입출금_내역')
+        styles = _create_streaming_tx_styles(wb)
 
-    style = xlwt.XFStyle()
-    style.font.bold = True
-    style.font.height = 300
-    style.alignment.vert = style.alignment.VERT_CENTER
+        col_widths = [14, 18, 24, 28, 16, 16, 24, 20, 16, 16]
+        for col_idx, width in enumerate(col_widths):
+            ws.set_column(col_idx, col_idx, width)
 
-    ws.write(row_num, 0, com_name + ' 입출금 내역', style)
-    ws.row(0).height_mismatch = True
-    ws.row(0).height = 38 * 20
+        ws.set_row(0, 32)
+        ws.write_string(0, 0, _clean_cell(com_name + ' 입출금 내역'), styles['title'])
 
-    # Column definitions
-    columns = [
-        '일시', '메모', '계좌', '적요', '입금액', '출금액',
-        '계정', '거래처', '분류금액', '증빙'
-    ]
+        columns = ['일시', '메모', '계좌', '적요', '입금액', '출금액', '계정', '거래처', '분류금액', '증빙']
+        for col_num, col_name in enumerate(columns):
+            ws.write_string(1, col_num, col_name, styles['header'])
 
-    # Column width settings
-    ws.col(0).width = 110 * 30
-    ws.col(1).width = 100 * 30
-    ws.col(2).width = 170 * 30
-    ws.col(3).width = 180 * 30
-    ws.col(4).width = 110 * 30
-    ws.col(5).width = 110 * 30
-    ws.col(6).width = 160 * 30
-    ws.col(7).width = 120 * 30
-    ws.col(8).width = 110 * 30
-    ws.col(9).width = 100 * 30
+        row_num = 1
+        f_date = styles['date']
+        f_def = styles['default']
+        f_amt = styles['amount']
 
-    # Sheet header, second row
-    row_num = 1
+        for trans in obj_list:
+            entries = entries_map.get(trans.transaction_id, ())
+            deal_str = trans.deal_date.strftime('%Y-%m-%d')
+            note_val = _clean_cell(trans.note)
+            bank_alias = _clean_cell(trans.bank_account.alias_name if trans.bank_account else '')
+            content_val = _clean_cell(trans.content)
+            in_amt = trans.amount if trans.sort_id == 1 else 0
+            out_amt = trans.amount if trans.sort_id == 2 else 0
 
-    header_style = xlwt.XFStyle()
-    header_style.font.bold = True
-    header_style.borders.left = 1
-    header_style.borders.right = 1
-    header_style.borders.top = 1
-    header_style.borders.bottom = 1
-    header_style.pattern.pattern = xlwt.Pattern.SOLID_PATTERN
-    header_style.pattern.pattern_fore_colour = xlwt.Style.colour_map['silver_ega']
-    header_style.alignment.vert = header_style.alignment.VERT_CENTER
-    header_style.alignment.horz = header_style.alignment.HORZ_CENTER
-
-    for col_num, col_name in enumerate(columns):
-        ws.write(row_num, col_num, col_name, header_style)
-
-    # Sheet body, remaining rows
-    styles = XlwtStyleMixin.create_xlwt_styles()
-
-    for trans in obj_list:
-        entries = getattr(trans, 'prefetched_entries', [])
-        if not entries:  # 거래는 있으나 분개가 없는 경우
-            row_num += 1
-            ws.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), styles['date'])
-            ws.write(row_num, 1, trans.note or '', styles['default'])
-            ws.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', styles['default'])
-            ws.write(row_num, 3, trans.content or '', styles['default'])
-            ws.write(row_num, 4, trans.amount if trans.sort.pk == 1 else 0, styles['amount'])
-            ws.write(row_num, 5, trans.amount if trans.sort.pk == 2 else 0, styles['amount'])
-            for i in range(6, 10):
-                ws.write(row_num, i, '', styles['default'])
-        elif len(entries) == 1:
-            entry = entries[0]
-            row_num += 1
-            # Bank transaction columns
-            ws.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), styles['date'])
-            ws.write(row_num, 1, trans.note or '', styles['default'])
-            ws.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', styles['default'])
-            ws.write(row_num, 3, trans.content or '', styles['default'])
-            ws.write(row_num, 4, trans.amount if trans.sort.pk == 1 else 0, styles['amount'])
-            ws.write(row_num, 5, trans.amount if trans.sort.pk == 2 else 0, styles['amount'])
-            # Classification columns
-            ws.write(row_num, 6, entry.account.name if entry.account else '', styles['default'])
-            ws.write(row_num, 7, entry.trader or '', styles['default'])
-            ws.write(row_num, 8, entry.amount or 0, styles['amount'])
-            ws.write(row_num, 9, entry.get_evidence_type_display() or '', styles['default'])
-        else:
-            for i, acc_entry in enumerate(entries):
+            if not entries:
                 row_num += 1
-                if i == 0:
-                    # Bank transaction columns - only on the first row
-                    ws.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), styles['date'])
-                    ws.write(row_num, 1, trans.note or '', styles['default'])
-                    ws.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', styles['default'])
-                    ws.write(row_num, 3, trans.content or '', styles['default'])
-                    ws.write(row_num, 4, trans.amount if trans.sort.pk == 1 else 0, styles['amount'])
-                    ws.write(row_num, 5, trans.amount if trans.sort.pk == 2 else 0, styles['amount'])
+                ws.write_string(row_num, 0, deal_str, f_date)
+                ws.write_string(row_num, 1, note_val, f_def)
+                ws.write_string(row_num, 2, bank_alias, f_def)
+                ws.write_string(row_num, 3, content_val, f_def)
+                ws.write_number(row_num, 4, in_amt, f_amt)
+                ws.write_number(row_num, 5, out_amt, f_amt)
+                for col_i in range(6, 10):
+                    ws.write_blank(row_num, col_i, None, f_def)
+            else:
+                for i, acc_entry in enumerate(entries):
+                    row_num += 1
+                    if i == 0:
+                        ws.write_string(row_num, 0, deal_str, f_date)
+                        ws.write_string(row_num, 1, note_val, f_def)
+                        ws.write_string(row_num, 2, bank_alias, f_def)
+                        ws.write_string(row_num, 3, content_val, f_def)
+                        ws.write_number(row_num, 4, in_amt, f_amt)
+                        ws.write_number(row_num, 5, out_amt, f_amt)
+                    else:
+                        for col_i in range(6):
+                            ws.write_blank(row_num, col_i, None, f_def)
 
-                # Classification columns are always written
-                ws.write(row_num, 6, acc_entry.account.name if acc_entry.account else '', styles['default'])
-                ws.write(row_num, 7, acc_entry.trader or '', styles['default'])
-                ws.write(row_num, 8, acc_entry.amount or 0, styles['amount'])
-                ws.write(row_num, 9, acc_entry.get_evidence_type_display() or '', styles['default'])
+                    ws.write_string(row_num, 6, _clean_cell(acc_entry.account.name if acc_entry.account else ''), f_def)
+                    ws.write_string(row_num, 7, _clean_cell(acc_entry.trader), f_def)
+                    ws.write_number(row_num, 8, acc_entry.amount or 0, f_amt)
+                    ws.write_string(row_num, 9, _clean_cell(acc_entry.get_evidence_type_display()), f_def)
 
-    wb.save(response)
+        wb.close()
+        with open(tmp_path, 'rb') as fp:
+            data = fp.read()
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    response = HttpResponse(
+        data,
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    response['Content-Disposition'] = ExcelExportMixin.build_content_disposition(
+        request.GET.get('filename'),
+        default=f'cashbook-{_get_today_str()}',
+        ext='.xlsx',
+    )
     return response
 
 
@@ -513,34 +506,30 @@ class ExportProjectLedgerBalance(ExcelExportMixin):
     """프로젝트 계좌별 잔고 내역"""
 
     def get(self, request):
-        # 데이터 및 권한 조회
         project = _get_authorized_project(request)
-        date = request.GET.get('date') or _get_today_str()
+        date_obj, date, err_resp = _parse_date_param(request, 'date')
+        if err_resp:
+            return err_resp
         directpay = request.GET.get('bank_account__directpay', '0')
-        is_balance = request.GET.get('is_balance', '')
+        is_balance = _is_truthy(request.GET.get('is_balance'))
 
-        # 워크북 생성
         output, workbook, worksheet = self.create_workbook('계좌별_자금현황')
 
-        # 포맷 생성
         title_format = self.create_title_format(workbook)
         h_format = self.create_header_format(workbook)
         number_format = self.create_number_format(workbook)
         center_format = self.create_center_format(workbook)
         left_format = self.create_left_format(workbook)
 
-        # 1. 제목
         row_num = 0
         worksheet.set_row(row_num, 50)
-        worksheet.write(row_num, 0, f'{project} 계좌별 자금현황', title_format)
+        worksheet.write(row_num, 0, _clean_cell(f'{project} 계좌별 자금현황'), title_format)
         row_num += 1
 
-        # 2. 날짜
         worksheet.set_row(row_num, 18)
         worksheet.write(row_num, 6, f'{date} 현재', workbook.add_format({'align': 'right'}))
         row_num += 1
 
-        # 3. 헤더
         worksheet.set_column(0, 0, 10)
         worksheet.merge_range(row_num, 0, row_num, 2, '계좌 구분', h_format)
         worksheet.set_column(1, 1, 30)
@@ -555,11 +544,9 @@ class ExportProjectLedgerBalance(ExcelExportMixin):
         worksheet.write(row_num, 6, '금일잔고', h_format)
         row_num += 1
 
-        # 4. 데이터 조회
-        balance_set = self._get_balance_data(project.pk, date, directpay, is_balance)
+        balance_set = self._get_balance_data(project.pk, date_obj, directpay, is_balance)
         worksheet.ignore_errors({'number_stored_as_text': 'B:C'})
 
-        # 5. 데이터 작성
         totals = {'inc': 0, 'out': 0, 'inc_sum': 0, 'out_sum': 0}
         balance_list = list(balance_set)
 
@@ -574,21 +561,19 @@ class ExportProjectLedgerBalance(ExcelExportMixin):
             totals['inc_sum'] += inc_sum
             totals['out_sum'] += out_sum
 
-            # 첫 행에만 '보통예금' 병합
             if row_idx == 0:
                 _write_or_merge_range(
                     worksheet, row_num, 0, row_num + len(balance_list) - 1, 0, '보통예금', center_format
                 )
 
-            worksheet.write(row_num, 1, balance['bank_acc'], left_format)
-            worksheet.write(row_num, 2, balance['bank_num'], left_format)
+            worksheet.write(row_num, 1, _clean_cell(balance['bank_acc']), left_format)
+            worksheet.write(row_num, 2, _clean_cell(balance['bank_num']), left_format)
             worksheet.write(row_num, 3, inc_sum - out_sum - date_inc + date_out, number_format)
             worksheet.write(row_num, 4, date_inc, number_format)
             worksheet.write(row_num, 5, date_out, number_format)
             worksheet.write(row_num, 6, inc_sum - out_sum, number_format)
             row_num += 1
 
-        # 6. 합계 행
         worksheet.merge_range(row_num, 0, row_num, 2, '현금성 자산 계', center_format)
         worksheet.write(row_num, 3, totals['inc_sum'] - totals['out_sum'] - totals['inc'] + totals['out'],
                         number_format)
@@ -596,32 +581,32 @@ class ExportProjectLedgerBalance(ExcelExportMixin):
         worksheet.write(row_num, 5, totals['out'], number_format)
         worksheet.write(row_num, 6, totals['inc_sum'] - totals['out_sum'], number_format)
 
-        # 응답 생성
         filename = request.GET.get('filename') or 'project-balance'
         filename = f'{filename}-{date}'
         return self.create_response(output, workbook, filename)
 
     @staticmethod
-    def _get_balance_data(project, date, directpay='0', is_balance=''):
+    def _get_balance_data(project, date_obj, directpay='0', is_balance=False):
         """잔고 데이터 조회"""
-        is_directpay = directpay == 'i'
+        is_directpay = str(directpay).lower() in ('i', 'true', '1')
 
         qs = ProjectBankTransaction.objects.filter(
-            project=project,
-            deal_date__lte=date
+            project_id=project,
+            deal_date__lte=date_obj,
         ).order_by('bank_account')
 
         if not is_directpay:
             qs = qs.filter(bank_account__directpay=False)
 
-        result = qs.annotate(
+        result = qs.values(
+            bank_id=F('bank_account_id'),
             bank_acc=F('bank_account__alias_name'),
-            bank_num=F('bank_account__number')
-        ).values('bank_acc', 'bank_num').annotate(
+            bank_num=F('bank_account__number'),
+        ).annotate(
             inc_sum=Sum(Case(When(sort_id=1, then=F('amount')), default=0)),
             out_sum=Sum(Case(When(sort_id=2, then=F('amount')), default=0)),
-            date_inc=Sum(Case(When(sort_id=1, deal_date=date, then=F('amount')), default=0)),
-            date_out=Sum(Case(When(sort_id=2, deal_date=date, then=F('amount')), default=0)),
+            date_inc=Sum(Case(When(sort_id=1, deal_date=date_obj, then=F('amount')), default=0)),
+            date_out=Sum(Case(When(sort_id=2, deal_date=date_obj, then=F('amount')), default=0)),
             balance=Sum(Case(
                 When(sort_id=1, then=F('amount')),
                 When(sort_id=2, then=F('amount') * -1),
@@ -629,8 +614,10 @@ class ExportProjectLedgerBalance(ExcelExportMixin):
             ))
         )
 
+        if isinstance(is_balance, str):
+            is_balance = _is_truthy(is_balance)
         if is_balance:
-            result = result.filter(balance__gt=0)
+            result = result.exclude(balance=0)
 
         return result
 
@@ -639,32 +626,28 @@ class ExportProjectLedgerDateCashbook(ExcelExportMixin):
     """프로젝트 일별 입출금 내역"""
 
     def get(self, request):
-        # 권한 및 대상 프로젝트 검증
         project = _get_authorized_project(request)
-        date = request.GET.get('date') or _get_today_str()
+        date_obj, date, err_resp = _parse_date_param(request, 'date')
+        if err_resp:
+            return err_resp
 
-        # 워크북 생성
         output, workbook, worksheet = self.create_workbook('당일_입출금내역')
 
-        # 포맷 생성
         title_format = self.create_title_format(workbook)
         h_format = self.create_header_format(workbook)
         number_format = self.create_number_format(workbook)
         center_format = self.create_center_format(workbook)
         left_format = self.create_left_format(workbook)
+        sum_format = self.create_sum_format(workbook)
 
-        # 1. Title
         row_num = 0
         worksheet.set_row(row_num, 50)
-        worksheet.write(row_num, 0, str(project) + ' 당일 입출금내역 [' + date + ' 기준]', title_format)
+        worksheet.write(row_num, 0, _clean_cell(str(project) + ' 당일 입출금내역 [' + date + ' 기준]'), title_format)
         row_num += 1
 
-        # 2. Date
         worksheet.set_row(row_num, 18)
-        # worksheet.write(row_num, 6, date + ' 현재', workbook.add_format({'align': 'right'}))
         row_num += 1
 
-        # 3. Header - 열 구조 변경: 은행거래 내역(6열) + 분류 내역(4열)
         worksheet.set_column(0, 0, 12)
         worksheet.write(row_num, 0, '일시', h_format)
         worksheet.set_column(1, 1, 20)
@@ -686,82 +669,64 @@ class ExportProjectLedgerDateCashbook(ExcelExportMixin):
         worksheet.set_column(9, 9, 15)
         worksheet.write(row_num, 9, '증빙', h_format)
 
-        # 4. Contents - ProjectBankTransaction 기반으로 변경 (회사 클래스와 동일한 패턴)
-        transactions = ProjectBankTransaction.objects.filter(
+        transactions = list(ProjectBankTransaction.objects.filter(
             project_id=project.pk,
-            deal_date=date
+            deal_date=date_obj
         ).select_related(
             'bank_account', 'sort', 'creator'
-        ).order_by('sort_id', 'created_at')
+        ).order_by('sort_id', 'created_at'))
 
-        # 수동으로 prefetch 하기 (회사 클래스와 동일)
         transaction_ids = [t.transaction_id for t in transactions]
         entries_map = defaultdict(list)
 
         if transaction_ids:
-            # 관련된 모든 회계 분개를 한 번의 쿼리로 가져오기
             accounting_entries = ProjectAccountingEntry.objects.filter(
+                project_id=project.pk,
                 transaction_id__in=transaction_ids
             ).select_related('account')
 
-            # transaction_id를 키로 하는 딕셔너리 생성
             for entry in accounting_entries:
                 entries_map[entry.transaction_id].append(entry)
 
         inc_sum = 0
         out_sum = 0
 
-        # Process each transaction (회사 클래스와 동일한 로직)
         for trans in transactions:
             entries = entries_map.get(trans.transaction_id, [])
 
-            # 합계 계산
-            if trans.sort_id == 1:  # 입금
+            if trans.sort_id == 1:
                 inc_sum += trans.amount or 0
-            elif trans.sort_id == 2:  # 출금
+            elif trans.sort_id == 2:
                 out_sum += trans.amount or 0
 
-            if not entries:  # 거래는 있으나 분개가 없는 경우
+            bank_alias = _clean_cell(trans.bank_account.alias_name if trans.bank_account else '')
+            note_val = _clean_cell(trans.note)
+            content_val = _clean_cell(trans.content)
+            deal_str = trans.deal_date.strftime('%Y-%m-%d')
+
+            if not entries:
                 row_num += 1
-                worksheet.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), center_format)
-                worksheet.write(row_num, 1, trans.note or '', left_format)
-                worksheet.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', left_format)
-                worksheet.write(row_num, 3, trans.content or '', left_format)
+                worksheet.write(row_num, 0, deal_str, center_format)
+                worksheet.write(row_num, 1, note_val, left_format)
+                worksheet.write(row_num, 2, bank_alias, left_format)
+                worksheet.write(row_num, 3, content_val, left_format)
                 worksheet.write(row_num, 4, trans.amount if trans.sort_id == 1 else 0, number_format)
                 worksheet.write(row_num, 5, trans.amount if trans.sort_id == 2 else 0, number_format)
-                worksheet.write(row_num, 6, '', left_format)  # 계정 (empty)
-                worksheet.write(row_num, 7, '', left_format)  # 거래처 (empty)
-                worksheet.write(row_num, 8, '', number_format)  # 분류금액 (empty)
-                worksheet.write(row_num, 9, '', center_format)  # 증빙 (empty)
-            elif len(entries) == 1:  # 단일 분개
-                entry = entries[0]
-                row_num += 1
-                # Bank transaction columns
-                worksheet.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), center_format)
-                worksheet.write(row_num, 1, trans.note or '', left_format)
-                worksheet.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', left_format)
-                worksheet.write(row_num, 3, trans.content or '', left_format)
-                worksheet.write(row_num, 4, trans.amount if trans.sort_id == 1 else 0, number_format)
-                worksheet.write(row_num, 5, trans.amount if trans.sort_id == 2 else 0, number_format)
-                # Classification columns
-                worksheet.write(row_num, 6, entry.account.name if entry.account else '', left_format)
-                worksheet.write(row_num, 7, entry.trader or '', left_format)
-                worksheet.write(row_num, 8, entry.amount or 0, number_format)
-                worksheet.write(row_num, 9, entry.get_evidence_type_display() or '', center_format)
-            else:  # 복수 분개
+                worksheet.write(row_num, 6, '', left_format)
+                worksheet.write(row_num, 7, '', left_format)
+                worksheet.write(row_num, 8, '', number_format)
+                worksheet.write(row_num, 9, '', center_format)
+            else:
                 for i, acc_entry in enumerate(entries):
                     row_num += 1
                     if i == 0:
-                        # Bank transaction columns - only on the first row
-                        worksheet.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), center_format)
-                        worksheet.write(row_num, 1, trans.note or '', left_format)
-                        worksheet.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '',
-                                        left_format)
-                        worksheet.write(row_num, 3, trans.content or '', left_format)
+                        worksheet.write(row_num, 0, deal_str, center_format)
+                        worksheet.write(row_num, 1, note_val, left_format)
+                        worksheet.write(row_num, 2, bank_alias, left_format)
+                        worksheet.write(row_num, 3, content_val, left_format)
                         worksheet.write(row_num, 4, trans.amount if trans.sort_id == 1 else 0, number_format)
                         worksheet.write(row_num, 5, trans.amount if trans.sort_id == 2 else 0, number_format)
                     else:
-                        # Empty bank transaction columns for subsequent rows
                         worksheet.write(row_num, 0, '', center_format)
                         worksheet.write(row_num, 1, '', left_format)
                         worksheet.write(row_num, 2, '', left_format)
@@ -769,26 +734,20 @@ class ExportProjectLedgerDateCashbook(ExcelExportMixin):
                         worksheet.write(row_num, 4, '', number_format)
                         worksheet.write(row_num, 5, '', number_format)
 
-                    # Classification columns are always written
-                    worksheet.write(row_num, 6, acc_entry.account.name if acc_entry.account else '', left_format)
-                    worksheet.write(row_num, 7, acc_entry.trader or '', left_format)
+                    worksheet.write(row_num, 6, _clean_cell(acc_entry.account.name if acc_entry.account else ''), left_format)
+                    worksheet.write(row_num, 7, _clean_cell(acc_entry.trader), left_format)
                     worksheet.write(row_num, 8, acc_entry.amount or 0, number_format)
-                    worksheet.write(row_num, 9, acc_entry.get_evidence_type_display() or '', center_format)
+                    worksheet.write(row_num, 9, _clean_cell(acc_entry.get_evidence_type_display()), center_format)
 
-        # 5. Sum row
         row_num += 1
-        h_format.set_num_format(41)
-        worksheet.merge_range(row_num, 0, row_num, 3, '합계', h_format)
-        worksheet.write(row_num, 4, inc_sum, h_format)
-        worksheet.write(row_num, 5, out_sum, h_format)
-        worksheet.write(row_num, 6, '', h_format)
-        worksheet.write(row_num, 7, '', h_format)
-        worksheet.write(row_num, 8, '', h_format)
-        worksheet.write(row_num, 9, '', h_format)
+        worksheet.merge_range(row_num, 0, row_num, 3, '합계', sum_format)
+        worksheet.write(row_num, 4, inc_sum, sum_format)
+        worksheet.write(row_num, 5, out_sum, sum_format)
+        worksheet.write(row_num, 6, '', sum_format)
+        worksheet.write(row_num, 7, '', sum_format)
+        worksheet.write(row_num, 8, '', sum_format)
+        worksheet.write(row_num, 9, '', sum_format)
 
-        # data end ----------------------------------------------- #
-
-        # Close the workbook before sending the data.
         filename = request.GET.get('filename')
         filename = f'{filename}-{date}' if filename else f'project-date-cashbook-{date}'
         return ExcelExportMixin.create_response(output, workbook, filename)
@@ -798,34 +757,30 @@ class ExportLedgerBudgetExecutionStatus(ExcelExportMixin):
     """프로젝트 예산 대비 현황 (ledger 기반)"""
 
     def get(self, request):
-        # 권한 및 대상 프로젝트 검증
         project = _get_authorized_project(request)
-        date = request.GET.get('date') or _get_today_str()
+        date_obj, date, err_resp = _parse_date_param(request, 'date')
+        if err_resp:
+            return err_resp
         revised = request.GET.get('revised')
         is_revised = int(revised) if revised in ('0', '1') else 0
 
-        # 워크북 생성
         output, workbook, worksheet = self.create_workbook('예산집행_현황')
 
-        # 포맷 생성
         title_format = self.create_title_format(workbook)
         h_format = self.create_header_format(workbook)
         number_format = self.create_number_format(workbook)
         center_format = self.create_center_format(workbook)
         left_format = self.create_left_format(workbook)
 
-        # 1. Title
         row_num = 0
         worksheet.set_row(row_num, 50)
-        worksheet.write(row_num, 0, str(project) + ' 예산집행 현황', title_format)
+        worksheet.write(row_num, 0, _clean_cell(str(project) + ' 예산집행 현황'), title_format)
         row_num += 1
 
-        # 2. Header
         worksheet.set_row(row_num, 18)
         worksheet.write(row_num, 8, date + ' 현재', workbook.add_format({'align': 'right'}))
         row_num += 1
 
-        # 3. Header
         worksheet.set_column(0, 0, 10)
         worksheet.set_column(1, 1, 10)
         worksheet.set_column(2, 2, 12)
@@ -843,7 +798,6 @@ class ExportLedgerBudgetExecutionStatus(ExcelExportMixin):
         worksheet.set_column(8, 8, 20)
         worksheet.write(row_num, 8, '가용 예산 합계', h_format)
 
-        # 4. Contents (ledger 기반: account가 있고, depth=2, is_category_only=False인 예산만)
         budgets = ProjectOutBudget.objects.filter(
             project=project,
             account__isnull=False,
@@ -852,115 +806,75 @@ class ExportLedgerBudgetExecutionStatus(ExcelExportMixin):
             account__is_category_only=False
         ).select_related('account', 'account__parent').order_by('order', 'id')
 
-        budget_sum = budgets.aggregate(Sum('budget'))['budget__sum']
-        revised_budget_sum = budgets.aggregate(
-            revised_budget_sum=Sum(
-                Case(
-                    When(revised_budget__isnull=True, then=F('budget')),
-                    When(revised_budget=0, then=F('budget')),
-                    default=F('revised_budget'),
-                    output_field=PositiveBigIntegerField()
-                )
-            )
-        )['revised_budget_sum']
-
-        calc_budget_sum = revised_budget_sum if is_revised else budget_sum
-
-        budget_month_sum = 0
-        budget_total_sum = 0
-
-        # 중분류별 하위 예산 개수 계산 (ledger 기반: account.parent별 그룹)
-        parent_budget_counts = {}
-        for budget in budgets:
-            parent_pk = budget.account.parent_id if budget.account and budget.account.parent else None
-            if parent_pk:
-                parent_budget_counts[parent_pk] = parent_budget_counts.get(parent_pk, 0) + 1
-
-        # 중분류별 첫 번째 예산 여부 추적
-        parent_first_seen = set()
-
-        # account_opt별 첫 번째 예산 추적
-        opt_first_seen = {}
-
-        # 출금 거래만 조회 (sort_id=2) - Vue API와 동일한 로직 (루프 외부 사전 집계로 N+1 제거)
         all_transaction_ids = ProjectBankTransaction.objects.filter(
             project_id=project.pk,
-            sort_id=2,  # 출금만
-            deal_date__lte=date
+            sort_id=2,
+            deal_date__lte=date_obj
         ).values_list('transaction_id', flat=True)
 
-        month_first = date[:8] + '01'
+        month_first = date_obj.replace(day=1)
         month_transaction_ids = ProjectBankTransaction.objects.filter(
             project_id=project.pk,
-            sort_id=2,  # 출금만
+            sort_id=2,
             deal_date__gte=month_first,
-            deal_date__lte=date
+            deal_date__lte=date_obj
         ).values_list('transaction_id', flat=True)
 
         total_amount_by_account = {
             row['account_id']: (row['total'] or 0)
             for row in ProjectAccountingEntry.objects.filter(
-                transaction_id__in=all_transaction_ids
+                project_id=project.pk,
+                transaction_id__in=all_transaction_ids,
             ).values('account_id').annotate(total=Sum('amount'))
         }
         month_amount_by_account = {
             row['account_id']: (row['total'] or 0)
             for row in ProjectAccountingEntry.objects.filter(
-                transaction_id__in=month_transaction_ids
+                project_id=project.pk,
+                transaction_id__in=month_transaction_ids,
             ).values('account_id').annotate(total=Sum('amount'))
         }
 
         budgets_list = list(budgets)
         budget_count = len(budgets_list)
-        opt_budget_counts = defaultdict(int)
-        for b in budgets_list:
-            p_pk = b.account.parent_id if b.account and b.account.parent else None
-            if b.account_opt:
-                opt_budget_counts[(p_pk, b.account_opt)] += 1
+        parent_runs = _compute_run_lengths(
+            budgets_list,
+            lambda b: b.account.parent_id if b.account and b.account.parent_id else None,
+        )
+        opt_runs = _compute_run_lengths(
+            budgets_list,
+            lambda b: (b.account.parent_id if b.account else None, b.account_opt) if b.account_opt else None,
+        )
 
         for row, budget in enumerate(budgets_list):
             row_num += 1
 
             co_budget_month = month_amount_by_account.get(budget.account_id, 0)
-            budget_month_sum += co_budget_month
-
-            calc_budget = budget.revised_budget or budget.budget if is_revised else budget.budget
+            calc_budget = (budget.revised_budget or budget.budget if is_revised else budget.budget) or 0
             co_budget_total = total_amount_by_account.get(budget.account_id, 0)
-            budget_total_sum += co_budget_total
-
-            # ledger 기반: account.parent_id 사용
-            parent_pk = budget.account.parent_id if budget.account and budget.account.parent else None
 
             for col in range(9):
                 if col == 0 and row == 0:
-                    _write_or_merge_range(worksheet, row_num, col, budget_count + 2, col, '사업비', center_format)
+                    _write_or_merge_range(worksheet, row_num, col, row_num + budget_count - 1, col, '사업비', center_format)
                 if col == 1:
-                    # ledger 기반: account.parent별 병합
-                    if parent_pk and parent_pk not in parent_first_seen:
-                        parent_first_seen.add(parent_pk)
-                        parent_count = parent_budget_counts.get(parent_pk, 1)
-                        parent_name = budget.account.parent.name if budget.account.parent else ''
+                    if row in parent_runs:
+                        parent_name = _clean_cell(budget.account.parent.name if budget.account and budget.account.parent else '')
                         _write_or_merge_range(
-                            worksheet, row_num, col, row_num + parent_count - 1, col, parent_name, center_format
+                            worksheet, row_num, col, row_num + parent_runs[row] - 1, col, parent_name, center_format
                         )
                 if col == 2:
                     if budget.account_opt:
-                        # account_opt별 첫 번째 예산인지 확인
-                        opt_key = (parent_pk, budget.account_opt)
-                        if opt_key not in opt_first_seen:
-                            opt_first_seen[opt_key] = True
-                            opt_count = opt_budget_counts.get(opt_key, 1)
+                        if row in opt_runs:
                             _write_or_merge_range(
-                                worksheet, row_num, col, row_num + opt_count - 1, col, budget.account_opt, left_format
+                                worksheet, row_num, col, row_num + opt_runs[row] - 1, col,
+                                _clean_cell(budget.account_opt), left_format
                             )
                     else:
-                        # ledger 기반: account.name 사용
-                        account_name = budget.account.name if budget.account else ''
+                        account_name = _clean_cell(budget.account.name if budget.account else '')
                         worksheet.merge_range(row_num, col, row_num, col + 1, account_name, left_format)
                 if col == 3:
                     if budget.account_opt:
-                        # ledger 기반: account.name 사용
-                        worksheet.write(row_num, col, budget.account.name if budget.account else '', left_format)
+                        worksheet.write(row_num, col, _clean_cell(budget.account.name if budget.account else ''), left_format)
                 if col == 4:
                     worksheet.write(row_num, col, calc_budget, number_format)
                 if col == 5:
@@ -972,29 +886,22 @@ class ExportLedgerBudgetExecutionStatus(ExcelExportMixin):
                 if col == 8:
                     worksheet.write(row_num, col, calc_budget - co_budget_total, number_format)
 
-        # 5. Sum row - Excel SUM 공식 사용 (실제 셀 값 합계)
         row_num += 1
         sum_format = self.create_sum_format(workbook)
-
-        # 데이터 시작 행: 4 (헤더가 3행)
-        data_start_row = 4
-        data_end_row = row_num  # 현재 row_num은 마지막 데이터 행 + 1이므로, 마지막 데이터 행은 row_num
-
         worksheet.merge_range(row_num, 0, row_num, 3, '합 계', sum_format)
-        # Column E (4): 예산
-        worksheet.write_formula(row_num, 4, f'=SUM(E{data_start_row}:E{data_end_row})', sum_format)
-        # Column F (5): 전월 인출 금액 누계
-        worksheet.write_formula(row_num, 5, f'=SUM(F{data_start_row}:F{data_end_row})', sum_format)
-        # Column G (6): 당월 인출 금액
-        worksheet.write_formula(row_num, 6, f'=SUM(G{data_start_row}:G{data_end_row})', sum_format)
-        # Column H (7): 인출 금액 합계
-        worksheet.write_formula(row_num, 7, f'=SUM(H{data_start_row}:H{data_end_row})', sum_format)
-        # Column I (8): 가용 예산 합계
-        worksheet.write_formula(row_num, 8, f'=SUM(I{data_start_row}:I{data_end_row})', sum_format)
 
-        # data end ----------------------------------------------- #
+        if budget_count > 0:
+            data_start_row = 4
+            data_end_row = row_num
+            worksheet.write_formula(row_num, 4, f'=SUM(E{data_start_row}:E{data_end_row})', sum_format)
+            worksheet.write_formula(row_num, 5, f'=SUM(F{data_start_row}:F{data_end_row})', sum_format)
+            worksheet.write_formula(row_num, 6, f'=SUM(G{data_start_row}:G{data_end_row})', sum_format)
+            worksheet.write_formula(row_num, 7, f'=SUM(H{data_start_row}:H{data_end_row})', sum_format)
+            worksheet.write_formula(row_num, 8, f'=SUM(I{data_start_row}:I{data_end_row})', sum_format)
+        else:
+            for col_i in range(4, 9):
+                worksheet.write(row_num, col_i, 0, sum_format)
 
-        # Close the workbook before sending the data.
         filename = request.GET.get('filename')
         filename = f'{filename}-{date}' if filename else f'budget_status-{date}'
         return ExcelExportMixin.create_response(output, workbook, filename)
@@ -1013,16 +920,15 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
     """프로젝트 자금집행 내역 반영 캐시 플로우 폼"""
 
     def get(self, request):
-        # 권한 및 대상 프로젝트 검증
         project = _get_authorized_project(request)
-        date = request.GET.get('date') or _get_today_str()
+        date_obj, date, err_resp = _parse_date_param(request, 'date')
+        if err_resp:
+            return err_resp
         revised = request.GET.get('revised')
         is_revised = int(revised) if revised in ('0', '1') else 0
 
-        # 워크북 생성
         output, workbook, worksheet = self.create_workbook('캐시_플로우_폼')
 
-        # 포맷 생성
         title_format = self.create_title_format(workbook)
         h_format = self.create_header_format(workbook)
         number_format = self.create_number_format(workbook)
@@ -1030,29 +936,20 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
         left_format = self.create_left_format(workbook)
         sum_format = self.create_sum_format(workbook)
 
-        # 프로젝트 일정 가져오기 (필수 필드)
         monthly_aggr_start = project.monthly_aggr_start_date
         construction_start = project.construction_start_date
         construction_months = project.construction_period_months
-        buffer_months = 5  # 상수
+        buffer_months = 5
 
-        # 1. 동적 기간 계산
-        # 누계 종료일: 월별집계시작일 이전월 마지막 날
-        # 월별집계시작일이 2024-02-01이면 누계는 2024-01-31까지
         cumulative_end_date = monthly_aggr_start - relativedelta(days=1)
-
-        # 월별 시작: 월별집계시작일부터
         monthly_start_date = monthly_aggr_start
-
         monthly_start_year = monthly_start_date.year
         monthly_start_month = monthly_start_date.month
 
-        # 월별 종료: 착공월 + 공사기간 + 여유기간(5개월)
         end_date = construction_start + relativedelta(months=construction_months + buffer_months)
         monthly_end_year = end_date.year
         monthly_end_month = end_date.month
 
-        # 월 목록 생성
         months = []
         current_year, current_month = monthly_start_year, monthly_start_month
         while (current_year, current_month) <= (monthly_end_year, monthly_end_month):
@@ -1062,19 +959,15 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
                 current_month = 1
                 current_year += 1
 
-        # 2. Title
         row_num = 0
         worksheet.set_row(row_num, 50)
-        worksheet.write(row_num, 0, str(project) + ' 월별 자금집행 현황', title_format)
+        worksheet.write(row_num, 0, _clean_cell(str(project) + ' 월별 자금집행 현황'), title_format)
         row_num += 1
 
-        # 3. Header - 기준일자
         worksheet.set_row(row_num, 18)
         worksheet.write(row_num, len(months) + 6, date + ' 현재', workbook.add_format({'align': 'right'}))
         row_num += 1
 
-        # 4. Column Headers
-        # 기본 컬럼 설정
         worksheet.set_column(0, 0, 10)
         worksheet.write(row_num, 0, '대분류', h_format)
         worksheet.set_column(1, 1, 12)
@@ -1085,18 +978,15 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
         budget_str = '현황 예산' if is_revised else '기초 예산'
         worksheet.write(row_num, 3, budget_str, h_format)
 
-        # 누계 컬럼 (동적 헤더)
         worksheet.set_column(4, 4, 15)
         cumulative_label = f"{cumulative_end_date.strftime('%Y-%m-%d')} 이전 누계"
         worksheet.write(row_num, 4, cumulative_label, h_format)
 
-        # 월별 컬럼 헤더
         for idx, (year, month) in enumerate(months):
             col = 5 + idx
             worksheet.set_column(col, col, 12)
             worksheet.write(row_num, col, f'{year}-{month:02d}', h_format)
 
-        # 합계 및 미집행 컬럼 (월별 컬럼 이후)
         total_col = 5 + len(months)
         remaining_col = total_col + 1
         worksheet.set_column(total_col, total_col, 15)
@@ -1104,7 +994,6 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
         worksheet.set_column(remaining_col, remaining_col, 15)
         worksheet.write(row_num, remaining_col, '미집행금액', h_format)
 
-        # 5. Fetch budget items (ledger 기반: account가 있고, depth=2, is_category_only=False인 예산만)
         budgets = ProjectOutBudget.objects.filter(
             project=project,
             account__isnull=False,
@@ -1113,147 +1002,98 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
             account__is_category_only=False
         ).select_related('account', 'account__parent').order_by('order', 'id')
 
-        # 6. Pre-fetch all transactions for optimization
-        # 월별집계시작일 이전 누계 (동적) - 출금 거래만 (sort_id=2) - Vue API와 동일한 로직
         cumulative_transaction_ids = ProjectBankTransaction.objects.filter(
             project_id=project.pk,
-            sort_id=2,  # 출금만
+            sort_id=2,
             deal_date__lte=cumulative_end_date
         ).values_list('transaction_id', flat=True)
 
         cumulative_data = ProjectAccountingEntry.objects.filter(
+            project_id=project.pk,
             transaction_id__in=cumulative_transaction_ids
         ).values('account_id').annotate(total=Sum('amount'))
 
         cumulative_dict = {item['account_id']: item['total'] or 0 for item in cumulative_data}
 
-        # 월별 데이터 (월별집계시작일 ~ 종료일) (동적) - 출금 거래만 (sort_id=2)
         last_day_of_end_month = calendar.monthrange(monthly_end_year, monthly_end_month)[1]
         monthly_end_date_obj = datetime.date(monthly_end_year, monthly_end_month, last_day_of_end_month)
         monthly_transaction_ids = ProjectBankTransaction.objects.filter(
             project_id=project.pk,
-            sort_id=2,  # 출금만
+            sort_id=2,
             deal_date__gte=monthly_start_date,
             deal_date__lte=monthly_end_date_obj
         ).values_list('transaction_id', flat=True)
 
-        # 월별 거래에서 날짜 정보를 얻기 위해 Join
         bank_transactions_with_dates = ProjectBankTransaction.objects.filter(
+            project_id=project.pk,
             transaction_id__in=monthly_transaction_ids
         ).values('transaction_id', 'deal_date')
 
-        # transaction_id별 날짜 매핑
         transaction_date_map = {t['transaction_id']: t['deal_date'] for t in bank_transactions_with_dates}
 
-        # accounting entry와 날짜 조합
         monthly_accounting_entries = ProjectAccountingEntry.objects.filter(
+            project_id=project.pk,
             transaction_id__in=monthly_transaction_ids
         ).values('account_id', 'transaction_id', 'amount')
 
-        monthly_transactions = []
+        monthly_dict = defaultdict(int)
         for entry in monthly_accounting_entries:
             deal_date = transaction_date_map.get(entry['transaction_id'])
             if deal_date:
-                monthly_transactions.append({
-                    'account_id': entry['account_id'],
-                    'year': deal_date.year,
-                    'month': deal_date.month,
-                    'amount': entry['amount'] or 0
-                })
+                monthly_dict[(entry['account_id'], deal_date.year, deal_date.month)] += entry['amount'] or 0
 
-        # 집계
-        from collections import defaultdict
-        monthly_aggregated = defaultdict(lambda: defaultdict(int))
-        for item in monthly_transactions:
-            key = (item['account_id'], item['year'], item['month'])
-            monthly_aggregated[key[0]][(key[1], key[2])] += item['amount']
-
-        monthly_dict = {}
-        for account_id, date_amounts in monthly_aggregated.items():
-            for (year, month), amount in date_amounts.items():
-                key = (account_id, year, month)
-                monthly_dict[key] = amount
-
-        # 합계 계산을 위한 변수
         total_budget = 0
         total_cumulative = 0
         total_monthly = [0] * len(months)
 
-        # 중분류별 하위 예산 개수 계산 (ledger 기반: account.parent별 그룹)
         budgets_list = list(budgets)
         budget_count = len(budgets_list)
-        parent_budget_counts = {}
-        for budget in budgets_list:
-            parent_pk = budget.account.parent_id if budget.account and budget.account.parent else None
-            if parent_pk:
-                parent_budget_counts[parent_pk] = parent_budget_counts.get(parent_pk, 0) + 1
-
-        # 중분류별 첫 번째 예산 여부 추적
-        parent_first_seen = set()
+        parent_runs = _compute_run_lengths(
+            budgets_list,
+            lambda b: b.account.parent_id if b.account and b.account.parent_id else None,
+        )
 
         for row_idx, budget in enumerate(budgets_list):
             row_num += 1
 
-            # 예산액
-            calc_budget = budget.revised_budget or budget.budget if is_revised else budget.budget
-            total_budget += calc_budget if calc_budget else 0
+            calc_budget = (budget.revised_budget or budget.budget if is_revised else budget.budget) or 0
+            total_budget += calc_budget
 
-            # 누계 (월별집계시작일 이전) - ledger 기반: account_id 사용
             cumulative_amount = cumulative_dict.get(budget.account_id, 0)
             total_cumulative += cumulative_amount
 
-            # 월별 금액 - ledger 기반: account_id 사용
-            monthly_amounts = []
-            for year, month in months:
-                amount = monthly_dict.get((budget.account_id, year, month), 0)
-                monthly_amounts.append(amount)
-
+            monthly_amounts = [monthly_dict.get((budget.account_id, year, month), 0) for year, month in months]
             for idx, amount in enumerate(monthly_amounts):
                 total_monthly[idx] += amount
 
-            # 대분류 (첫 행에만 병합)
             if row_idx == 0:
                 _write_or_merge_range(worksheet, row_num, 0, row_num + budget_count - 1, 0, '사업비', center_format)
 
-            # 중분류 (account.parent별 병합) - ledger 기반
-            parent_pk = budget.account.parent_id if budget.account and budget.account.parent else None
-            if parent_pk and parent_pk not in parent_first_seen:
-                parent_first_seen.add(parent_pk)
-                parent_count = parent_budget_counts.get(parent_pk, 1)
-                parent_name = budget.account.parent.name if budget.account.parent else ''
+            if row_idx in parent_runs:
+                parent_name = _clean_cell(budget.account.parent.name if budget.account and budget.account.parent else '')
                 _write_or_merge_range(
-                    worksheet, row_num, 1, row_num + parent_count - 1, 1, parent_name, center_format
+                    worksheet, row_num, 1, row_num + parent_runs[row_idx] - 1, 1, parent_name, center_format
                 )
 
-            # 소분류 (account) - ledger 기반
-            worksheet.write(row_num, 2, budget.account.name if budget.account else '', left_format)
-
-            # 예산액
+            worksheet.write(row_num, 2, _clean_cell(budget.account.name if budget.account else ''), left_format)
             worksheet.write(row_num, 3, calc_budget, number_format)
-
-            # 누계
             worksheet.write(row_num, 4, cumulative_amount, number_format)
 
-            # 월별 금액
             for idx, amount in enumerate(monthly_amounts):
                 worksheet.write(row_num, 5 + idx, amount, number_format)
 
-            # 집행금액 합계 (수식: 누계 + 월별 합계)
             total_col = 5 + len(months)
-            # E열(누계)부터 마지막 월별 컬럼까지 합계
             first_col = 'E'
             last_col = self.get_excel_column(total_col - 1)
             worksheet.write_formula(row_num, total_col, f'=SUM({first_col}{row_num + 1}:{last_col}{row_num + 1})',
                                     number_format)
 
-            # 미집행금액 (수식: 예산 - 집행금액 합계)
             remaining_col = total_col + 1
             budget_col = 'D'
             total_col_letter = self.get_excel_column(total_col)
             worksheet.write_formula(row_num, remaining_col,
                                     f'={budget_col}{row_num + 1}-{total_col_letter}{row_num + 1}', number_format)
 
-        # 8. Sum row
         row_num += 1
 
         worksheet.merge_range(row_num, 0, row_num, 2, '합 계', sum_format)
@@ -1263,7 +1103,6 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
         for idx, total in enumerate(total_monthly):
             worksheet.write(row_num, 5 + idx, total, sum_format)
 
-        # 합계 행의 집행금액 합계 및 미집행금액
         total_col = 5 + len(months)
         remaining_col = total_col + 1
         first_col = 'E'
@@ -1278,9 +1117,6 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
                                 f'={budget_col}{row_num + 1}-{total_col_letter}{row_num + 1}',
                                 sum_format)
 
-        # data end ----------------------------------------------- #
-
-        # Close the workbook before sending the data.
         filename = request.GET.get('filename')
         filename = f'{filename}-{date}' if filename else f'{str(project)}-cash-flow-form-{date}'
         return ExcelExportMixin.create_response(output, workbook, filename)
@@ -1305,128 +1141,106 @@ class ExportLedgerCashFlowForm(ExcelExportMixin):
 
 
 def export_pro_transaction_xls(request):
-    """프로젝트별 입출금 내역 (공용 서비스 함수 사용)"""
+    """프로젝트별 입출금 내역 (xlsxwriter constant_memory 스트리밍 .xlsx 변환)"""
     project = _get_authorized_project(request)
     pro_name = project.name
 
-    raw_filename = request.GET.get('filename')
-    clean_name = re.sub(r'["\r\n]', '', str(raw_filename)).strip() if raw_filename else f'pro_transaction-{_get_today_str()}'
-    if clean_name.lower().endswith('.xls'):
-        clean_name = clean_name[:-4]
-
-    encoded_filename = quote(f'{clean_name}.xls')
-    ascii_name = clean_name.encode('ascii', 'ignore').decode('ascii').strip() or 'download'
-
-    response = HttpResponse(content_type='application/vnd.ms-excel')
-    response['Content-Disposition'] = (
-        f'attachment; filename="{ascii_name}.xls"; filename*=UTF-8\'\'{encoded_filename}'
+    obj_list = list(
+        get_project_transactions(request.GET, user=request.user)
+        .filter(project_id=project.pk)
+        .order_by('deal_date', 'created_at')
     )
-
-    wb = xlwt.Workbook(encoding='utf-8')
-    ws = wb.add_sheet('프로젝트_입출금_내역')
-
-    # --- 데이터 조회 로직 (공용 서비스 함수 직접 호출 + 요청 유저 권한 반영) ---
-    obj_list = get_project_transactions(request.GET, user=request.user).filter(project_id=project.pk)
-    obj_list = list(obj_list.order_by('deal_date', 'created_at'))
     prefetch_project_transactions(obj_list, request.GET)
-    # -----------------------------------------
 
-    # Sheet Title, first row
-    row_num = 0
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as tf:
+            tmp_path = tf.name
 
-    style = xlwt.XFStyle()
-    style.font.bold = True
-    style.font.height = 300
-    style.alignment.vert = style.alignment.VERT_CENTER
+        wb = xlsxwriter.Workbook(
+            tmp_path,
+            {
+                'constant_memory': True,
+                'strings_to_formulas': False,
+                'strings_to_urls': False,
+            },
+        )
+        ws = wb.add_worksheet('프로젝트_입출금_내역')
+        styles = _create_streaming_tx_styles(wb)
 
-    ws.write(row_num, 0, pro_name + ' 입출금 내역', style)
-    ws.row(0).height_mismatch = True
-    ws.row(0).height = 38 * 20
+        col_widths = [14, 18, 24, 28, 16, 16, 24, 20, 16, 16]
+        for col_idx, width in enumerate(col_widths):
+            ws.set_column(col_idx, col_idx, width)
 
-    # Column definitions
-    columns = [
-        '일시', '메모', '계좌', '적요', '입금액', '출금액',
-        '계정', '거래처', '분류금액', '증빙'
-    ]
+        ws.set_row(0, 32)
+        ws.write_string(0, 0, _clean_cell(pro_name + ' 입출금 내역'), styles['title'])
 
-    # Column width settings
-    ws.col(0).width = 110 * 30
-    ws.col(1).width = 100 * 30
-    ws.col(2).width = 170 * 30
-    ws.col(3).width = 180 * 30
-    ws.col(4).width = 110 * 30
-    ws.col(5).width = 110 * 30
-    ws.col(6).width = 160 * 30
-    ws.col(7).width = 120 * 30
-    ws.col(8).width = 110 * 30
-    ws.col(9).width = 100 * 30
+        columns = ['일시', '메모', '계좌', '적요', '입금액', '출금액', '계정', '거래처', '분류금액', '증빙']
+        for col_num, col_name in enumerate(columns):
+            ws.write_string(1, col_num, col_name, styles['header'])
 
-    # Sheet header, second row
-    row_num = 1
+        row_num = 1
+        f_date = styles['date']
+        f_def = styles['default']
+        f_amt = styles['amount']
 
-    header_style = xlwt.XFStyle()
-    header_style.font.bold = True
-    header_style.borders.left = 1
-    header_style.borders.right = 1
-    header_style.borders.top = 1
-    header_style.borders.bottom = 1
-    header_style.pattern.pattern = xlwt.Pattern.SOLID_PATTERN
-    header_style.pattern.pattern_fore_colour = xlwt.Style.colour_map['silver_ega']
-    header_style.alignment.vert = header_style.alignment.VERT_CENTER
-    header_style.alignment.horz = header_style.alignment.HORZ_CENTER
+        for trans in obj_list:
+            entries = getattr(trans, 'prefetched_accounting_entries', ())
+            deal_str = trans.deal_date.strftime('%Y-%m-%d')
+            note_val = _clean_cell(trans.note)
+            bank_alias = _clean_cell(trans.bank_account.alias_name if trans.bank_account else '')
+            content_val = _clean_cell(trans.content)
+            in_amt = trans.amount if trans.sort_id == 1 else 0
+            out_amt = trans.amount if trans.sort_id == 2 else 0
 
-    for col_num, col_name in enumerate(columns):
-        ws.write(row_num, col_num, col_name, header_style)
-
-    # Sheet body, remaining rows
-    styles = XlwtStyleMixin.create_xlwt_styles()
-
-    for trans in obj_list:
-        entries = getattr(trans, 'prefetched_accounting_entries', [])
-        if not entries:  # 거래는 있으나 분개가 없는 경우
-            row_num += 1
-            ws.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), styles['date'])
-            ws.write(row_num, 1, trans.note or '', styles['default'])
-            ws.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', styles['default'])
-            ws.write(row_num, 3, trans.content or '', styles['default'])
-            ws.write(row_num, 4, trans.amount if trans.sort.pk == 1 else 0, styles['amount'])
-            ws.write(row_num, 5, trans.amount if trans.sort.pk == 2 else 0, styles['amount'])
-            for i in range(6, 10):
-                ws.write(row_num, i, '', styles['default'])
-        elif len(entries) == 1:
-            entry = entries[0]
-            row_num += 1
-            # Bank transaction columns
-            ws.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), styles['date'])
-            ws.write(row_num, 1, trans.note or '', styles['default'])
-            ws.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', styles['default'])
-            ws.write(row_num, 3, trans.content or '', styles['default'])
-            ws.write(row_num, 4, trans.amount if trans.sort.pk == 1 else 0, styles['amount'])
-            ws.write(row_num, 5, trans.amount if trans.sort.pk == 2 else 0, styles['amount'])
-            # Classification columns
-            ws.write(row_num, 6, entry.account.name if entry.account else '', styles['default'])
-            ws.write(row_num, 7, entry.trader or '', styles['default'])
-            ws.write(row_num, 8, entry.amount or 0, styles['amount'])
-            ws.write(row_num, 9, entry.get_evidence_type_display() or '', styles['default'])
-        else:
-            for i, acc_entry in enumerate(entries):
+            if not entries:
                 row_num += 1
-                if i == 0:
-                    # Bank transaction columns - only on the first row
-                    ws.write(row_num, 0, trans.deal_date.strftime('%Y-%m-%d'), styles['date'])
-                    ws.write(row_num, 1, trans.note or '', styles['default'])
-                    ws.write(row_num, 2, trans.bank_account.alias_name if trans.bank_account else '', styles['default'])
-                    ws.write(row_num, 3, trans.content or '', styles['default'])
-                    ws.write(row_num, 4, trans.amount if trans.sort.pk == 1 else 0, styles['amount'])
-                    ws.write(row_num, 5, trans.amount if trans.sort.pk == 2 else 0, styles['amount'])
+                ws.write_string(row_num, 0, deal_str, f_date)
+                ws.write_string(row_num, 1, note_val, f_def)
+                ws.write_string(row_num, 2, bank_alias, f_def)
+                ws.write_string(row_num, 3, content_val, f_def)
+                ws.write_number(row_num, 4, in_amt, f_amt)
+                ws.write_number(row_num, 5, out_amt, f_amt)
+                for col_i in range(6, 10):
+                    ws.write_blank(row_num, col_i, None, f_def)
+            else:
+                for i, acc_entry in enumerate(entries):
+                    row_num += 1
+                    if i == 0:
+                        ws.write_string(row_num, 0, deal_str, f_date)
+                        ws.write_string(row_num, 1, note_val, f_def)
+                        ws.write_string(row_num, 2, bank_alias, f_def)
+                        ws.write_string(row_num, 3, content_val, f_def)
+                        ws.write_number(row_num, 4, in_amt, f_amt)
+                        ws.write_number(row_num, 5, out_amt, f_amt)
+                    else:
+                        for col_i in range(6):
+                            ws.write_blank(row_num, col_i, None, f_def)
 
-                # Classification columns are always written
-                ws.write(row_num, 6, acc_entry.account.name if acc_entry.account else '', styles['default'])
-                ws.write(row_num, 7, acc_entry.trader or '', styles['default'])
-                ws.write(row_num, 8, acc_entry.amount or 0, styles['amount'])
-                ws.write(row_num, 9, acc_entry.get_evidence_type_display() or '', styles['default'])
+                    ws.write_string(row_num, 6, _clean_cell(acc_entry.account.name if acc_entry.account else ''), f_def)
+                    ws.write_string(row_num, 7, _clean_cell(acc_entry.trader), f_def)
+                    ws.write_number(row_num, 8, acc_entry.amount or 0, f_amt)
+                    ws.write_string(row_num, 9, _clean_cell(acc_entry.get_evidence_type_display()), f_def)
 
-    wb.save(response)
+        wb.close()
+        with open(tmp_path, 'rb') as fp:
+            data = fp.read()
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    response = HttpResponse(
+        data,
+        content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    )
+    response['Content-Disposition'] = ExcelExportMixin.build_content_disposition(
+        request.GET.get('filename'),
+        default=f'pro_transaction-{_get_today_str()}',
+        ext='.xlsx',
+    )
     return response
 
 
@@ -1450,15 +1264,25 @@ class ExportCompanyMonthlySummary(ExcelExportMixin):
     def get(self, request):
         company = _get_authorized_company(request)
         com_name = company.name.replace('주식회사 ', '(주)')
-        try:
-            from_date = datetime.date.fromisoformat(request.GET.get('from_date', ''))
-            to_date = datetime.date.fromisoformat(request.GET.get('to_date', ''))
-        except ValueError:
-            from_date = to_date = datetime.date.today()
-        if from_date > to_date:
-            from_date = to_date
+        raw_from = request.GET.get('from_date')
+        raw_to = request.GET.get('to_date')
+        if raw_from and raw_to:
+            try:
+                from_date = datetime.date.fromisoformat(str(raw_from).strip())
+                to_date = datetime.date.fromisoformat(str(raw_to).strip())
+            except (ValueError, TypeError):
+                return HttpResponse(
+                    'from_date 및 to_date는 YYYY-MM-DD 형식이어야 합니다.',
+                    status=400,
+                    content_type='text/plain; charset=utf-8',
+                )
+        else:
+            from_date = to_date = timezone.localdate()
 
-        data = build_company_monthly_summary(company.pk, from_date, to_date)
+        try:
+            data = build_company_monthly_summary(company.pk, from_date, to_date)
+        except ValueError as e:
+            return HttpResponse(str(e), status=400, content_type='text/plain; charset=utf-8')
 
         output, workbook, worksheet = self.create_workbook('월별_자금집계')
         title_format = self.create_title_format(workbook)
@@ -1473,7 +1297,7 @@ class ExportCompanyMonthlySummary(ExcelExportMixin):
 
         row = 0
         worksheet.set_row(row, 50)
-        worksheet.write(row, 0, f'{com_name} 월별 자금 집계 [{data["from_date"]} ~ {data["to_date"]}]', title_format)
+        worksheet.write(row, 0, _clean_cell(f'{com_name} 월별 자금 집계 [{data["from_date"]} ~ {data["to_date"]}]'), title_format)
         row += 1
         worksheet.write(row, 5, '(단위: 원)', workbook.add_format({'align': 'right'}))
         row += 1
@@ -1491,8 +1315,8 @@ class ExportCompanyMonthlySummary(ExcelExportMixin):
             for group in groups:
                 for item in group['rows']:
                     row += 1
-                    worksheet.write(row, 0, f'{title} > {group["name"]}', left_format)
-                    worksheet.write(row, 1, item['name'], left_format)
+                    worksheet.write(row, 0, _clean_cell(f'{title} > {group["name"]}'), left_format)
+                    worksheet.write(row, 1, _clean_cell(item['name']), left_format)
                     write_amounts(row, item, number_format)
             row += 1
             worksheet.merge_range(row, 0, row, 1, f'{title} 계', sum_format)
@@ -1536,7 +1360,7 @@ class ExportCompanyMonthlySummary(ExcelExportMixin):
             for aff in data['affiliates']:
                 row += 1
                 cur = aff['cur']
-                worksheet.write(row, 0, aff['label'], left_format)
+                worksheet.write(row, 0, _clean_cell(aff['label']), left_format)
                 worksheet.write(row, 1, '관계회사' if aff['sort'] == 'company' else '프로젝트', left_format)
                 worksheet.write(row, 2, cur['lend'], number_format)
                 worksheet.write(row, 3, cur['collect'], number_format)

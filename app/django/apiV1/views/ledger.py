@@ -1,5 +1,4 @@
 import logging
-from collections import defaultdict
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
@@ -8,16 +7,20 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction as db_transaction
 from django.db.models import Sum, F, Case, When, Count, Q, ProtectedError
 from django.utils import timezone
-from django_filters import CharFilter
+from django_filters import CharFilter, NumberFilter, UUIDFilter
 from django_filters.rest_framework import FilterSet
-from rest_framework import permissions
-from rest_framework import viewsets, status, serializers
+from rest_framework import mixins, permissions, serializers, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
+from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.serializers import as_serializer_error
 
-from apiV1.permissions._utils import get_project_ids_with_permission
+from apiV1.permissions._utils import (
+    get_company_ids_with_permission,
+    get_locked_hq_company_ids,
+    get_project_ids_with_permission,
+    has_company_ledger_manage_perm,
+)
 from apiV1.permissions.ibs_perms import IbsModulePermission, HqProjectModulePermission
 from ledger.models import (
     BankCode, CompanyBankAccount, ProjectBankAccount,
@@ -25,11 +28,11 @@ from ledger.models import (
     CompanyBankTransaction, ProjectBankTransaction,
     CompanyAccountingEntry, ProjectAccountingEntry,
     CompanyLedgerCalculation, ProjectLedgerCalculation,
+    get_bank_sort_direction,
 )
 from ledger.services.company_monthly_summary import build_company_monthly_summary
 from ledger.services.company_transaction import get_company_transactions, prefetch_company_transactions
 from ledger.services.project_transaction import get_project_transactions, prefetch_project_transactions
-from work.models import IssueProject
 from ..pagination import PageNumberPaginationFifteen, PageNumberPaginationFifty, PageNumberPaginationThreeHundred
 from ..permissions import IsProjectStaffOrReadOnly
 from ..serializers.ledger import (
@@ -48,6 +51,98 @@ def get_today_str():
     return timezone.localdate().strftime('%Y-%m-%d')
 
 
+def _parse_int(val):
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_iso_date(val):
+    try:
+        return datetime.strptime(str(val), '%Y-%m-%d').date()
+    except (ValueError, TypeError):
+        return None
+
+
+def _save_serializer(serializer, **kwargs):
+    """DjangoValidationError를 DRF 400 ValidationError로 변환하여 저장"""
+    try:
+        return serializer.save(**kwargs)
+    except DjangoValidationError as e:
+        raise serializers.ValidationError(as_serializer_error(e))
+
+
+def _build_account_memory_helpers(model_cls):
+    """계정과목 전체를 1회 벌크 조회해 full_path/computed_direction/ancestors를 메모리에서 계산"""
+    all_accounts = list(model_cls.objects.order_by('code', 'order'))
+    acc_map = {a.pk: a for a in all_accounts}
+    children_map = {}
+    for a in all_accounts:
+        if a.parent_id is not None and a.is_active:
+            children_map.setdefault(a.parent_id, []).append(a)
+
+    path_cache = {}
+    dir_cache = {}
+
+    def get_full_path(acc_id):
+        if acc_id in path_cache:
+            return path_cache[acc_id]
+        parts = []
+        visited = set()
+        curr = acc_map.get(acc_id)
+        while curr is not None and curr.pk not in visited:
+            visited.add(curr.pk)
+            parts.append(curr.name)
+            curr = acc_map.get(curr.parent_id)
+        parts.reverse()
+        res = ' > '.join(parts)
+        path_cache[acc_id] = res
+        return res
+
+    def get_computed_direction(acc_id, visited=None):
+        if acc_id in dir_cache:
+            return dir_cache[acc_id]
+        acc = acc_map.get(acc_id)
+        if acc is None:
+            return None
+        if not acc.is_category_only:
+            dir_cache[acc_id] = acc.direction
+            return acc.direction
+        seen = set(visited) if visited else set()
+        if acc_id in seen:
+            return None
+        seen.add(acc_id)
+        child_dirs = set()
+        for child in children_map.get(acc_id, ()):
+            cd = get_computed_direction(child.pk, seen)
+            if cd == 'both':
+                dir_cache[acc_id] = 'both'
+                return 'both'
+            if cd:
+                child_dirs.add(cd)
+        res = list(child_dirs)[0] if len(child_dirs) == 1 else ('both' if child_dirs else None)
+        dir_cache[acc_id] = res
+        return res
+
+    def get_direction_display(acc_id):
+        computed = get_computed_direction(acc_id)
+        return {'deposit': '입금', 'withdraw': '출금', 'both': '입금/출금'}.get(computed, '-')
+
+    def get_ancestor_ids(acc_id):
+        ancestors = []
+        visited = {acc_id}
+        curr = acc_map.get(acc_id)
+        curr = acc_map.get(curr.parent_id) if curr else None
+        while curr is not None and curr.pk not in visited:
+            visited.add(curr.pk)
+            ancestors.append(curr)
+            curr = acc_map.get(curr.parent_id)
+        return ancestors
+
+    return all_accounts, get_full_path, get_computed_direction, get_direction_display, get_ancestor_ids
+
+
 class IsLedgerMasterManagerOrReadOnly(permissions.BasePermission):
     """은행 코드 등 공통 마스터는 인증 사용자 조회를 허용하고, 변경은 관리자/원장 관리 권한자에게만 허용"""
 
@@ -58,22 +153,22 @@ class IsLedgerMasterManagerOrReadOnly(permissions.BasePermission):
             return True
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
-        hq_perms = HqProjectModulePermission._get_all_hq_user_permissions(request.user)
-        if 'hq.ledger.manage' in hq_perms or 'ledger.com_manage' in hq_perms:
+        hq_perms = HqProjectModulePermission._get_all_hq_user_permissions(request.user, request=request)
+        if 'hq.ledger.manage' in hq_perms:
             return True
         return bool(get_project_ids_with_permission(request.user, 'ledger.manage'))
 
 
 class IsProjectAccountManagerOrReadOnly(permissions.BasePermission):
-    """프로젝트 계정과목 조회는 프로젝트 스태프에게 허용하고, 변경은 슈퍼유저·work_manager·ledger.manage 보유자에게만 허용"""
+    """프로젝트 계정과목 조회는 워크스페이스 스태프에게 허용하고, 변경은 슈퍼유저·work_manager·ledger.manage 보유자에게만 허용"""
 
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
-        if request.method in permissions.SAFE_METHODS:
-            return True
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
+        if request.method in permissions.SAFE_METHODS:
+            return request.user.member_set.exclude(project__status='9').exists()
         return bool(get_project_ids_with_permission(request.user, 'ledger.manage'))
 
 
@@ -88,6 +183,18 @@ class LedgerBankCodeViewSet(viewsets.ModelViewSet):
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IsLedgerMasterManagerOrReadOnly)
     pagination_class = PageNumberPaginationFifty
     search_fields = ('code', 'name')
+
+    def perform_create(self, serializer):
+        _save_serializer(serializer)
+
+    def perform_update(self, serializer):
+        _save_serializer(serializer)
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise serializers.ValidationError('은행 계좌가 등록된 은행 코드는 삭제할 수 없습니다.')
 
 
 class LedgerCompanyBankAccountViewSet(viewsets.ModelViewSet):
@@ -105,10 +212,16 @@ class LedgerCompanyBankAccountViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(company_id__in=get_locked_hq_company_ids())
         if user.is_superuser:
             return qs
-        return qs.filter(company_id__in=get_accessible_company_ids(user))
+        return qs.filter(company_id__in=get_company_ids_with_permission(user, 'hq.ledger.read'))
+
+    def perform_create(self, serializer):
+        _save_serializer(serializer)
+
+    def perform_update(self, serializer):
+        _save_serializer(serializer)
 
     def perform_destroy(self, instance):
         try:
@@ -117,27 +230,9 @@ class LedgerCompanyBankAccountViewSet(viewsets.ModelViewSet):
             raise serializers.ValidationError('거래 내역이 존재하는 은행 계좌는 삭제할 수 없습니다. (비활성화 또는 숨김 처리하세요.)')
 
 
-def get_accessible_company_ids(user):
-    """[C-1] 사용자가 접근 가능한 소속 회사 ID 목록을 반환합니다 (Staff 소속 또는 본사 워크스페이스 멤버)"""
-    if not user or not user.is_authenticated:
-        return []
-    company_ids = set()
-    staff = getattr(user, 'staff', None)
-    if staff and staff.company_id:
-        company_ids.add(staff.company_id)
-    member_companies = IssueProject.objects.filter(
-        type='1',
-        members__user=user,
-        company__isnull=False
-    ).values_list('company_id', flat=True)
-    company_ids.update(member_companies)
-    return list(company_ids)
-
-
 def get_accessible_project_ids(user, required_perm: str = 'ledger.read'):
     """[RLS] 사용자가 특정 권한(기본: ledger.read)을 보유한 프로젝트 ID 목록 반환"""
     return get_project_ids_with_permission(user, required_perm)
-
 
 
 class LedgerProjectBankAccountViewSet(viewsets.ModelViewSet):
@@ -162,10 +257,16 @@ class LedgerProjectBankAccountViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
+
+    def perform_create(self, serializer):
+        _save_serializer(serializer)
+
+    def perform_update(self, serializer):
+        _save_serializer(serializer)
 
     def perform_destroy(self, instance):
         try:
@@ -182,7 +283,7 @@ class CompanyAccountFilter(FilterSet):
     """본사 계정 과목 필터"""
     category = CharFilter(field_name='category', lookup_expr='exact')
     direction = CharFilter(field_name='direction', lookup_expr='exact')
-    parent = CharFilter(field_name='parent_id', lookup_expr='exact')
+    parent = NumberFilter(field_name='parent_id', lookup_expr='exact')
 
     class Meta:
         model = CompanyAccount
@@ -191,7 +292,9 @@ class CompanyAccountFilter(FilterSet):
 
 class CompanyAccountViewSet(viewsets.ModelViewSet):
     """본사 계정 과목 ViewSet"""
-    queryset = CompanyAccount.objects.select_related('parent').prefetch_related(
+    queryset = CompanyAccount.objects.select_related(
+        'parent', 'parent__parent', 'parent__parent__parent'
+    ).prefetch_related(
         'children', 'children__children'
     ).annotate(
         children_count_annotated=Count('children', filter=Q(children__is_active=True))
@@ -208,13 +311,16 @@ class CompanyAccountViewSet(viewsets.ModelViewSet):
     def required_permission(self):
         return 'hq.ledger.read' if self.action in ('list', 'retrieve', 'search_with_parents', 'tree') else 'hq.ledger.manage'
 
+    def perform_create(self, serializer):
+        _save_serializer(serializer)
+
+    def perform_update(self, serializer):
+        _save_serializer(serializer)
+
     @action(detail=False, methods=['get'])
     def search_with_parents(self, request):
         """
-        계정 검색 (부모 계정 포함)
-
-        하위 계정이 검색 결과에 포함되면 해당 부모 계정들도 결과에 포함시킵니다.
-        분류 전용 계정의 경우 동적으로 computed_direction을 계산하여 표시합니다.
+        계정 검색 (부모 계정 포함, 단일 벌크 로딩)
         """
         query = request.query_params.get('q', '')
         direction = request.query_params.get('direction', '')
@@ -222,72 +328,57 @@ class CompanyAccountViewSet(viewsets.ModelViewSet):
         if not query:
             return Response({'results': []})
 
-        # 1. 직접 매치되는 계정들 검색
-        matched_accounts = CompanyAccount.objects.filter(
-            name__icontains=query,
-            is_active=True
-        ).select_related('parent')
+        all_accounts, get_full_path, get_computed_direction, get_direction_display, get_ancestor_ids = (
+            _build_account_memory_helpers(CompanyAccount)
+        )
+        q_lower = query.lower()
+        matched_accounts = [
+            acc for acc in all_accounts
+            if acc.is_active and q_lower in (acc.name or '').lower()
+        ]
 
-        # 2. direction 필터링 (computed_direction 기반)
         if direction:
-            filtered_accounts = []
-            for account in matched_accounts:
-                computed = account.get_computed_direction()
-                if direction == 'both' or computed == direction or computed == 'both':
-                    filtered_accounts.append(account)
-            matched_accounts = filtered_accounts
+            matched_accounts = [
+                acc for acc in matched_accounts
+                if direction == 'both' or get_computed_direction(acc.pk) in (direction, 'both')
+            ]
 
-        # 3. 매치된 계정들의 모든 부모 계정들 수집
-        parent_accounts = set()
+        parent_accounts = {}
         for account in matched_accounts:
-            parents = account.get_ancestors()
-            parent_accounts.update(parents)
+            for p in get_ancestor_ids(account.pk):
+                parent_accounts[p.pk] = p
 
-        # 4. 결과 조합 및 직렬화
-        results = []
-
-        # 직접 매치된 계정들
-        for account in matched_accounts:
-            results.append({
-                'pk': account.pk,
-                'code': account.code,
-                'name': account.name,
-                'full_path': account.get_full_path(),
-                'computed_direction': account.get_computed_direction(),
-                'computed_direction_display': account.get_direction_display_computed(),
-                'is_category_only': account.is_category_only,
-                'is_parent_of_matches': False,
-                'match_reason': '직접 매치'
-            })
-
-        # 부모 계정들
-        for parent in parent_accounts:
-            # direction 필터링 적용
-            if direction:
-                computed = parent.get_computed_direction()
-                if not (direction == 'both' or computed == direction or computed == 'both'):
-                    continue
-
-            results.append({
+        unique_results = {}
+        for parent in parent_accounts.values():
+            computed = get_computed_direction(parent.pk)
+            if direction and not (direction == 'both' or computed in (direction, 'both')):
+                continue
+            unique_results[parent.pk] = {
                 'pk': parent.pk,
                 'code': parent.code,
                 'name': parent.name,
-                'full_path': parent.get_full_path(),
-                'computed_direction': parent.get_computed_direction(),
-                'computed_direction_display': parent.get_direction_display_computed(),
+                'full_path': get_full_path(parent.pk),
+                'computed_direction': computed,
+                'computed_direction_display': get_direction_display(parent.pk),
                 'is_category_only': parent.is_category_only,
                 'is_parent_of_matches': True,
-                'match_reason': '상위 계정'
-            })
+                'match_reason': '상위 계정',
+            }
 
-        # 중복 제거 (pk 기준)
-        unique_results = {}
-        for result in results:
-            unique_results[result['pk']] = result
+        for account in matched_accounts:
+            unique_results[account.pk] = {
+                'pk': account.pk,
+                'code': account.code,
+                'name': account.name,
+                'full_path': get_full_path(account.pk),
+                'computed_direction': get_computed_direction(account.pk),
+                'computed_direction_display': get_direction_display(account.pk),
+                'is_category_only': account.is_category_only,
+                'is_parent_of_matches': False,
+                'match_reason': '직접 매치',
+            }
 
-        # code 순으로 정렬
         final_results = sorted(unique_results.values(), key=lambda x: x['code'])
-
         return Response({
             'results': AccountSearchResultSerializer(final_results, many=True).data,
             'count': len(final_results)
@@ -298,7 +389,7 @@ class CompanyAccountViewSet(viewsets.ModelViewSet):
         """계정 트리 구조 조회"""
         category = request.query_params.get('category')
 
-        queryset = CompanyAccount.objects.select_related('parent').filter(is_active=True)
+        queryset = self.get_queryset().filter(is_active=True)
         if category:
             queryset = queryset.filter(category=category)
 
@@ -316,7 +407,7 @@ class ProjectAccountFilter(FilterSet):
     """프로젝트 계정 과목 필터"""
     category = CharFilter(field_name='category', lookup_expr='exact')
     direction = CharFilter(field_name='direction', lookup_expr='exact')
-    parent = CharFilter(field_name='parent_id', lookup_expr='exact')
+    parent = NumberFilter(field_name='parent_id', lookup_expr='exact')
 
     class Meta:
         model = ProjectAccount
@@ -326,7 +417,9 @@ class ProjectAccountFilter(FilterSet):
 
 class ProjectAccountViewSet(viewsets.ModelViewSet):
     """프로젝트 계정 과목 ViewSet"""
-    queryset = ProjectAccount.objects.select_related('parent').prefetch_related(
+    queryset = ProjectAccount.objects.select_related(
+        'parent', 'parent__parent', 'parent__parent__parent'
+    ).prefetch_related(
         'children', 'children__children'
     ).annotate(
         children_count_annotated=Count('children', filter=Q(children__is_active=True))
@@ -339,13 +432,16 @@ class ProjectAccountViewSet(viewsets.ModelViewSet):
     ordering_fields = ('code', 'name', 'order', 'depth')
     ordering = ('code', 'order')
 
+    def perform_create(self, serializer):
+        _save_serializer(serializer)
+
+    def perform_update(self, serializer):
+        _save_serializer(serializer)
+
     @action(detail=False, methods=['get'])
     def search_with_parents(self, request):
         """
-        계정 검색 (부모 계정 포함)
-
-        하위 계정이 검색 결과에 포함되면 해당 부모 계정들도 결과에 포함시킵니다.
-        분류 전용 계정의 경우 동적으로 computed_direction을 계산하여 표시합니다.
+        계정 검색 (부모 계정 포함, 단일 벌크 로딩)
         """
         query = request.query_params.get('q', '')
         direction = request.query_params.get('direction', '')
@@ -355,85 +451,67 @@ class ProjectAccountViewSet(viewsets.ModelViewSet):
         if not query:
             return Response({'results': []})
 
-        # 1. 직접 매치되는 계정들 검색
-        matched_accounts = ProjectAccount.objects.filter(
-            name__icontains=query,
-            is_active=True
-        ).select_related('parent')
+        all_accounts, get_full_path, get_computed_direction, get_direction_display, get_ancestor_ids = (
+            _build_account_memory_helpers(ProjectAccount)
+        )
+        q_lower = query.lower()
+        is_payment_bool = is_payment.lower() in ('true', '1', 'yes') if is_payment is not None else None
+        requires_contract_bool = (
+            requires_contract.lower() in ('true', '1', 'yes') if requires_contract is not None else None
+        )
 
-        # 2. 프로젝트 특수 필터링
-        if is_payment is not None:
-            is_payment_bool = is_payment.lower() in ('true', '1', 'yes')
-            matched_accounts = matched_accounts.filter(is_payment=is_payment_bool)
+        matched_accounts = []
+        for acc in all_accounts:
+            if not acc.is_active or q_lower not in (acc.name or '').lower():
+                continue
+            if is_payment_bool is not None and acc.is_payment != is_payment_bool:
+                continue
+            if requires_contract_bool is not None and acc.requires_contract != requires_contract_bool:
+                continue
+            if direction and get_computed_direction(acc.pk) not in (direction, 'both') and direction != 'both':
+                continue
+            matched_accounts.append(acc)
 
-        if requires_contract is not None:
-            requires_contract_bool = requires_contract.lower() in ('true', '1', 'yes')
-            matched_accounts = matched_accounts.filter(requires_contract=requires_contract_bool)
-
-        # 3. direction 필터링 (computed_direction 기반)
-        if direction:
-            filtered_accounts = []
-            for account in matched_accounts:
-                computed = account.get_computed_direction()
-                if direction == 'both' or computed == direction or computed == 'both':
-                    filtered_accounts.append(account)
-            matched_accounts = filtered_accounts
-
-        # 4. 매치된 계정들의 모든 부모 계정들 수집
-        parent_accounts = set()
+        parent_accounts = {}
         for account in matched_accounts:
-            parents = account.get_ancestors()
-            parent_accounts.update(parents)
+            for p in get_ancestor_ids(account.pk):
+                parent_accounts[p.pk] = p
 
-        # 5. 결과 조합 및 직렬화
-        results = []
-
-        # 직접 매치된 계정들
-        for account in matched_accounts:
-            results.append({
-                'pk': account.pk,
-                'code': account.code,
-                'name': account.name,
-                'full_path': account.get_full_path(),
-                'computed_direction': account.get_computed_direction(),
-                'computed_direction_display': account.get_direction_display_computed(),
-                'is_category_only': account.is_category_only,
-                'is_parent_of_matches': False,
-                'match_reason': '직접 매치',
-                'is_payment': account.is_payment,
-                'requires_contract': account.requires_contract,
-            })
-
-        # 부모 계정들
-        for parent in parent_accounts:
-            # direction 필터링 적용
-            if direction:
-                computed = parent.get_computed_direction()
-                if not (direction == 'both' or computed == direction or computed == 'both'):
-                    continue
-
-            results.append({
+        unique_results = {}
+        for parent in parent_accounts.values():
+            computed = get_computed_direction(parent.pk)
+            if direction and not (direction == 'both' or computed in (direction, 'both')):
+                continue
+            unique_results[parent.pk] = {
                 'pk': parent.pk,
                 'code': parent.code,
                 'name': parent.name,
-                'full_path': parent.get_full_path(),
-                'computed_direction': parent.get_computed_direction(),
-                'computed_direction_display': parent.get_direction_display_computed(),
+                'full_path': get_full_path(parent.pk),
+                'computed_direction': computed,
+                'computed_direction_display': get_direction_display(parent.pk),
                 'is_category_only': parent.is_category_only,
                 'is_parent_of_matches': True,
                 'match_reason': '상위 계정',
                 'is_payment': parent.is_payment,
                 'requires_contract': parent.requires_contract,
-            })
+            }
 
-        # 중복 제거 (pk 기준)
-        unique_results = {}
-        for result in results:
-            unique_results[result['pk']] = result
+        for account in matched_accounts:
+            unique_results[account.pk] = {
+                'pk': account.pk,
+                'code': account.code,
+                'name': account.name,
+                'full_path': get_full_path(account.pk),
+                'computed_direction': get_computed_direction(account.pk),
+                'computed_direction_display': get_direction_display(account.pk),
+                'is_category_only': account.is_category_only,
+                'is_parent_of_matches': False,
+                'match_reason': '직접 매치',
+                'is_payment': account.is_payment,
+                'requires_contract': account.requires_contract,
+            }
 
-        # code 순으로 정렬
         final_results = sorted(unique_results.values(), key=lambda x: x['code'])
-
         return Response({
             'results': AccountSearchResultSerializer(final_results, many=True).data,
             'count': len(final_results)
@@ -444,7 +522,7 @@ class ProjectAccountViewSet(viewsets.ModelViewSet):
         """계정 트리 구조 조회"""
         category = request.query_params.get('category')
 
-        queryset = ProjectAccount.objects.select_related('parent').filter(is_active=True)
+        queryset = self.get_queryset().filter(is_active=True)
         if category:
             queryset = queryset.filter(category=category)
 
@@ -460,20 +538,20 @@ class ProjectAccountViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def payment_accounts(self, request):
         """분양대금 관련 계정만 조회"""
-        accounts = ProjectAccount.objects.filter(
+        accounts = self.get_queryset().filter(
             is_payment=True,
             is_active=True
-        ).select_related('parent').order_by('code', 'order')
+        ).order_by('code', 'order')
 
         return Response(self.get_serializer(accounts, many=True).data)
 
     @action(detail=False, methods=['get'])
     def contract_accounts(self, request):
         """공급계약 관련 계정만 조회"""
-        accounts = ProjectAccount.objects.filter(
+        accounts = self.get_queryset().filter(
             requires_contract=True,
             is_active=True
-        ).select_related('parent').order_by('code', 'order')
+        ).order_by('code', 'order')
 
         return Response(self.get_serializer(accounts, many=True).data)
 
@@ -493,7 +571,7 @@ class AffiliateFilter(FilterSet):
 
 class AffiliateViewSet(viewsets.ModelViewSet):
     """관계회사/프로젝트 ViewSet"""
-    queryset = Affiliate.objects.select_related('company', 'project').all()
+    queryset = Affiliate.objects.select_related('company', 'project', 'project__issue_project').all()
     serializer_class = AffiliateSerializer
     permission_classes = (permissions.IsAuthenticated, HqProjectModulePermission)
     pagination_class = PageNumberPaginationThreeHundred
@@ -506,17 +584,49 @@ class AffiliateViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(
+            Q(sort='company', company_id__in=get_locked_hq_company_ids())
+        ).exclude(
+            Q(sort='project', project__issue_project__status='9')
+        )
         if user.is_superuser:
             return qs
-        company_ids = get_accessible_company_ids(user)
+        company_ids = get_company_ids_with_permission(user, 'hq.ledger.read')
         project_ids = get_accessible_project_ids(user)
         return qs.filter(
             Q(sort='company', company_id__in=company_ids) |
             Q(sort='project', project_id__in=project_ids)
         )
 
+    def _validate_affiliate_project_scope(self, serializer):
+        sort = serializer.validated_data.get('sort', getattr(serializer.instance, 'sort', None))
+        project = serializer.validated_data.get('project', getattr(serializer.instance, 'project', None))
+        if sort == 'project' and project is not None:
+            issue_project = getattr(project, 'issue_project', None)
+            ip_status = getattr(issue_project, 'status', None)
+            if ip_status == '9':
+                raise PermissionDenied('잠금 보관된 프로젝트에는 관계 항목을 생성/수정할 수 없습니다.')
+            if ip_status == '2':
+                raise PermissionDenied('종료된 프로젝트에는 관계 항목을 생성/수정할 수 없습니다.')
+            user = self.request.user
+            if not (user.is_superuser or getattr(user, 'work_manager', False)):
+                allowed_project_ids = set(get_accessible_project_ids(user, 'ledger.read'))
+                if project.pk not in allowed_project_ids:
+                    raise PermissionDenied('해당 프로젝트에 대한 접근 권한이 없습니다.')
+
+    def perform_create(self, serializer):
+        self._validate_affiliate_project_scope(serializer)
+        _save_serializer(serializer)
+
+    def perform_update(self, serializer):
+        self._validate_affiliate_project_scope(serializer)
+        _save_serializer(serializer)
+
     def perform_destroy(self, instance):
+        if instance.sort == 'project' and instance.project_id:
+            issue_project = getattr(instance.project, 'issue_project', None)
+            if getattr(issue_project, 'status', None) in ('2', '9'):
+                raise PermissionDenied('잠금 또는 종료된 프로젝트의 관계 항목은 삭제할 수 없습니다.')
         try:
             instance.delete()
         except ProtectedError:
@@ -549,31 +659,30 @@ class CompanyBankTransactionViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         """
-        [C-1] 요청 action에 따라 쿼리셋을 분기하되, 항상 소속 회사 RLS 필터를 적용하여 IDOR 차단
+        [C-1] 요청 action에 따라 쿼리셋을 분기하되, 잠금 HQ 제외 및 회사 권한 RLS 필터를 적용
         """
         user = self.request.user
         qs = super().get_queryset().select_related(
             'company', 'bank_account', 'sort', 'creator'
-        )
+        ).exclude(company_id__in=get_locked_hq_company_ids())
         if not user.is_superuser:
-            qs = qs.filter(company_id__in=get_accessible_company_ids(user))
+            qs = qs.filter(company_id__in=get_company_ids_with_permission(user, 'hq.ledger.read'))
 
         if self.action in ('list', 'find_page'):
             return get_company_transactions(self.request.query_params, base_qs=qs)
         return qs
 
-    def _has_hq_manage_perm(self, user):
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return True
-        user_perms = HqProjectModulePermission._get_all_hq_user_permissions(user)
-        return 'hq.ledger.manage' in user_perms or 'ledger.com_manage' in user_perms
+    def _has_hq_manage_perm(self, user, company_id):
+        return has_company_ledger_manage_perm(user, company_id)
 
     def _validate_company_settlement_lock(self, company_id, deal_date, action_label):
         if not company_id or not deal_date:
             return
         try:
             cal = CompanyLedgerCalculation.objects.get(company_id=company_id)
-            if cal.calculated and deal_date <= cal.calculated and not self._has_hq_manage_perm(self.request.user):
+            if cal.calculated and deal_date <= cal.calculated and not self._has_hq_manage_perm(
+                self.request.user, company_id
+            ):
                 raise serializers.ValidationError(f'정산 마감일({cal.calculated}) 이전의 거래는 {action_label}할 수 없습니다.')
         except CompanyLedgerCalculation.DoesNotExist:
             pass
@@ -583,14 +692,16 @@ class CompanyBankTransactionViewSet(viewsets.ModelViewSet):
         company_id = company.pk if hasattr(company, 'pk') else company
         deal_date = serializer.validated_data.get('deal_date')
         self._validate_company_settlement_lock(company_id, deal_date, '생성')
-        serializer.save(creator=self.request.user)
+        _save_serializer(serializer, creator=self.request.user)
 
     def perform_update(self, serializer):
         instance = serializer.instance
+        target_company = serializer.validated_data.get('company', instance.company)
+        target_company_id = target_company.pk if hasattr(target_company, 'pk') else target_company
         self._validate_company_settlement_lock(instance.company_id, instance.deal_date, '수정')
         new_deal_date = serializer.validated_data.get('deal_date', instance.deal_date)
-        self._validate_company_settlement_lock(instance.company_id, new_deal_date, '수정')
-        serializer.save(updator=self.request.user)
+        self._validate_company_settlement_lock(target_company_id, new_deal_date, '수정')
+        _save_serializer(serializer, updator=self.request.user)
 
     def perform_destroy(self, instance):
         self._validate_company_settlement_lock(instance.company_id, instance.deal_date, '삭제')
@@ -657,29 +768,36 @@ class CompanyBankTransactionViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def balance_by_account(self, request):
         """계좌별 잔액 조회 (누적 + 당일 입출금)"""
-        date = request.query_params.get('date', get_today_str())
+        raw_date = request.query_params.get('date')
+        target_date = _parse_iso_date(raw_date) if (raw_date and raw_date != 'undefined') else timezone.localdate()
+        if target_date is None:
+            return Response({'error': 'date must be YYYY-MM-DD'}, status=status.HTTP_400_BAD_REQUEST)
+
         company = request.query_params.get('company')
         is_balance = request.query_params.get('is_balance', '')
 
-        queryset = CompanyBankTransaction.objects.filter(deal_date__lte=date).order_by('bank_account')
+        queryset = CompanyBankTransaction.objects.filter(
+            deal_date__lte=target_date
+        ).exclude(
+            company_id__in=get_locked_hq_company_ids()
+        ).order_by('bank_account')
+
         user = request.user
-        if not user.is_superuser:
-            accessible = get_accessible_company_ids(user)
-            if company:
-                try:
-                    c_id = int(company)
-                    if c_id not in accessible:
-                        queryset = queryset.none()
-                    else:
-                        queryset = queryset.filter(company_id=c_id)
-                except (ValueError, TypeError):
-                    queryset = queryset.none()
+        allowed_companies = get_company_ids_with_permission(user, 'hq.ledger.read')
+        if company:
+            c_id = _parse_int(company)
+            if c_id is None:
+                return Response({'error': 'company must be integer'}, status=status.HTTP_400_BAD_REQUEST)
+            if c_id not in allowed_companies:
+                queryset = queryset.none()
             else:
-                queryset = queryset.filter(company_id__in=accessible)
-        elif company:
-            queryset = queryset.filter(company_id=company)
+                queryset = queryset.filter(company_id=c_id)
+        else:
+            queryset = queryset.filter(company_id__in=allowed_companies)
 
         result = queryset.values(
+            'company_id',
+            bank_id=F('bank_account_id'),
             bank_acc=F('bank_account__alias_name'),
             bank_num=F('bank_account__number')
         ).annotate(
@@ -694,18 +812,18 @@ class CompanyBankTransactionViewSet(viewsets.ModelViewSet):
             )),
             # 당일 합계
             date_inc=Sum(Case(
-                When(sort_id=1, deal_date=date, then=F('amount')),
+                When(sort_id=1, deal_date=target_date, then=F('amount')),
                 default=0
             )),
             date_out=Sum(Case(
-                When(sort_id=2, deal_date=date, then=F('amount')),
+                When(sort_id=2, deal_date=target_date, then=F('amount')),
                 default=0
             ))
         ).annotate(
             balance=F('inc_sum') - F('out_sum')
         )
 
-        if is_balance == 'true':
+        if str(is_balance).lower() in ('true', '1'):
             result = result.exclude(balance=0)
 
         return Response(list(result))
@@ -727,26 +845,33 @@ class CompanyBankTransactionViewSet(viewsets.ModelViewSet):
             return Response({'error': 'from_date must not be after to_date'}, status=status.HTTP_400_BAD_REQUEST)
 
         user = request.user
-        if not user.is_superuser and company_id not in get_accessible_company_ids(user):
+        if company_id not in get_company_ids_with_permission(user, 'hq.ledger.read'):
             return Response({'error': '해당 회사의 원장 데이터를 조회할 권한이 없습니다.'}, status=status.HTTP_403_FORBIDDEN)
 
-        return Response(build_company_monthly_summary(company_id, from_date, to_date))
+        try:
+            return Response(build_company_monthly_summary(company_id, from_date, to_date))
+        except ValueError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     @action(detail=False, methods=['get'])
     def daily_transactions(self, request):
         """특정일 거래 내역 조회"""
-        date = request.query_params.get('date', get_today_str())
-        company = request.query_params.get('company')
+        raw_date = request.query_params.get('date')
+        target_date = _parse_iso_date(raw_date) if raw_date else timezone.localdate()
+        if target_date is None:
+            return Response({'error': 'date must be YYYY-MM-DD'}, status=status.HTTP_400_BAD_REQUEST)
 
-        if not company:
+        company = request.query_params.get('company')
+        c_id = _parse_int(company)
+        if c_id is None:
             return Response(
-                {'error': 'company parameter is required'},
+                {'error': 'valid integer company parameter is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         transactions = list(self.get_queryset().filter(
-            company_id=company,
-            deal_date=date
+            company_id=c_id,
+            deal_date=target_date
         ).select_related(
             'bank_account', 'sort', 'creator'
         ).order_by('sort_id', 'created_at'))
@@ -760,15 +885,15 @@ class CompanyBankTransactionViewSet(viewsets.ModelViewSet):
     def last_deal(self, request):
         """최종 거래 일자 조회"""
         company = request.query_params.get('company')
-
-        if not company:
+        c_id = _parse_int(company)
+        if c_id is None:
             return Response(
-                {'error': 'company parameter is required'},
+                {'error': 'valid integer company parameter is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         last_transaction = self.get_queryset().filter(
-            company_id=company
+            company_id=c_id
         ).order_by('-deal_date', '-created_at').first()
 
         if last_transaction:
@@ -797,11 +922,11 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
         }.get(self.action, 'ledger.read')
 
     def get_queryset(self):
-        """기본 상세 조회 및 생성/수정용 쿼리셋 반환"""
+        """기본 상세 조회 및 생성/수정용 쿼리셋 반환 (잠금 워크스페이스 무조건 제외)"""
         user = self.request.user
         qs = super().get_queryset().select_related(
             'project', 'bank_account', 'sort', 'creator'
-        )
+        ).exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -834,14 +959,16 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
         project_id = project.pk if hasattr(project, 'pk') else project
         deal_date = serializer.validated_data.get('deal_date')
         self._validate_project_settlement_lock(project_id, deal_date, '생성')
-        serializer.save(creator=self.request.user)
+        _save_serializer(serializer, creator=self.request.user)
 
     def perform_update(self, serializer):
         instance = serializer.instance
+        target_project = serializer.validated_data.get('project', instance.project)
+        target_project_id = target_project.pk if hasattr(target_project, 'pk') else target_project
         self._validate_project_settlement_lock(instance.project_id, instance.deal_date, '수정')
         new_deal_date = serializer.validated_data.get('deal_date', instance.deal_date)
-        self._validate_project_settlement_lock(instance.project_id, new_deal_date, '수정')
-        serializer.save(updator=self.request.user)
+        self._validate_project_settlement_lock(target_project_id, new_deal_date, '수정')
+        _save_serializer(serializer, updator=self.request.user)
 
     def perform_destroy(self, instance):
         self._validate_project_settlement_lock(instance.project_id, instance.deal_date, '삭제')
@@ -910,7 +1037,10 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
     def balance_by_account(self, request):
         """계좌별 잔액 조회"""
         raw_date = request.query_params.get('date')
-        date = raw_date if raw_date and raw_date != 'undefined' else get_today_str()
+        target_date = _parse_iso_date(raw_date) if (raw_date and raw_date != 'undefined') else timezone.localdate()
+        if target_date is None:
+            return Response({'error': 'date must be YYYY-MM-DD'}, status=status.HTTP_400_BAD_REQUEST)
+
         project = request.query_params.get('project')
         is_balance = request.query_params.get('is_balance', '')
         directpay = (
@@ -920,7 +1050,11 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
         )
         include_directpay = str(directpay).lower() in ('i', 'true', '1')
 
-        queryset = ProjectBankTransaction.objects.filter(deal_date__lte=date).order_by('bank_account')
+        queryset = ProjectBankTransaction.objects.filter(
+            deal_date__lte=target_date
+        ).exclude(
+            project__issue_project__status='9'
+        ).order_by('bank_account')
         if not include_directpay:
             queryset = queryset.filter(bank_account__directpay=False)
 
@@ -928,21 +1062,20 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             accessible = list(get_accessible_project_ids(user))
             if project:
-                try:
-                    p_id = int(project)
-                    if p_id not in accessible:
-                        queryset = queryset.none()
-                    else:
-                        queryset = queryset.filter(project_id=p_id)
-                except (ValueError, TypeError):
+                p_id = _parse_int(project)
+                if p_id is None:
+                    return Response({'error': 'project must be integer'}, status=status.HTTP_400_BAD_REQUEST)
+                if p_id not in accessible:
                     queryset = queryset.none()
+                else:
+                    queryset = queryset.filter(project_id=p_id)
             else:
                 queryset = queryset.filter(project_id__in=accessible)
         elif project:
-            try:
-                queryset = queryset.filter(project_id=int(project))
-            except (ValueError, TypeError):
-                queryset = queryset.none()
+            p_id = _parse_int(project)
+            if p_id is None:
+                return Response({'error': 'project must be integer'}, status=status.HTTP_400_BAD_REQUEST)
+            queryset = queryset.filter(project_id=p_id)
 
         result = queryset.values(
             bank_id=F('bank_account_id'),
@@ -960,11 +1093,11 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
             )),
             # 당일 합계
             date_inc=Sum(Case(
-                When(sort_id=1, deal_date=date, then=F('amount')),
+                When(sort_id=1, deal_date=target_date, then=F('amount')),
                 default=0
             )),
             date_out=Sum(Case(
-                When(sort_id=2, deal_date=date, then=F('amount')),
+                When(sort_id=2, deal_date=target_date, then=F('amount')),
                 default=0
             ))
         ).annotate(
@@ -979,19 +1112,22 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'])
     def daily_transactions(self, request):
         """특정일 거래 내역 조회"""
+        raw_date = request.query_params.get('date')
+        target_date = _parse_iso_date(raw_date) if raw_date else timezone.localdate()
+        if target_date is None:
+            return Response({'error': 'date must be YYYY-MM-DD'}, status=status.HTTP_400_BAD_REQUEST)
 
-        date = request.query_params.get('date', get_today_str())
         project = request.query_params.get('project')
-
-        if not project:
+        p_id = _parse_int(project)
+        if p_id is None:
             return Response(
-                {'error': 'project parameter is required'},
+                {'error': 'valid integer project parameter is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         transactions = list(self.get_queryset().filter(
-            project_id=project,
-            deal_date=date
+            project_id=p_id,
+            deal_date=target_date
         ).select_related(
             'bank_account', 'sort', 'creator'
         ).order_by('sort_id', 'created_at'))
@@ -1005,15 +1141,15 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
     def last_deal(self, request):
         """최종 거래 일자 조회"""
         project = request.query_params.get('project')
-
-        if not project:
+        p_id = _parse_int(project)
+        if p_id is None:
             return Response(
-                {'error': 'project parameter is required'},
+                {'error': 'valid integer project parameter is required'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         last_transaction = self.get_queryset().filter(
-            project_id=project
+            project_id=p_id
         ).order_by('-deal_date', '-created_at').first()
 
         if last_transaction:
@@ -1064,7 +1200,7 @@ class BankTransactionPreloadMixin:
 
 class CompanyAccountingEntryFilterSet(FilterSet):
     """본사 회계 분개 필터셋"""
-    transaction_id = CharFilter(field_name='transaction_id', lookup_expr='exact')
+    transaction_id = UUIDFilter(field_name='transaction_id', lookup_expr='exact')
 
     class Meta:
         model = CompanyAccountingEntry
@@ -1075,13 +1211,14 @@ class CompanyAccountingEntryFilterSet(FilterSet):
 class CompanyAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelViewSet):
     """본사 회계 분개 ViewSet"""
     queryset = CompanyAccountingEntry.objects.select_related(
-        'company', 'account', 'affiliate', 'affiliate__company', 'affiliate__project'
+        'company', 'account', 'account__parent', 'account__parent__parent', 'account__parent__parent__parent',
+        'affiliate', 'affiliate__company', 'affiliate__project',
     ).all()
     serializer_class = CompanyAccountingEntrySerializer
     permission_classes = (permissions.IsAuthenticated, HqProjectModulePermission)
     pagination_class = PageNumberPaginationFifteen
     filterset_class = CompanyAccountingEntryFilterSet
-    search_fields = ('transaction_id', 'account_code', 'trader')
+    search_fields = ('account__code', 'trader')
     ordering = ['-created_at']
     bank_transaction_model = CompanyBankTransaction
 
@@ -1098,10 +1235,10 @@ class CompanyAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(company_id__in=get_locked_hq_company_ids())
         if user.is_superuser:
             return qs
-        return qs.filter(company_id__in=get_accessible_company_ids(user))
+        return qs.filter(company_id__in=get_company_ids_with_permission(user, 'hq.ledger.read'))
 
     def _check_company_entry_settlement_lock(self, company_id, deal_date, action_label, is_only_account_change=False):
         if is_only_account_change or not company_id or not deal_date:
@@ -1109,25 +1246,21 @@ class CompanyAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
         try:
             cal = CompanyLedgerCalculation.objects.get(company_id=company_id)
             if cal.calculated and deal_date <= cal.calculated:
-                user = self.request.user
-                has_manage = user.is_superuser or getattr(user, 'work_manager', False)
-                if not has_manage:
-                    user_perms = HqProjectModulePermission._get_all_hq_user_permissions(user)
-                    if 'hq.ledger.manage' in user_perms or 'ledger.com_manage' in user_perms:
-                        has_manage = True
-                if not has_manage:
+                if not has_company_ledger_manage_perm(self.request.user, company_id):
                     raise serializers.ValidationError(f'정산 마감일({cal.calculated}) 이전의 분개는 {action_label}할 수 없습니다.')
         except CompanyLedgerCalculation.DoesNotExist:
             pass
 
-    def _validate_company_access_and_tx(self, company_id, tx_id):
+    def _validate_company_access_and_tx(self, company_id, tx_id, required_perm='hq.ledger.read'):
         user = self.request.user
-        if company_id and not user.is_superuser:
-            if company_id not in get_accessible_company_ids(user):
-                from rest_framework.exceptions import PermissionDenied
-                raise PermissionDenied('해당 회사의 회계 분개를 생성/수정할 권한이 없습니다.')
-        tx = CompanyBankTransaction.objects.filter(transaction_id=tx_id).first() if tx_id else None
-        if tx and company_id and tx.company_id != company_id:
+        if company_id and company_id not in get_company_ids_with_permission(user, required_perm):
+            raise PermissionDenied('해당 회사의 회계 분개를 생성/수정할 권한이 없습니다.')
+        if not tx_id:
+            raise serializers.ValidationError({'transaction_id': '은행 거래 ID가 필수입니다.'})
+        tx = CompanyBankTransaction.objects.filter(transaction_id=tx_id).first()
+        if tx is None:
+            raise serializers.ValidationError({'transaction_id': '존재하지 않는 은행 거래 ID입니다.'})
+        if company_id and tx.company_id != company_id:
             raise serializers.ValidationError({
                 'transaction_id': '지정된 은행 거래의 소속 회사와 회계 분개의 소속 회사가 일치하지 않습니다.'
             })
@@ -1137,10 +1270,10 @@ class CompanyAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
         company = serializer.validated_data.get('company')
         company_id = company.pk if hasattr(company, 'pk') else company
         tx_id = serializer.validated_data.get('transaction_id')
-        tx = self._validate_company_access_and_tx(company_id, tx_id)
+        tx = self._validate_company_access_and_tx(company_id, tx_id, required_perm='hq.ledger.create')
         deal_date = tx.deal_date if tx else None
         self._check_company_entry_settlement_lock(company_id, deal_date, '생성')
-        serializer.save()
+        _save_serializer(serializer)
 
     def perform_update(self, serializer):
         instance = serializer.instance
@@ -1148,7 +1281,7 @@ class CompanyAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
         target_company = vdata.get('company', instance.company)
         target_company_id = target_company.pk if hasattr(target_company, 'pk') else target_company
         target_tx_id = vdata.get('transaction_id', instance.transaction_id)
-        target_tx = self._validate_company_access_and_tx(target_company_id, target_tx_id)
+        target_tx = self._validate_company_access_and_tx(target_company_id, target_tx_id, required_perm='hq.ledger.update')
 
         old_deal_date = instance.related_transaction.deal_date if instance.related_transaction else None
         new_deal_date = target_tx.deal_date if target_tx else old_deal_date
@@ -1166,7 +1299,7 @@ class CompanyAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
             self._check_company_entry_settlement_lock(
                 target_company_id, new_deal_date, '수정', is_only_account_change=is_only_account_change
             )
-        serializer.save()
+        _save_serializer(serializer)
 
     def perform_destroy(self, instance):
         deal_date = instance.related_transaction.deal_date if instance.related_transaction else None
@@ -1176,7 +1309,7 @@ class CompanyAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
 
 class ProjectAccountingEntryFilterSet(FilterSet):
     """프로젝트 회계 분개 필터셋"""
-    transaction_id = CharFilter(field_name='transaction_id', lookup_expr='exact')
+    transaction_id = UUIDFilter(field_name='transaction_id', lookup_expr='exact')
 
     class Meta:
         model = ProjectAccountingEntry
@@ -1186,13 +1319,14 @@ class ProjectAccountingEntryFilterSet(FilterSet):
 class ProjectAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelViewSet):
     """프로젝트 회계 분개 ViewSet"""
     queryset = ProjectAccountingEntry.objects.select_related(
-        'project', 'account', 'contract', 'contractor'
+        'project', 'account', 'account__parent', 'account__parent__parent', 'account__parent__parent__parent',
+        'contract', 'contract__contractor', 'contractor', 'contract_payment', 'contract_payment__contract',
     ).all()
     serializer_class = ProjectAccountingEntrySerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     pagination_class = PageNumberPaginationFifteen
     filterset_class = ProjectAccountingEntryFilterSet
-    search_fields = ('transaction_id', 'account_code', 'trader', 'project__name')
+    search_fields = ('account__code', 'trader', 'project__name')
     ordering = ['-created_at']
     bank_transaction_model = ProjectBankTransaction
 
@@ -1209,7 +1343,7 @@ class ProjectAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -1237,14 +1371,17 @@ class ProjectAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
         except ProjectLedgerCalculation.DoesNotExist:
             pass
 
-    def _validate_project_access_and_tx(self, project_id, tx_id):
+    def _validate_project_access_and_tx(self, project_id, tx_id, required_perm='ledger.read'):
         user = self.request.user
         if project_id and not (user.is_superuser or getattr(user, 'work_manager', False)):
-            if project_id not in get_accessible_project_ids(user):
-                from rest_framework.exceptions import PermissionDenied
+            if project_id not in get_accessible_project_ids(user, required_perm):
                 raise PermissionDenied('해당 프로젝트의 회계 분개를 생성/수정할 권한이 없습니다.')
-        tx = ProjectBankTransaction.objects.filter(transaction_id=tx_id).first() if tx_id else None
-        if tx and project_id and tx.project_id != project_id:
+        if not tx_id:
+            raise serializers.ValidationError({'transaction_id': '은행 거래 ID가 필수입니다.'})
+        tx = ProjectBankTransaction.objects.filter(transaction_id=tx_id).first()
+        if tx is None:
+            raise serializers.ValidationError({'transaction_id': '존재하지 않는 은행 거래 ID입니다.'})
+        if project_id and tx.project_id != project_id:
             raise serializers.ValidationError({
                 'transaction_id': '지정된 은행 거래의 소속 프로젝트와 회계 분개의 소속 프로젝트가 일치하지 않습니다.'
             })
@@ -1254,10 +1391,10 @@ class ProjectAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
         project = serializer.validated_data.get('project')
         project_id = project.pk if hasattr(project, 'pk') else project
         tx_id = serializer.validated_data.get('transaction_id')
-        tx = self._validate_project_access_and_tx(project_id, tx_id)
+        tx = self._validate_project_access_and_tx(project_id, tx_id, required_perm='ledger.create')
         deal_date = tx.deal_date if tx else None
         self._check_project_entry_settlement_lock(project_id, deal_date, '생성')
-        serializer.save()
+        _save_serializer(serializer)
 
     def perform_update(self, serializer):
         instance = serializer.instance
@@ -1265,7 +1402,7 @@ class ProjectAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
         target_project = vdata.get('project', instance.project)
         target_project_id = target_project.pk if hasattr(target_project, 'pk') else target_project
         target_tx_id = vdata.get('transaction_id', instance.transaction_id)
-        target_tx = self._validate_project_access_and_tx(target_project_id, target_tx_id)
+        target_tx = self._validate_project_access_and_tx(target_project_id, target_tx_id, required_perm='ledger.update')
 
         old_deal_date = instance.related_transaction.deal_date if instance.related_transaction else None
         new_deal_date = target_tx.deal_date if target_tx else old_deal_date
@@ -1276,6 +1413,12 @@ class ProjectAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
         )
         account_changed = 'account' in vdata and instance.account != vdata['account']
         is_only_account_change = (not important_changed) and account_changed
+        if (
+            account_changed
+            and instance.account
+            and vdata['account'].is_payment != instance.account.is_payment
+        ):
+            is_only_account_change = False
         self._check_project_entry_settlement_lock(
             instance.project_id, old_deal_date, '수정', is_only_account_change=is_only_account_change
         )
@@ -1283,7 +1426,7 @@ class ProjectAccountingEntryViewSet(BankTransactionPreloadMixin, viewsets.ModelV
             self._check_project_entry_settlement_lock(
                 target_project_id, new_deal_date, '수정', is_only_account_change=is_only_account_change
             )
-        serializer.save()
+        _save_serializer(serializer)
 
     def perform_destroy(self, instance):
         deal_date = instance.related_transaction.deal_date if instance.related_transaction else None
@@ -1313,25 +1456,27 @@ class CompanyCompositeTransactionViewSet(viewsets.ViewSet):
             'destroy': 'hq.ledger.delete',
         }.get(self.action, 'hq.ledger.read')
 
-    def _get_bank_transaction(self, request, pk):
-        """[C-1] 소속 회사 RLS가 적용된 은행 거래 조회 (IDOR 방지)"""
-        qs = CompanyBankTransaction.objects.all()
+    def _get_bank_transaction(self, request, pk, required_perm='hq.ledger.read'):
+        """[C-1] 잠금 HQ 제외 및 회사 권한 RLS가 적용된 은행 거래 조회"""
+        pk_int = _parse_int(pk)
+        if pk_int is None:
+            return None
+        qs = CompanyBankTransaction.objects.exclude(company_id__in=get_locked_hq_company_ids())
         if not request.user.is_superuser:
-            qs = qs.filter(company_id__in=get_accessible_company_ids(request.user))
+            qs = qs.filter(company_id__in=get_company_ids_with_permission(request.user, required_perm))
         try:
-            return qs.get(pk=pk)
+            return qs.get(pk=pk_int)
         except CompanyBankTransaction.DoesNotExist:
             return None
 
     def create(self, request):
         """본사 거래 생성 (은행거래 + 회계분개)"""
         company_id = request.data.get('company')
-        if not request.user.is_superuser and company_id:
-            try:
-                c_id_int = int(company_id)
-            except (ValueError, TypeError):
-                c_id_int = None
-            if c_id_int not in get_accessible_company_ids(request.user):
+        if company_id is not None and company_id != '':
+            c_id_int = _parse_int(company_id)
+            if c_id_int is None:
+                return Response({'detail': '유효하지 않은 회사 식별자입니다.'}, status=status.HTTP_400_BAD_REQUEST)
+            if c_id_int not in get_company_ids_with_permission(request.user, 'hq.ledger.create'):
                 return Response({'detail': '해당 회사의 거래를 생성할 권한이 없습니다.'}, status=status.HTTP_403_FORBIDDEN)
 
         serializer = CompanyCompositeTransactionSerializer(
@@ -1340,7 +1485,7 @@ class CompanyCompositeTransactionViewSet(viewsets.ViewSet):
         )
         if serializer.is_valid():
             try:
-                result = serializer.save(creator=request.user)  # creator를 serializer.save()로 전달
+                result = serializer.save(creator=request.user)
             except DjangoValidationError as e:
                 return Response(as_serializer_error(e), status=status.HTTP_400_BAD_REQUEST)
             return Response({
@@ -1351,7 +1496,7 @@ class CompanyCompositeTransactionViewSet(viewsets.ViewSet):
 
     def update(self, request, pk=None):
         """본사 거래 수정 (은행거래 + 회계분개)"""
-        bank_transaction = self._get_bank_transaction(request, pk)
+        bank_transaction = self._get_bank_transaction(request, pk, required_perm='hq.ledger.update')
         if not bank_transaction:
             return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1375,7 +1520,7 @@ class CompanyCompositeTransactionViewSet(viewsets.ViewSet):
 
     def partial_update(self, request, pk=None):
         """본사 거래 부분 수정 (은행거래 + 회계분개)"""
-        bank_transaction = self._get_bank_transaction(request, pk)
+        bank_transaction = self._get_bank_transaction(request, pk, required_perm='hq.ledger.update')
         if not bank_transaction:
             return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -1399,43 +1544,39 @@ class CompanyCompositeTransactionViewSet(viewsets.ViewSet):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     def destroy(self, request, pk=None):
-        """본사 거래 삭제 (은행거래 + 회계분개 일괄 삭제)"""
-        bank_transaction = self._get_bank_transaction(request, pk)
+        """본사 거래 삭제 (은행거래 + 회계분개 일괄 삭제, 원자적 잠금 검증)"""
+        bank_transaction = self._get_bank_transaction(request, pk, required_perm='hq.ledger.delete')
         if not bank_transaction:
             return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
         self.check_object_permissions(request, bank_transaction)
 
-        # 삭제 전 정보 저장 (로깅용)
-        transaction_id = bank_transaction.transaction_id
+        with db_transaction.atomic(using='default'):
+            locked_tx = CompanyBankTransaction.objects.using('default').select_for_update().filter(
+                pk=bank_transaction.pk
+            ).first()
+            if not locked_tx:
+                return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
-        # 정산 마감일 검증
-        try:
-            cal = CompanyLedgerCalculation.objects.get(company_id=bank_transaction.company_id)
-            if cal.calculated and bank_transaction.deal_date <= cal.calculated:
-                user = request.user
-                has_manage_perm = user.is_superuser or getattr(user, 'work_manager', False)
-                if not has_manage_perm:
-                    from apiV1.permissions.ibs_perms import HqProjectModulePermission
-                    user_perms = HqProjectModulePermission._get_all_hq_user_permissions(user)
-                    if 'hq.ledger.manage' in user_perms or 'ledger.com_manage' in user_perms:
-                        has_manage_perm = True
+            transaction_id = locked_tx.transaction_id
 
-                if not has_manage_perm:
-                    return Response({'detail': f'정산 마감일({cal.calculated}) 이전의 거래는 삭제할 수 없습니다.'},
-                                    status=status.HTTP_400_BAD_REQUEST)
-        except CompanyLedgerCalculation.DoesNotExist:
-            pass
+            # 정산 마감일 검증 (본사 보안 격리 + 회사 스코프)
+            try:
+                cal = CompanyLedgerCalculation.objects.using('default').get(company_id=locked_tx.company_id)
+                if cal.calculated and locked_tx.deal_date <= cal.calculated:
+                    if not has_company_ledger_manage_perm(request.user, locked_tx.company_id):
+                        return Response(
+                            {'detail': f'정산 마감일({cal.calculated}) 이전의 거래는 삭제할 수 없습니다.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+            except CompanyLedgerCalculation.DoesNotExist:
+                pass
 
-        # 트랜잭션으로 묶어서 원자적으로 삭제
-        with db_transaction.atomic():
-            # 1. 연결된 회계분개 먼저 삭제
-            deleted_entries_count, _ = CompanyAccountingEntry.objects.filter(
-                transaction_id=transaction_id
+            deleted_entries_count, _ = CompanyAccountingEntry.objects.using('default').filter(
+                company_id=locked_tx.company_id,
+                transaction_id=transaction_id,
             ).delete()
-
-            # 2. 은행거래 삭제
-            bank_transaction.delete()
+            locked_tx.delete(using='default')
 
         return Response({
             'message': '거래가 삭제되었습니다.',
@@ -1492,7 +1633,7 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
 
         if action_name == 'create':
             data = data or {}
-            if 'sort' in data and self._to_int(data.get('sort')) != 1:
+            if 'sort' in data and get_bank_sort_direction(self._to_int(data.get('sort'))) != 'deposit':
                 return Response(
                     {'detail': '일반 입출금 거래 등록은 원장 등록 권한(ledger.create)이 필요합니다.'},
                     status=status.HTTP_403_FORBIDDEN,
@@ -1515,7 +1656,10 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
 
         if action_name == 'update':
             data = data or {}
-            if bank_transaction.sort_id != 1 or ('sort' in data and self._to_int(data.get('sort')) != 1):
+            current_sort_dir = get_bank_sort_direction(bank_transaction.sort if bank_transaction.sort_id else None)
+            if current_sort_dir != 'deposit' or (
+                'sort' in data and get_bank_sort_direction(self._to_int(data.get('sort'))) != 'deposit'
+            ):
                 return Response(
                     {'detail': '수납(입금) 이외의 거래 수정은 원장 수정 권한(ledger.update)이 필요합니다.'},
                     status=status.HTTP_403_FORBIDDEN,
@@ -1530,6 +1674,18 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
                 pk: e for pk, e in existing_entries.items()
                 if not (e.account and e.account.is_payment)
             }
+
+            if non_payment_entries and (
+                ('bank_account' in data and self._to_int(data.get('bank_account')) != bank_transaction.bank_account_id)
+                or ('deal_date' in data and str(data.get('deal_date')) != str(bank_transaction.deal_date))
+                or ('amount' in data and self._to_int(data.get('amount')) != bank_transaction.amount)
+                or ('content' in data and (data.get('content') or '') != (bank_transaction.content or ''))
+                or ('note' in data and (data.get('note') or '') != (bank_transaction.note or ''))
+            ):
+                return Response(
+                    {'detail': '비수납 분개가 포함된 거래의 은행 거래 정보 변경은 원장 수정 권한(ledger.update)이 필요합니다.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
             entries_data = data.get('accounting_entries')
             if isinstance(entries_data, list):
@@ -1556,8 +1712,8 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
                             or ('amount' in entry_data and self._to_int(entry_data.get('amount')) != existing.amount)
                             or ('trader' in entry_data and (entry_data.get('trader') or '') != (existing.trader or ''))
                             or ('evidence_type' in entry_data and entry_data.get('evidence_type') != existing.evidence_type)
-                            or ('contract' in entry_data and entry_data.get('contract') != existing.contract_id)
-                            or ('contractor' in entry_data and entry_data.get('contractor') != existing.contractor_id)
+                            or ('contract' in entry_data and self._to_int(entry_data.get('contract')) != existing.contract_id)
+                            or ('contractor' in entry_data and self._to_int(entry_data.get('contractor')) != existing.contractor_id)
                         ):
                             return Response(
                                 {'detail': '비수납 분개 변경은 원장 수정 권한(ledger.update)이 필요합니다.'},
@@ -1584,7 +1740,8 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
             has_non_payment = ProjectAccountingEntry.objects.filter(
                 transaction_id=bank_transaction.transaction_id
             ).exclude(account__is_payment=True).exists()
-            if bank_transaction.sort_id != 1 or has_non_payment:
+            current_sort_dir = get_bank_sort_direction(bank_transaction.sort if bank_transaction.sort_id else None)
+            if current_sort_dir != 'deposit' or has_non_payment:
                 return Response(
                     {'detail': '일반 회계 분개가 포함된 거래 삭제는 원장 삭제 권한(ledger.delete)이 필요합니다.'},
                     status=status.HTTP_403_FORBIDDEN,
@@ -1634,17 +1791,25 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
             return Response(response_data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-    def update(self, request, pk=None):
-        """프로젝트 거래 수정 (은행거래 + 회계분개 + 계약결제)"""
-        qs = ProjectBankTransaction.objects.all()
+    def _get_bank_transaction(self, request, pk, perm_prefix):
+        pk_int = _parse_int(pk)
+        if pk_int is None:
+            return None
+        qs = ProjectBankTransaction.objects.exclude(project__issue_project__status='9')
         if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
-            allowed_ids = set(get_accessible_project_ids(request.user, 'ledger.update')) | set(
-                get_accessible_project_ids(request.user, 'payment.update')
+            allowed_ids = set(get_accessible_project_ids(request.user, f'ledger.{perm_prefix}')) | set(
+                get_accessible_project_ids(request.user, f'payment.{perm_prefix}')
             )
             qs = qs.filter(project_id__in=allowed_ids)
         try:
-            bank_transaction = qs.get(pk=pk)
+            return qs.get(pk=pk_int)
         except ProjectBankTransaction.DoesNotExist:
+            return None
+
+    def update(self, request, pk=None):
+        """프로젝트 거래 수정 (은행거래 + 회계분개 + 계약결제)"""
+        bank_transaction = self._get_bank_transaction(request, pk, 'update')
+        if not bank_transaction:
             return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
         self.check_object_permissions(request, bank_transaction)
@@ -1668,7 +1833,6 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
                 'bank_transaction': ProjectBankTransactionSerializer(result['bank_transaction']).data,
                 'accounting_entries': ProjectAccountingEntrySerializer(result['accounting_entries'], many=True).data,
             }
-            # 계약 결제 정보가 있는 경우 포함
             if 'contract_payments' in result:
                 response_data['contract_payments'] = [
                     {'pk': cp.pk, 'contract': cp.contract_id, 'installment_order': cp.installment_order_id, } for cp in
@@ -1678,15 +1842,8 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
 
     def partial_update(self, request, pk=None):
         """프로젝트 거래 부분 수정 (은행거래 + 회계분개 + 계약결제)"""
-        qs = ProjectBankTransaction.objects.all()
-        if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
-            allowed_ids = set(get_accessible_project_ids(request.user, 'ledger.update')) | set(
-                get_accessible_project_ids(request.user, 'payment.update')
-            )
-            qs = qs.filter(project_id__in=allowed_ids)
-        try:
-            bank_transaction = qs.get(pk=pk)
-        except ProjectBankTransaction.DoesNotExist:
+        bank_transaction = self._get_bank_transaction(request, pk, 'update')
+        if not bank_transaction:
             return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
         self.check_object_permissions(request, bank_transaction)
@@ -1711,7 +1868,6 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
                 'bank_transaction': ProjectBankTransactionSerializer(result['bank_transaction']).data,
                 'accounting_entries': ProjectAccountingEntrySerializer(result['accounting_entries'], many=True).data,
             }
-            # 계약 결제 정보가 있는 경우 포함
             if 'contract_payments' in result:
                 response_data['contract_payments'] = [
                     {'pk': cp.pk, 'contract': cp.contract_id, 'installment_order': cp.installment_order_id, } for cp in
@@ -1720,16 +1876,9 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     def destroy(self, request, pk=None):
-        """프로젝트 거래 삭제 (은행거래 + 회계분개 + 계약결제 일괄 삭제)"""
-        qs = ProjectBankTransaction.objects.all()
-        if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
-            allowed_ids = set(get_accessible_project_ids(request.user, 'ledger.delete')) | set(
-                get_accessible_project_ids(request.user, 'payment.delete')
-            )
-            qs = qs.filter(project_id__in=allowed_ids)
-        try:
-            bank_transaction = qs.get(pk=pk)
-        except ProjectBankTransaction.DoesNotExist:
+        """프로젝트 거래 삭제 (은행거래 + 회계분개 + 계약결제 일괄 삭제, 원자적 잠금 검증)"""
+        bank_transaction = self._get_bank_transaction(request, pk, 'delete')
+        if not bank_transaction:
             return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
         self.check_object_permissions(request, bank_transaction)
@@ -1739,41 +1888,44 @@ class ProjectCompositeTransactionViewSet(viewsets.ViewSet):
         if perm_error:
             return perm_error
 
-        # 삭제 전 정보 저장 (로깅용)
-        transaction_id = bank_transaction.transaction_id
+        with db_transaction.atomic(using='default'):
+            locked_tx = ProjectBankTransaction.objects.using('default').select_for_update().filter(
+                pk=bank_transaction.pk
+            ).first()
+            if not locked_tx:
+                return Response({'error': '거래를 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
 
-        # 정산 마감일 검증
-        try:
-            cal = ProjectLedgerCalculation.objects.get(project_id=bank_transaction.project_id)
-            if cal.calculated and bank_transaction.deal_date <= cal.calculated:
-                user = request.user
-                has_manage_perm = user.is_superuser or getattr(user, 'work_manager', False)
-                if not has_manage_perm:
-                    try:
-                        from project.models import Project
-                        prj = Project.objects.select_related('issue_project').get(pk=bank_transaction.project_id)
-                        if hasattr(prj, 'issue_project') and prj.issue_project:
-                            user_perms = set(prj.issue_project.get_user_permissions(user))
-                            if 'ledger.manage' in user_perms:
-                                has_manage_perm = True
-                    except Exception:
-                        pass
+            transaction_id = locked_tx.transaction_id
 
-                if not has_manage_perm:
-                    return Response({'detail': f'정산 마감일({cal.calculated}) 이전의 거래는 삭제할 수 없습니다.'},
-                                    status=status.HTTP_400_BAD_REQUEST)
-        except ProjectLedgerCalculation.DoesNotExist:
-            pass
+            try:
+                cal = ProjectLedgerCalculation.objects.using('default').get(project_id=locked_tx.project_id)
+                if cal.calculated and locked_tx.deal_date <= cal.calculated:
+                    user = request.user
+                    has_manage_perm = user.is_superuser or getattr(user, 'work_manager', False)
+                    if not has_manage_perm:
+                        try:
+                            from project.models import Project
+                            prj = Project.objects.select_related('issue_project').get(pk=locked_tx.project_id)
+                            if hasattr(prj, 'issue_project') and prj.issue_project:
+                                user_perms = set(prj.issue_project.get_user_permissions(user))
+                                if 'ledger.manage' in user_perms:
+                                    has_manage_perm = True
+                        except Exception:
+                            pass
 
-        # 트랜잭션으로 묶어서 원자적으로 삭제
-        with db_transaction.atomic():
-            # 1. 연결된 회계분개 삭제 (CASCADE로 ContractPayment도 자동 삭제됨)
-            deleted_entries_count, _ = ProjectAccountingEntry.objects.filter(
-                transaction_id=transaction_id
+                    if not has_manage_perm:
+                        return Response(
+                            {'detail': f'정산 마감일({cal.calculated}) 이전의 거래는 삭제할 수 없습니다.'},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+            except ProjectLedgerCalculation.DoesNotExist:
+                pass
+
+            deleted_entries_count, _ = ProjectAccountingEntry.objects.using('default').filter(
+                project_id=locked_tx.project_id,
+                transaction_id=transaction_id,
             ).delete()
-
-            # 2. 은행거래 삭제
-            bank_transaction.delete()
+            locked_tx.delete(using='default')
 
         return Response({
             'message': '거래가 삭제되었습니다.',
@@ -1801,19 +1953,24 @@ class CompanyLedgerCalculationViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(company_id__in=get_locked_hq_company_ids())
         if user.is_superuser:
             return qs
-        return qs.filter(company_id__in=get_accessible_company_ids(user))
+        return qs.filter(company_id__in=get_company_ids_with_permission(user, 'hq.ledger.read'))
 
     def perform_create(self, serializer):
-        serializer.save(creator=self.request.user)
+        _save_serializer(serializer, creator=self.request.user)
+
+    def perform_update(self, serializer):
+        _save_serializer(serializer)
 
 
-class CompanyLedgerLastDealDateViewSet(viewsets.ReadOnlyModelViewSet):
+class CompanyLedgerLastDealDateViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+    """본사 최종 거래 일자 ViewSet (슬라이스 QuerySet 오류 방지를 위해 list()에서 슬라이스)"""
     queryset = CompanyBankTransaction.objects.all()
     serializer_class = CompanyLedgerLastDealDateSerializer
     permission_classes = (permissions.IsAuthenticated, HqProjectModulePermission)
+    filter_backends = []
 
     @property
     def required_permission(self):
@@ -1821,13 +1978,21 @@ class CompanyLedgerLastDealDateViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        company = self.request.query_params.get('company')
-        qs = CompanyBankTransaction.objects.all()
+        qs = CompanyBankTransaction.objects.exclude(company_id__in=get_locked_hq_company_ids())
         if not user.is_superuser:
-            qs = qs.filter(company_id__in=get_accessible_company_ids(user))
+            qs = qs.filter(company_id__in=get_company_ids_with_permission(user, 'hq.ledger.read'))
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        company = request.query_params.get('company')
         if company:
-            qs = qs.filter(company_id=company)
-        return qs.order_by('-deal_date')[:1]
+            c_id = _parse_int(company)
+            if c_id is None:
+                return Response({'error': 'company must be integer'}, status=status.HTTP_400_BAD_REQUEST)
+            qs = qs.filter(company_id=c_id)
+        rows = qs.order_by('-deal_date', '-created_at')[:1]
+        return Response(self.get_serializer(rows, many=True).data)
 
 
 class ProjectLedgerCalculationViewSet(viewsets.ModelViewSet):
@@ -1844,19 +2009,24 @@ class ProjectLedgerCalculationViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
 
     def perform_create(self, serializer):
-        serializer.save(creator=self.request.user)
+        _save_serializer(serializer, creator=self.request.user)
+
+    def perform_update(self, serializer):
+        _save_serializer(serializer)
 
 
-class ProjectLedgerLastDealDateViewSet(viewsets.ReadOnlyModelViewSet):
+class ProjectLedgerLastDealDateViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+    """프로젝트 최종 거래 일자 ViewSet (슬라이스 QuerySet 오류 방지를 위해 list()에서 슬라이스)"""
     queryset = ProjectBankTransaction.objects.all()
     serializer_class = ProjectLedgerLastDealDateSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
+    filter_backends = []
 
     @property
     def required_permission(self):
@@ -1864,12 +2034,20 @@ class ProjectLedgerLastDealDateViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        project = self.request.query_params.get('project')
-        qs = ProjectBankTransaction.objects.all()
+        qs = ProjectBankTransaction.objects.exclude(project__issue_project__status='9')
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             qs = qs.filter(project_id__in=get_accessible_project_ids(user))
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        qs = self.get_queryset()
+        project = request.query_params.get('project')
         if project:
-            qs = qs.filter(project_id=project)
-        return qs.order_by('-deal_date')[:1]
+            p_id = _parse_int(project)
+            if p_id is None:
+                return Response({'error': 'project must be integer'}, status=status.HTTP_400_BAD_REQUEST)
+            qs = qs.filter(project_id=p_id)
+        rows = qs.order_by('-deal_date', '-created_at')[:1]
+        return Response(self.get_serializer(rows, many=True).data)
 
 

@@ -1,17 +1,53 @@
+from collections import deque
 import hashlib
 import logging
 import uuid
 from typing import Any
 
 from django.core.exceptions import ValidationError
-from django.db import models, transaction
-from django.db.models import Count, Sum
+from django.db import IntegrityError, models, transaction
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 from tree_queries.query import TreeQuerySet
 
 from ledger.services.sync_payment_contract import trigger_sync_contract_payment
 
 logger = logging.getLogger(__name__)
+
+
+def get_bank_sort_direction(sort_obj_or_id):
+    """AccountSort 인스턴스 또는 PK에서 입금('deposit') / 출금('withdraw') 방향 판별"""
+    if sort_obj_or_id is None:
+        return None
+    if hasattr(sort_obj_or_id, 'name'):
+        name = (sort_obj_or_id.name or '').strip()
+        if name == '입금':
+            return 'deposit'
+        if name == '출금':
+            return 'withdraw'
+        sort_id = getattr(sort_obj_or_id, 'pk', None)
+    else:
+        try:
+            sort_id = int(sort_obj_or_id)
+        except (TypeError, ValueError):
+            return None
+        from ibs.models import AccountSort
+        name = (
+            AccountSort.objects.filter(pk=sort_id)
+            .values_list('name', flat=True)
+            .first()
+            or ''
+        ).strip()
+        if name == '입금':
+            return 'deposit'
+        if name == '출금':
+            return 'withdraw'
+
+    if sort_id == 1:
+        return 'deposit'
+    if sort_id == 2:
+        return 'withdraw'
+    return None
 
 
 # ============================================
@@ -65,7 +101,7 @@ class CompanyBankAccount(BankAccount):
 
     회사 본사의 은행 계좌 정보를 관리합니다.
     """
-    company = models.ForeignKey('company.Company', on_delete=models.CASCADE, verbose_name='회사정보',
+    company = models.ForeignKey('company.Company', on_delete=models.PROTECT, verbose_name='회사정보',
                                 related_name='com_bank_accounts')
     depart = models.ForeignKey('company.Department', on_delete=models.SET_NULL,
                                null=True, blank=True, verbose_name='관리부서', related_name='com_bank_accounts')
@@ -74,6 +110,23 @@ class CompanyBankAccount(BankAccount):
         ordering = ['order', 'id']
         verbose_name = '02. 본사 관리 계좌'
         verbose_name_plural = '02. 본사 관리 계좌'
+        constraints = [
+            models.UniqueConstraint(fields=['company', 'alias_name'], name='ledger_com_bank_acc_uniq_alias'),
+            models.UniqueConstraint(
+                fields=['company', 'number'],
+                condition=~Q(number=''),
+                name='ledger_com_bank_acc_uniq_number',
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.depart_id and self.company_id and self.depart.company_id != self.company_id:
+            raise ValidationError({'depart': '관리부서의 회사와 계좌 회사가 일치하지 않습니다.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
 
 
 class ProjectBankAccount(BankAccount):
@@ -82,7 +135,7 @@ class ProjectBankAccount(BankAccount):
 
     프로젝트별 은행 계좌 정보를 관리합니다.
     """
-    project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트',
+    project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트',
                                 related_name='proj_bank_accounts')
     directpay = models.BooleanField('용역비 직불 여부', default=False)
     is_imprest = models.BooleanField('운영비 계좌 여부', default=False)
@@ -91,6 +144,14 @@ class ProjectBankAccount(BankAccount):
         ordering = ['order', 'id']
         verbose_name = '08. 프로젝트 관리 계좌'
         verbose_name_plural = '08. 프로젝트 관리 계좌'
+        constraints = [
+            models.UniqueConstraint(fields=['project', 'alias_name'], name='ledger_pro_bank_acc_uniq_alias'),
+            models.UniqueConstraint(
+                fields=['project', 'number'],
+                condition=~Q(number=''),
+                name='ledger_pro_bank_acc_uniq_number',
+            ),
+        ]
 
 
 # ============================================
@@ -185,12 +246,13 @@ class Account(models.Model):
         ]
 
     def _generate_code(self):
-        """계정 코드 자동 생성"""
+        """계정 코드 자동 생성 (Master DB 기준 조회로 Replica Lag 방지)"""
+        qs = self.__class__.objects.using('default')
         if self.depth == 1:
             # 최상위 계정: 해당 category의 기존 코드를 한 번에 로딩하여 중복 체크
             base_code = self.CATEGORY_BASE_CODES[self.category]
             existing_codes = set(
-                self.__class__.objects.filter(category=self.category)
+                qs.filter(category=self.category)
                 .exclude(pk=self.pk or 0)
                 .values_list('code', flat=True)
             )
@@ -203,10 +265,10 @@ class Account(models.Model):
 
         # 하위 계정: 부모 코드 + (순서 * 깊이별 간격)
         all_codes = set(
-            self.__class__.objects.exclude(pk=self.pk or 0).values_list('code', flat=True)
+            qs.exclude(pk=self.pk or 0).values_list('code', flat=True)
         )
         existing_codes = set(
-            self.__class__.objects.filter(parent=self.parent)
+            qs.filter(parent=self.parent)
             .exclude(pk=self.pk or 0)
             .values_list('code', flat=True)
         )
@@ -232,7 +294,49 @@ class Account(models.Model):
                 return test_code
             sibling_order += 1
 
+    def _recalculate_descendant_depths(self):
+        """상위 계정 변경으로 depth가 달라진 경우 모든 하위 계정의 depth를 재계산"""
+        cls = self.__class__
+        all_rows = list(cls.objects.using('default').values('id', 'parent_id', 'depth'))
+        children_map = {}
+        depth_map = {}
+        for row in all_rows:
+            depth_map[row['id']] = row['depth']
+            pid = row['parent_id']
+            if pid is not None:
+                children_map.setdefault(pid, []).append(row['id'])
+
+        to_update = []
+        queue = deque([(self.pk, self.depth)])
+        visited = {self.pk}
+        while queue:
+            curr_id, curr_depth = queue.popleft()
+            for child_id in children_map.get(curr_id, ()):
+                if child_id in visited:
+                    continue
+                visited.add(child_id)
+                expected_depth = curr_depth + 1
+                if depth_map.get(child_id) != expected_depth:
+                    obj = cls(pk=child_id, depth=expected_depth)
+                    to_update.append(obj)
+                queue.append((child_id, expected_depth))
+
+        if to_update:
+            cls.objects.using('default').bulk_update(to_update, ['depth'])
+
     def save(self, *args, **kwargs):
+        # 순환 참조 사전 방지 (depth 계산 전에 검증)
+        self.clean()
+
+        old_depth = None
+        if self.pk:
+            old_depth = (
+                self.__class__.objects.using('default')
+                .filter(pk=self.pk)
+                .values_list('depth', flat=True)
+                .first()
+            )
+
         # 깊이 자동 계산
         if self.parent:
             self.depth = self.parent.depth + 1
@@ -245,11 +349,21 @@ class Account(models.Model):
         else:
             self.depth = 1
 
-        # 코드 자동 생성 (비어있을 경우에만)
-        if not self.code:
-            self.code = self._generate_code()
+        auto_generate_code = not self.code
+        max_attempts = 5 if auto_generate_code else 1
+        for attempt in range(max_attempts):
+            if auto_generate_code:
+                self.code = self._generate_code()
+            try:
+                with transaction.atomic(using='default'):
+                    super().save(*args, **kwargs)
+                break
+            except IntegrityError:
+                if not auto_generate_code or attempt == max_attempts - 1:
+                    raise
 
-        super().save(*args, **kwargs)
+        if old_depth is not None and old_depth != self.depth:
+            self._recalculate_descendant_depths()
 
     def clean(self):
         """유효성 검증"""
@@ -267,8 +381,13 @@ class Account(models.Model):
     def get_full_path(self):
         """전체 경로 반환 (예: '수익 > 매출 > 분양매출')"""
         path = [self.name]
+        visited = {self.pk} if self.pk else set()
         parent = self.parent
         while parent:
+            if parent.pk and parent.pk in visited:
+                break
+            if parent.pk:
+                visited.add(parent.pk)
             path.insert(0, parent.name)
             parent = parent.parent
         return ' > '.join(path)
@@ -281,7 +400,7 @@ class Account(models.Model):
         """모든 상위 계정 조회 (루트까지)"""
         return list(self.__class__._default_manager.ancestors(self, include_self=include_self))
 
-    def get_computed_direction(self):
+    def get_computed_direction(self, _visited=None):
         """
         분류 전용 계정의 거래 방향을 하위 계정들을 기반으로 계산
 
@@ -292,6 +411,12 @@ class Account(models.Model):
             # 거래 계정인 경우 실제 direction 반환
             return self.direction
 
+        visited = set(_visited) if _visited is not None else set()
+        if self.pk:
+            if self.pk in visited:
+                return None
+            visited.add(self.pk)
+
         # 분류 전용 계정인 경우 하위 계정들의 direction 분석 (prefetch 캐시 우선 활용)
         child_directions = set()
         if hasattr(self, '_prefetched_objects_cache') and 'children' in self._prefetched_objects_cache:
@@ -300,7 +425,7 @@ class Account(models.Model):
             active_children = self.children.filter(is_active=True)
 
         for child in active_children:
-            child_direction = child.get_computed_direction()
+            child_direction = child.get_computed_direction(_visited=visited)
             if child_direction == 'both':
                 # 하위에 'both'가 있으면 즉시 'both' 반환
                 return 'both'
@@ -414,6 +539,25 @@ class Affiliate(models.Model):
         indexes = [
             models.Index(fields=['sort', 'company']),
             models.Index(fields=['sort', 'project']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(sort='company', company__isnull=False, project__isnull=True)
+                    | Q(sort='project', project__isnull=False, company__isnull=True)
+                ),
+                name='ledger_affiliate_sort_xor',
+            ),
+            models.UniqueConstraint(
+                fields=['company'],
+                condition=Q(company__isnull=False),
+                name='ledger_affiliate_uniq_company',
+            ),
+            models.UniqueConstraint(
+                fields=['project'],
+                condition=Q(project__isnull=False),
+                name='ledger_affiliate_uniq_project',
+            ),
         ]
 
     def clean(self):
@@ -548,7 +692,7 @@ class CompanyBankTransaction(BankTransaction):
 
     회사 본사의 은행 거래를 관리합니다.
     """
-    company = models.ForeignKey('company.Company', on_delete=models.CASCADE, verbose_name='회사')
+    company = models.ForeignKey('company.Company', on_delete=models.PROTECT, verbose_name='회사')
     bank_account = models.ForeignKey(CompanyBankAccount, on_delete=models.PROTECT, verbose_name='거래계좌')
     updator = models.ForeignKey('accounts.User', on_delete=models.SET_NULL, null=True, blank=True, verbose_name='편집자',
                                 related_name='updated_transactions')
@@ -558,7 +702,13 @@ class CompanyBankTransaction(BankTransaction):
         verbose_name_plural = '03. 본사 은행 거래'
         ordering = ['-deal_date', '-created_at']
         indexes = [
+            models.Index(fields=['deal_date']),
+            models.Index(fields=['deal_date', 'sort']),
+            models.Index(fields=['company', 'deal_date']),
             models.Index(fields=['bank_account', 'deal_date']),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(amount__gt=0), name='ledger_com_bank_tx_amount_gt_0'),
         ]
 
     def clean(self):
@@ -566,6 +716,33 @@ class CompanyBankTransaction(BankTransaction):
         if self.bank_account_id and self.company_id:
             if self.bank_account.company_id != self.company_id:
                 raise ValidationError({'bank_account': '거래 계좌의 회사와 거래 회사가 일치하지 않습니다.'})
+        if self.bank_account_id and self.bank_account.inactive:
+            old_bank_id = None
+            if self.pk:
+                old_bank_id = (
+                    CompanyBankTransaction.objects.using('default')
+                    .filter(pk=self.pk)
+                    .values_list('bank_account_id', flat=True)
+                    .first()
+                )
+            if self.pk is None or old_bank_id != self.bank_account_id:
+                raise ValidationError({'bank_account': '비활성 계좌는 신규 거래에 사용할 수 없습니다.'})
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic(using='default'):
+            old_company_id = None
+            if self.pk:
+                old_company_id = (
+                    CompanyBankTransaction.objects.using('default')
+                    .filter(pk=self.pk)
+                    .values_list('company_id', flat=True)
+                    .first()
+                )
+            super().save(*args, **kwargs)
+            if old_company_id and old_company_id != self.company_id:
+                CompanyAccountingEntry.objects.using('default').filter(
+                    transaction_id=self.transaction_id
+                ).update(company=self.company)
 
     @property
     def accounting_entries(self):
@@ -574,8 +751,8 @@ class CompanyBankTransaction(BankTransaction):
 
     def delete(self, *args, **kwargs):
         """연결된 회계 분개를 함께 삭제 (트랜잭션 보장)"""
-        with transaction.atomic():
-            CompanyAccountingEntry.objects.filter(transaction_id=self.transaction_id).delete()
+        with transaction.atomic(using='default'):
+            CompanyAccountingEntry.objects.using('default').filter(transaction_id=self.transaction_id).delete()
             return super().delete(*args, **kwargs)
 
     def get_accounting_entries_with_tx(self):
@@ -593,7 +770,7 @@ class ProjectBankTransaction(BankTransaction):
     프로젝트별 은행 거래를 관리합니다.
     운영비 여부는 bank_account.is_imprest를 통해 판단합니다.
     """
-    project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
+    project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트')
     bank_account = models.ForeignKey(ProjectBankAccount, on_delete=models.PROTECT, verbose_name='거래계좌')
     updator = models.ForeignKey('accounts.User', on_delete=models.SET_NULL, null=True, blank=True, verbose_name='편집자',
                                 related_name='updated_project_transactions')
@@ -603,7 +780,13 @@ class ProjectBankTransaction(BankTransaction):
         verbose_name_plural = '09. 프로젝트 은행 거래'
         ordering = ['-deal_date', '-created_at']
         indexes = [
+            models.Index(fields=['deal_date']),
+            models.Index(fields=['deal_date', 'sort']),
+            models.Index(fields=['project', 'deal_date']),
             models.Index(fields=['bank_account', 'deal_date']),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(amount__gt=0), name='ledger_pro_bank_tx_amount_gt_0'),
         ]
 
     def clean(self):
@@ -611,6 +794,17 @@ class ProjectBankTransaction(BankTransaction):
         if self.bank_account_id and self.project_id:
             if self.bank_account.project_id != self.project_id:
                 raise ValidationError({'bank_account': '거래 계좌의 프로젝트와 거래 프로젝트가 일치하지 않습니다.'})
+        if self.bank_account_id and self.bank_account.inactive:
+            old_bank_id = None
+            if self.pk:
+                old_bank_id = (
+                    ProjectBankTransaction.objects.using('default')
+                    .filter(pk=self.pk)
+                    .values_list('bank_account_id', flat=True)
+                    .first()
+                )
+            if self.pk is None or old_bank_id != self.bank_account_id:
+                raise ValidationError({'bank_account': '비활성 계좌는 신규 거래에 사용할 수 없습니다.'})
 
     def save(self, *args, **kwargs):
         """
@@ -620,56 +814,54 @@ class ProjectBankTransaction(BankTransaction):
         - project 변경: AccountingEntry.project 업데이트 → ContractPayment.project 동기화
         - deal_date 변경: ContractPayment.deal_date 동기화
         """
-        # 기존 인스턴스인지 확인 (pk 존재 여부)
-        is_update = self.pk is not None
+        with transaction.atomic(using='default'):
+            is_update = self.pk is not None
 
-        if is_update:
-            # 기존 값 조회 (변경 감지용)
-            try:
-                old_instance = ProjectBankTransaction.objects.get(pk=self.pk)
-                old_project_id = old_instance.project_id
-                old_deal_date = old_instance.deal_date
-            except ProjectBankTransaction.DoesNotExist:
+            if is_update:
+                try:
+                    old_instance = ProjectBankTransaction.objects.using('default').get(pk=self.pk)
+                    old_project_id = old_instance.project_id
+                    old_deal_date = old_instance.deal_date
+                except ProjectBankTransaction.DoesNotExist:
+                    old_project_id = None
+                    old_deal_date = None
+            else:
                 old_project_id = None
                 old_deal_date = None
-        else:
-            old_project_id = None
-            old_deal_date = None
 
-        # 부모 클래스 save() 호출
-        super().save(*args, **kwargs)
+            super().save(*args, **kwargs)
 
-        # 변경 감지 플래그
-        project_changed = is_update and old_project_id and old_project_id != self.project_id
-        deal_date_changed = is_update and old_deal_date and old_deal_date != self.deal_date
+            project_changed = is_update and old_project_id and old_project_id != self.project_id
+            deal_date_changed = is_update and old_deal_date and old_deal_date != self.deal_date
 
-        # project 변경 시 연결된 회계 분개 동기화
-        if project_changed:
-            # 연결된 모든 회계 분개의 project 업데이트
-            updated_count = ProjectAccountingEntry.objects.filter(
-                transaction_id=self.transaction_id
-            ).update(project=self.project)
+            if project_changed:
+                updated_count = ProjectAccountingEntry.objects.using('default').filter(
+                    transaction_id=self.transaction_id
+                ).update(project=self.project)
 
-            if updated_count > 0:
-                logger.info(
-                    f"ProjectBankTransaction(pk={self.pk}) project 변경: "
-                    f"{old_project_id} → {self.project_id}, "
-                    f"연결된 {updated_count}개 회계분개 동기화 완료"
+                if updated_count > 0:
+                    logger.info(
+                        f"ProjectBankTransaction(pk={self.pk}) project 변경: "
+                        f"{old_project_id} → {self.project_id}, "
+                        f"연결된 {updated_count}개 회계분개 동기화 완료"
+                    )
+
+            if project_changed or deal_date_changed:
+                entries = list(
+                    ProjectAccountingEntry.objects.using('default').filter(
+                        transaction_id=self.transaction_id
+                    )
                 )
 
-        # project 또는 deal_date 변경 시 ContractPayment 동기화
-        if project_changed or deal_date_changed:
-            entries = list(ProjectAccountingEntry.objects.filter(transaction_id=self.transaction_id))
+                for entry in entries:
+                    trigger_sync_contract_payment(entry)
 
-            for entry in entries:
-                trigger_sync_contract_payment(entry)
-
-            if deal_date_changed:
-                logger.info(
-                    f"ProjectBankTransaction(pk={self.pk}) deal_date 변경: "
-                    f"{old_deal_date} → {self.deal_date}, "
-                    f"연결된 {len(entries)}개 ContractPayment 동기화 완료"
-                )
+                if deal_date_changed:
+                    logger.info(
+                        f"ProjectBankTransaction(pk={self.pk}) deal_date 변경: "
+                        f"{old_deal_date} → {self.deal_date}, "
+                        f"연결된 {len(entries)}개 ContractPayment 동기화 완료"
+                    )
 
     @property
     def accounting_entries(self):
@@ -678,8 +870,8 @@ class ProjectBankTransaction(BankTransaction):
 
     def delete(self, *args, **kwargs):
         """연결된 회계 분개를 함께 삭제 (트랜잭션 보장, 회계분개 삭제 시 ContractPayment도 CASCADE 삭제)"""
-        with transaction.atomic():
-            ProjectAccountingEntry.objects.filter(transaction_id=self.transaction_id).delete()
+        with transaction.atomic(using='default'):
+            ProjectAccountingEntry.objects.using('default').filter(transaction_id=self.transaction_id).delete()
             return super().delete(*args, **kwargs)
 
     def get_accounting_entries_with_tx(self):
@@ -748,13 +940,19 @@ class AccountingEntry(models.Model):
         if not hasattr(self, '_related_transaction'):
             db = self._state.db or 'default'
             if isinstance(self, CompanyAccountingEntry):
-                self._related_transaction = CompanyBankTransaction.objects.using(db).filter(
-                    transaction_id=self.transaction_id
-                ).first()
+                self._related_transaction = (
+                    CompanyBankTransaction.objects.using(db)
+                    .select_related('sort')
+                    .filter(transaction_id=self.transaction_id)
+                    .first()
+                )
             elif isinstance(self, ProjectAccountingEntry):
-                self._related_transaction = ProjectBankTransaction.objects.using(db).filter(
-                    transaction_id=self.transaction_id
-                ).first()
+                self._related_transaction = (
+                    ProjectBankTransaction.objects.using(db)
+                    .select_related('sort')
+                    .filter(transaction_id=self.transaction_id)
+                    .first()
+                )
             else:
                 self._related_transaction = None
         return self._related_transaction
@@ -778,7 +976,7 @@ class CompanyAccountingEntry(AccountingEntry):
     본사 거래에 대한 회계 분개 정보를 관리합니다.
     CompanyAccount 계정 체계를 사용합니다.
     """
-    company = models.ForeignKey('company.Company', on_delete=models.CASCADE, verbose_name='회사')
+    company = models.ForeignKey('company.Company', on_delete=models.PROTECT, verbose_name='회사')
 
     # 본사 계정 체계 (CompanyAccount 참조)
     account = models.ForeignKey(CompanyAccount, on_delete=models.PROTECT, verbose_name='계정 과목',
@@ -795,28 +993,55 @@ class CompanyAccountingEntry(AccountingEntry):
         verbose_name_plural = '04. 본사 회계 분개'
         ordering = ['-created_at']
         indexes = [
+            models.Index(fields=['transaction_id']),
+            models.Index(fields=['company', 'transaction_id']),
+            models.Index(fields=['created_at']),
+            models.Index(fields=['evidence_type']),
             models.Index(fields=['account', 'created_at']),
             models.Index(fields=['affiliate']),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(amount__gt=0), name='ledger_com_entry_amount_gt_0'),
         ]
 
     def clean(self):
         """유효성 검증"""
         super().clean()
 
+        old_row = None
+        if self.pk:
+            old_row = (
+                CompanyAccountingEntry.objects.using('default')
+                .filter(pk=self.pk)
+                .values('account_id', 'transaction_id')
+                .first()
+            )
+        account_changed = self.pk is None or (old_row is not None and old_row['account_id'] != self.account_id)
+        tx_changed = self.pk is None or (old_row is not None and old_row['transaction_id'] != self.transaction_id)
+
         # 계정이 분류 전용인지 확인
-        if self.account and self.account.is_category_only:
+        if self.account_id and self.account.is_category_only:
             raise ValidationError({
                 'account': f'"{self.account.name}"는 분류 전용 계정이므로 거래에 사용할 수 없습니다. 하위 계정을 선택해주세요.'
             })
 
-        # 계정이 비활성화 상태인지 확인
-        if self.account and not self.account.is_active:
+        # 계정이 비활성화 상태인지 확인 (신규 또는 계정 변경 시만 차단하여 기존 분개 편집 허용)
+        if self.account_id and not self.account.is_active and account_changed:
             raise ValidationError({
                 'account': f'"{self.account.name}"는 비활성 계정이므로 사용할 수 없습니다.'
             })
 
+        # 계정 거래방향 vs 은행 거래 구분 일치 확인 (신규 또는 계정/거래 변경 시)
+        if self.account_id and self.account.direction and (account_changed or tx_changed):
+            tx = self.related_transaction
+            sort_dir = get_bank_sort_direction(tx.sort) if (tx and tx.sort_id) else None
+            if sort_dir and self.account.direction != sort_dir:
+                raise ValidationError({
+                    'account': f'"{self.account.name}" 계정의 거래방향과 은행 거래 구분이 일치하지 않습니다.'
+                })
+
         # requires_affiliate 검증
-        if self.account and self.account.requires_affiliate and not self.affiliate:
+        if self.account_id and self.account.requires_affiliate and not self.affiliate_id:
             raise ValidationError({
                 'affiliate': f'"{self.account.name}" 계정은 관계회사/프로젝트 선택이 필수입니다.'
             })
@@ -839,7 +1064,7 @@ class ProjectAccountingEntry(AccountingEntry):
     - 일반적으로 project는 생성 시에만 지정하고, 이후 변경하지 않는 것을 권장합니다.
     - 변경이 필요한 경우 ProjectBankTransaction.project를 변경하면 자동으로 동기화됩니다.
     """
-    project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
+    project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트')
 
     # 프로젝트 계정 체계 (ProjectAccount 참조)
     account = models.ForeignKey(ProjectAccount, on_delete=models.PROTECT, verbose_name='계정 과목',
@@ -858,8 +1083,15 @@ class ProjectAccountingEntry(AccountingEntry):
         verbose_name_plural = '10. 프로젝트 회계 분개'
         ordering = ['-created_at']
         indexes = [
+            models.Index(fields=['transaction_id']),
+            models.Index(fields=['project', 'transaction_id']),
+            models.Index(fields=['created_at']),
+            models.Index(fields=['evidence_type']),
             models.Index(fields=['account', 'created_at']),
             models.Index(fields=['contract']),
+        ]
+        constraints = [
+            models.CheckConstraint(condition=Q(amount__gt=0), name='ledger_pro_entry_amount_gt_0'),
         ]
 
     def clean_fields(self, exclude=None):
@@ -879,17 +1111,43 @@ class ProjectAccountingEntry(AccountingEntry):
         """유효성 검증"""
         super().clean()
 
+        old_row = None
+        if self.pk:
+            old_row = (
+                ProjectAccountingEntry.objects.using('default')
+                .filter(pk=self.pk)
+                .values('account_id', 'transaction_id')
+                .first()
+            )
+        account_changed = self.pk is None or (old_row is not None and old_row['account_id'] != self.account_id)
+        tx_changed = self.pk is None or (old_row is not None and old_row['transaction_id'] != self.transaction_id)
+
         # 계정이 분류 전용인지 확인
-        if self.account and self.account.is_category_only:
+        if self.account_id and self.account.is_category_only:
             raise ValidationError({
                 'account': f'"{self.account.name}"는 분류 전용 계정이므로 거래에 사용할 수 없습니다. 하위 계정을 선택해주세요.'
             })
 
-        # 계정이 비활성화 상태인지 확인
-        if self.account and not self.account.is_active:
+        # 계정이 비활성화 상태인지 확인 (신규 또는 계정 변경 시만 차단)
+        if self.account_id and not self.account.is_active and account_changed:
             raise ValidationError({
                 'account': f'"{self.account.name}"는 비활성 계정이므로 사용할 수 없습니다.'
             })
+
+        tx = self.related_transaction
+        sort_dir = get_bank_sort_direction(tx.sort) if (tx and tx.sort_id) else None
+        # 출금 거래에 공급대금(is_payment=True) 계정 차단
+        if self.account_id and self.account.is_payment and sort_dir == 'withdraw':
+            raise ValidationError({
+                'account': '출금 거래에는 공급대금 계정을 사용할 수 없습니다.'
+            })
+
+        # 계정 거래방향 vs 은행 거래 구분 일치 확인 (신규 또는 계정/거래 변경 시)
+        if self.account_id and self.account.direction and (account_changed or tx_changed):
+            if sort_dir and self.account.direction != sort_dir:
+                raise ValidationError({
+                    'account': f'"{self.account.name}" 계정의 거래방향과 은행 거래 구분이 일치하지 않습니다.'
+                })
 
         # 계약-프로젝트 일치 검증
         if self.contract_id and self.project_id:
@@ -906,11 +1164,18 @@ class ProjectAccountingEntry(AccountingEntry):
                 raise ValidationError({
                     'contractor': '계약자와 계약 정보가 일치하지 않습니다.'
                 })
+        elif self.contractor_id and not self.contract_id and self.project_id:
+            # contract가 비어 있더라도 contractor에 연결된 contract가 타 프로젝트 소속이면 차단 (해지 등 contract=None 이력은 허용)
+            contractor_contract = getattr(self.contractor, 'contract', None)
+            if contractor_contract and contractor_contract.project_id != self.project_id:
+                raise ValidationError({
+                    'contractor': '계약자의 프로젝트와 분개 프로젝트가 일치하지 않습니다.'
+                })
 
         # requires_contract 여부와 무관하게 회계 거래에서는 contract 없이도 '미매칭 수납건'으로 입력을 허용함
         # (현장/분양 수납 관리 부서에서 사후에 계약자를 매칭할 수 있도록 지원)
 
-    @transaction.atomic
+    @transaction.atomic(using='default')
     def save(self, *args, **kwargs):
         """
         저장 전 유효성 검증 및 ContractPayment 동기화
@@ -929,11 +1194,12 @@ class ProjectAccountingEntry(AccountingEntry):
 
         # project 변경 감지 (경고용)
         if is_update:
-            try:
-                old_instance = ProjectAccountingEntry.objects.get(pk=self.pk)
-                old_project_id = old_instance.project_id
-            except ProjectAccountingEntry.DoesNotExist:
-                pass
+            old_project_id = (
+                ProjectAccountingEntry.objects.using('default')
+                .filter(pk=self.pk)
+                .values_list('project_id', flat=True)
+                .first()
+            )
 
         # 유효성 검증
         self.full_clean()
@@ -960,7 +1226,7 @@ class ProjectAccountingEntry(AccountingEntry):
 
 class CompanyLedgerCalculation(models.Model):
     """본사 원장 정산 기록"""
-    company = models.OneToOneField('company.Company', on_delete=models.CASCADE, unique=True, verbose_name='회사')
+    company = models.OneToOneField('company.Company', on_delete=models.PROTECT, unique=True, verbose_name='회사')
     calculated = models.DateField('정산일', null=True, blank=True)
     creator = models.ForeignKey('accounts.User', on_delete=models.SET_NULL, null=True, verbose_name='등록자')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -970,13 +1236,22 @@ class CompanyLedgerCalculation(models.Model):
         verbose_name = '05. 본사 원장 정산'
         verbose_name_plural = '05. 본사 원장 정산'
 
+    def clean(self):
+        super().clean()
+        if self.calculated and self.calculated > timezone.localdate():
+            raise ValidationError({'calculated': '미래 날짜로 정산일을 설정할 수 없습니다.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
     def __str__(self):
         return f'{self.company} 정산일: {self.calculated}'
 
 
 class ProjectLedgerCalculation(models.Model):
     """프로젝트 원장 정산 기록"""
-    project = models.OneToOneField('project.Project', on_delete=models.CASCADE, unique=True, verbose_name='프로젝트')
+    project = models.OneToOneField('project.Project', on_delete=models.PROTECT, unique=True, verbose_name='프로젝트')
     calculated = models.DateField('정산일', null=True, blank=True)
     creator = models.ForeignKey('accounts.User', on_delete=models.SET_NULL, null=True, verbose_name='등록자')
     created_at = models.DateTimeField(auto_now_add=True)
@@ -985,6 +1260,15 @@ class ProjectLedgerCalculation(models.Model):
     class Meta:
         verbose_name = '11. 프로젝트 원장 정산'
         verbose_name_plural = '11. 프로젝트 원장 정산'
+
+    def clean(self):
+        super().clean()
+        if self.calculated and self.calculated > timezone.localdate():
+            raise ValidationError({'calculated': '미래 날짜로 정산일을 설정할 수 없습니다.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f'{self.project} 정산일: {self.calculated}'
@@ -1016,6 +1300,10 @@ class ImportJob(models.Model):
     RESOURCE_TYPE_CHOICES = [
         ('company_account', 'CompanyAccount'),
         ('project_account', 'ProjectAccount'),
+        ('company_bank_transaction', 'CompanyBankTransaction'),
+        ('project_bank_transaction', 'ProjectBankTransaction'),
+        ('company_accounting_entry', 'CompanyAccountingEntry'),
+        ('project_accounting_entry', 'ProjectAccountingEntry'),
     ]
 
     job_type = models.CharField('작업 유형', max_length=10, choices=JOB_TYPE_CHOICES)
