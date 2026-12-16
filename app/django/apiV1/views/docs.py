@@ -695,9 +695,12 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
 
         try:
             validate_docs_uploaded_file(uploaded_file, pdf_only=True)
-        except DjangoValidationError as exc:
-            msg = exc.messages[0] if getattr(exc, 'messages', None) else str(exc)
-            return Response({'error': msg}, status=status.HTTP_400_BAD_REQUEST)
+        except DjangoValidationError:
+            logger.warning("PDF upload validation failed in upload_pdf.", exc_info=True)
+            return Response(
+                {'error': '업로드한 PDF 파일이 유효하지 않습니다.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
         # 기존 PDF 교체 저장
         letter.pdf_file = uploaded_file
