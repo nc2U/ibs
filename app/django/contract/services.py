@@ -446,7 +446,11 @@ class UnitAssignmentService:
             ).first()
             if old_house_unit and (not new_house_unit_pk or old_house_unit.pk != new_house_unit_pk):
                 old_house_unit.key_unit = None
-                old_house_unit.save()
+                old_house_unit._allow_contract_unit_change = True
+                try:
+                    old_house_unit.save()
+                finally:
+                    old_house_unit._allow_contract_unit_change = False
 
         UnitAssignmentService._detach_previous_house_unit_on_key_unit(
             new_key_unit, keep_house_unit_pk=new_house_unit.pk if new_house_unit else None
@@ -1496,7 +1500,11 @@ class ContractorReleaseService:
         try:
             unit = contract.key_unit.houseunit
             unit.key_unit = None
-            unit.save()
+            unit._allow_contract_unit_change = True
+            try:
+                unit.save()
+            finally:
+                unit._allow_contract_unit_change = False
             return unit
         except (ObjectDoesNotExist, AttributeError):
             return None

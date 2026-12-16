@@ -1,8 +1,11 @@
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from rest_framework import serializers
 
 from contract.models import Contract, Contractor, ContractPrice
-from items.models import UnitType, UnitFloorType, KeyUnit, BuildingUnit, HouseUnit, OptionItem
+from items.models import (
+    UnitType, UnitFloorType, KeyUnit, BuildingUnit, HouseUnit, OptionItem,
+    is_safe_css_color,
+)
 
 
 # Items --------------------------------------------------------------------------
@@ -12,8 +15,12 @@ class UnitTypeSerializer(serializers.ModelSerializer):
         fields = ('pk', 'project', 'sort', 'main_or_sub', 'name', 'color',
                   'actual_area', 'supply_area', 'contract_area',
                   'average_price', 'price_setting', 'num_unit')
+        validators = []
 
     def validate(self, attrs):
+        if self.instance is not None and 'project' in attrs and attrs['project'] != self.instance.project:
+            raise serializers.ValidationError({'project': '이미 등록된 타입의 프로젝트는 변경할 수 없습니다.'})
+
         project = attrs.get('project') or (self.instance.project if self.instance else None)
         name = attrs.get('name') or (self.instance.name if self.instance else '')
         if project and name:
@@ -23,13 +30,22 @@ class UnitTypeSerializer(serializers.ModelSerializer):
             if qs.exists():
                 raise serializers.ValidationError({'name': f'해당 프로젝트에 이미 동일한 타입 명칭({name})이 등록되어 있습니다.'})
 
+        color = attrs.get('color', getattr(self.instance, 'color', ''))
+        if color and not is_safe_css_color(color):
+            raise serializers.ValidationError({'color': '타입색상은 HEX 코드(#RRGGBB 등) 또는 영문 색상명만 허용됩니다.'})
+
         actual_area = attrs.get('actual_area', getattr(self.instance, 'actual_area', None))
         supply_area = attrs.get('supply_area', getattr(self.instance, 'supply_area', None))
         contract_area = attrs.get('contract_area', getattr(self.instance, 'contract_area', None))
+        for field_name, val in (('actual_area', actual_area), ('supply_area', supply_area), ('contract_area', contract_area)):
+            if val is not None and val < 0:
+                raise serializers.ValidationError({field_name: '면적은 0 이상이어야 합니다.'})
         if actual_area is not None and supply_area is not None and actual_area > supply_area:
             raise serializers.ValidationError({'supply_area': '공급면적은 전용면적보다 크거나 같아야 합니다.'})
         if supply_area is not None and contract_area is not None and supply_area > contract_area:
             raise serializers.ValidationError({'contract_area': '계약면적은 공급면적보다 크거나 같아야 합니다.'})
+        if actual_area is not None and contract_area is not None and actual_area > contract_area:
+            raise serializers.ValidationError({'contract_area': '계약면적은 전용면적보다 크거나 같아야 합니다.'})
         return attrs
 
 
@@ -47,6 +63,8 @@ class UnitFloorTypeSerializer(serializers.ModelSerializer):
         fields = ('pk', 'project', 'sort', 'start_floor', 'end_floor', 'extra_cond', 'alias_name')
 
     def validate(self, attrs):
+        if self.instance is not None and 'project' in attrs and attrs['project'] != self.instance.project:
+            raise serializers.ValidationError({'project': '이미 등록된 층별 조건의 프로젝트는 변경할 수 없습니다.'})
         start_floor = attrs.get('start_floor') if 'start_floor' in attrs else (self.instance.start_floor if self.instance else None)
         end_floor = attrs.get('end_floor') if 'end_floor' in attrs else (self.instance.end_floor if self.instance else None)
         if start_floor is not None and end_floor is not None and start_floor > end_floor:
@@ -60,8 +78,11 @@ class BuildingUnitSerializer(serializers.ModelSerializer):
     class Meta:
         model = BuildingUnit
         fields = ('pk', 'project', 'name')
+        validators = []
 
     def validate(self, attrs):
+        if self.instance is not None and 'project' in attrs and attrs['project'] != self.instance.project:
+            raise serializers.ValidationError({'project': '이미 등록된 동의 프로젝트는 변경할 수 없습니다.'})
         project = attrs.get('project') or (self.instance.project if self.instance else None)
         name = attrs.get('name') or (self.instance.name if self.instance else '')
         if project and name:
@@ -114,6 +135,7 @@ class HouseUnitSerializer(serializers.ModelSerializer):
                   'name', 'key_unit', 'bldg_line', 'floor_no', 'is_hold', 'hold_reason',
                   'unit_code')
         read_only_fields = ('__str__',)
+        validators = []
 
     def validate(self, attrs):
         building_unit = attrs.get('building_unit') if 'building_unit' in attrs else (self.instance.building_unit if self.instance else None)
@@ -123,10 +145,23 @@ class HouseUnitSerializer(serializers.ModelSerializer):
 
         errors = {}
 
+        if 'unit_code' in attrs:
+            raw_unit_code = (attrs.get('unit_code') or '').strip()
+            if raw_unit_code:
+                attrs['unit_code'] = raw_unit_code
+            else:
+                attrs.pop('unit_code', None)
+
+        if 'key_unit' in attrs and attrs.get('key_unit') is not None and 'unit_code' in attrs:
+            if attrs['key_unit'].unit_code != attrs['unit_code']:
+                errors['unit_code'] = '지정한 계약 유닛(key_unit)과 유닛 코드(unit_code)가 일치하지 않습니다.'
+
         if building_unit and unit_type and building_unit.project_id != unit_type.project_id:
             errors['unit_type'] = '동수와 타입의 프로젝트가 일치하지 않습니다.'
         if building_unit and floor_type and floor_type.project_id != building_unit.project_id:
             errors['floor_type'] = '동수와 층범위 타입의 프로젝트가 일치하지 않습니다.'
+        if floor_type and unit_type and floor_type.sort and unit_type.sort and floor_type.sort != unit_type.sort:
+            errors['floor_type'] = '호수의 타입종류와 층범위 타입의 타입종류가 일치하지 않습니다.'
         if building_unit and key_unit and key_unit.project_id != building_unit.project_id:
             errors['key_unit'] = '동수와 계약유닛의 프로젝트가 일치하지 않습니다.'
         if unit_type and key_unit and key_unit.unit_type_id != unit_type.id:
@@ -176,7 +211,7 @@ class HouseUnitSerializer(serializers.ModelSerializer):
 
     @classmethod
     def _resolve_key_unit(cls, validated_data, instance=None):
-        unit_code = validated_data.pop('unit_code', None)
+        unit_code = (validated_data.pop('unit_code', None) or '').strip()
         if unit_code:
             # [P0-보안] 계약이 체결된 세대의 unit_code 교체 방어
             if (
@@ -198,37 +233,48 @@ class HouseUnitSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {'unit_type': '동수와 타입의 프로젝트가 일치하지 않습니다.'}
                 )
-            # [C-2] transaction.atomic + select_for_update 으로 Race Condition 차단
-            # get_or_create 시 다른 타입과의 unique_together 충돌(500)을 방어하기 위해 filter 후 검증
-            with transaction.atomic():
-                key_unit = KeyUnit.objects.select_for_update().filter(
-                    project=building_unit.project,
-                    unit_code=unit_code,
-                ).first()
-                if key_unit:
+            # [C-2] transaction.atomic + select_for_update + savepoint로 동시 생성 Race Condition 차단
+            key_unit = KeyUnit.objects.select_for_update().filter(
+                project=building_unit.project,
+                unit_code=unit_code,
+            ).first()
+            if key_unit:
+                if key_unit.unit_type_id != unit_type.pk:
+                    raise serializers.ValidationError(
+                        {'unit_code': f'해당 유닛 코드({unit_code})는 이미 다른 타입({key_unit.unit_type})으로 등록되어 있습니다.'}
+                    )
+            else:
+                try:
+                    with transaction.atomic():
+                        key_unit = KeyUnit.objects.create(
+                            project=building_unit.project,
+                            unit_type=unit_type,
+                            unit_code=unit_code,
+                        )
+                except IntegrityError:
+                    key_unit = KeyUnit.objects.select_for_update().get(
+                        project=building_unit.project,
+                        unit_code=unit_code,
+                    )
                     if key_unit.unit_type_id != unit_type.pk:
                         raise serializers.ValidationError(
                             {'unit_code': f'해당 유닛 코드({unit_code})는 이미 다른 타입({key_unit.unit_type})으로 등록되어 있습니다.'}
                         )
-                else:
-                    key_unit = KeyUnit.objects.create(
-                        project=building_unit.project,
-                        unit_type=unit_type,
-                        unit_code=unit_code,
+            if hasattr(key_unit, 'houseunit') and key_unit.houseunit is not None:
+                if instance is None or key_unit.houseunit.pk != instance.pk:
+                    raise serializers.ValidationError(
+                        {'unit_code': f'해당 유닛 코드({unit_code})는 이미 다른 세대({key_unit.houseunit})에 배정되어 있습니다.'}
                     )
-                if hasattr(key_unit, 'houseunit') and key_unit.houseunit is not None:
-                    if instance is None or key_unit.houseunit.pk != instance.pk:
-                        raise serializers.ValidationError(
-                            {'unit_code': f'해당 유닛 코드({unit_code})는 이미 다른 세대({key_unit.houseunit})에 배정되어 있습니다.'}
-                        )
-                validated_data['key_unit'] = key_unit
+            validated_data['key_unit'] = key_unit
         return validated_data
 
     def create(self, validated_data):
-        return super().create(self._resolve_key_unit(validated_data))
+        with transaction.atomic():
+            return super().create(self._resolve_key_unit(validated_data))
 
     def update(self, instance, validated_data):
-        return super().update(instance, self._resolve_key_unit(validated_data, instance=instance))
+        with transaction.atomic():
+            return super().update(instance, self._resolve_key_unit(validated_data, instance=instance))
 
 
 
@@ -293,6 +339,9 @@ class OptionItemSerializer(serializers.ModelSerializer):
         read_only_fields = ('pk',)
 
     def validate(self, attrs):
+        if self.instance is not None and 'project' in attrs and attrs['project'] != self.instance.project:
+            raise serializers.ValidationError({'project': '이미 등록된 옵션 품목의 프로젝트는 변경할 수 없습니다.'})
+
         opt_price = attrs.get('opt_price') if 'opt_price' in attrs else (self.instance.opt_price if self.instance else None)
         opt_deposit = attrs.get('opt_deposit') if 'opt_deposit' in attrs else (self.instance.opt_deposit if self.instance else None)
         opt_balance = attrs.get('opt_balance') if 'opt_balance' in attrs else (self.instance.opt_balance if self.instance else None)
@@ -313,6 +362,8 @@ class OptionItemSerializer(serializers.ModelSerializer):
                     )
 
         types = attrs.get('types')
+        if types is None and self.instance is not None:
+            types = list(self.instance.types.all())
         project = attrs.get('project') or (self.instance.project if self.instance else None)
         if types and project:
             invalid_types = [t for t in types if t.project_id != project.id]

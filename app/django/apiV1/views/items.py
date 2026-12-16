@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db.models import Q, ProtectedError
 from django_filters import BooleanFilter, NumberFilter, CharFilter
 from django_filters.rest_framework import FilterSet
@@ -7,11 +8,9 @@ from apiV1.permissions._utils import get_project_ids_with_permission
 from apiV1.permissions.auth_perms import permissions, IsProjectStaffOrReadOnly
 from apiV1.permissions.ibs_perms import IbsModulePermission
 from items.models import UnitType, UnitFloorType, KeyUnit, BuildingUnit, HouseUnit, OptionItem
-from work.models import IssueProject
 from ..pagination import (
     PageNumberPaginationFifty, PageNumberPaginationOneHundred,
-    PageNumberPaginationThreeHundred, PageNumberPaginationOneThousand,
-    PageNumberPaginationThreeThousand
+    PageNumberPaginationOneThousand, PageNumberPaginationThreeThousand,
 )
 from ..serializers.items import (UnitTypeSerializer, UnitFloorTypeSerializer, KeyUnitSerializer,
                                  BuildingUnitSerializer, HouseUnitSerializer, AllHouseUnitSerializer,
@@ -64,7 +63,7 @@ class UnitTypeViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -103,7 +102,7 @@ class UnitFloorTypeViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -116,6 +115,12 @@ class UnitFloorTypeViewSet(viewsets.ModelViewSet):
         target_proj = serializer.validated_data.get('project', serializer.instance.project)
         _check_items_project_access(self.request.user, target_proj)
         serializer.save()
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise serializers.ValidationError('기준 공급가격 등 연관 데이터가 존재하는 층별 조건은 삭제할 수 없습니다.')
 
 
 class KeyUnitListFilterSet(FilterSet):
@@ -154,7 +159,7 @@ class KeyUnitViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -171,7 +176,10 @@ class KeyUnitViewSet(viewsets.ModelViewSet):
     def perform_destroy(self, instance):
         if hasattr(instance, 'contract') and instance.contract is not None:
             raise serializers.ValidationError('계약이 체결된 계약 유닛은 삭제할 수 없습니다.')
-        instance.delete()
+        try:
+            instance.delete()
+        except (ProtectedError, DjangoValidationError):
+            raise serializers.ValidationError('연관 데이터가 존재하는 계약 유닛은 삭제할 수 없습니다.')
 
 
 class BuildingUnitViewSet(viewsets.ModelViewSet):
@@ -192,7 +200,7 @@ class BuildingUnitViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(project_id__in=get_accessible_project_ids(user))
@@ -226,7 +234,10 @@ class HouseUnitFilterSet(FilterSet):
 
 
 class HouseUnitViewSet(viewsets.ModelViewSet):
-    queryset = HouseUnit.objects.select_related('unit_type', 'floor_type', 'building_unit', 'key_unit').all()
+    queryset = HouseUnit.objects.select_related(
+        'unit_type', 'floor_type', 'building_unit', 'building_unit__project',
+        'key_unit', 'key_unit__contract',
+    ).all()
     serializer_class = HouseUnitSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     pagination_class = PageNumberPaginationOneThousand
@@ -243,7 +254,7 @@ class HouseUnitViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(building_unit__project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(building_unit__project_id__in=get_accessible_project_ids(user))
@@ -263,7 +274,7 @@ class HouseUnitViewSet(viewsets.ModelViewSet):
             raise serializers.ValidationError('계약이 체결된 세대(호수)는 삭제할 수 없습니다.')
         try:
             instance.delete()
-        except ProtectedError:
+        except (ProtectedError, DjangoValidationError):
             raise serializers.ValidationError('계약 또는 공급가격 등 연관 데이터가 존재하는 세대는 삭제할 수 없습니다.')
 
 
@@ -271,7 +282,7 @@ class AvailableHouseUnitViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = HouseUnit.objects.select_related('unit_type', 'floor_type', 'building_unit', 'key_unit').all()
     serializer_class = HouseUnitSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
-    pagination_class = PageNumberPaginationThreeHundred
+    pagination_class = PageNumberPaginationOneThousand
     filterset_class = HouseUnitFilterSet
     search_fields = ('name', 'building_unit__name', 'hold_reason')
 
@@ -281,7 +292,7 @@ class AvailableHouseUnitViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        queryset = super().get_queryset()
+        queryset = super().get_queryset().exclude(building_unit__project__issue_project__status='9')
         project = _parse_positive_int(self.request.query_params.get('project', None))
         unit_type = _parse_positive_int(self.request.query_params.get('unit_type', None))
         contract = _parse_positive_int(self.request.query_params.get('contract', None))
@@ -329,7 +340,7 @@ class AllHouseUnitViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        queryset = super().get_queryset()
+        queryset = super().get_queryset().exclude(building_unit__project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return queryset
         return queryset.filter(building_unit__project_id__in=get_accessible_project_ids(user))
@@ -339,6 +350,7 @@ class HouseUnitSummaryViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = HouseUnit.objects.select_related('unit_type', 'building_unit').all()
     serializer_class = HouseUnitSummarySerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
+    pagination_class = PageNumberPaginationOneThousand
     filterset_class = HouseUnitFilterSet
     search_fields = ('name', 'building_unit__name')
 
@@ -348,7 +360,7 @@ class HouseUnitSummaryViewSet(viewsets.ReadOnlyModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(building_unit__project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs
         return qs.filter(building_unit__project_id__in=get_accessible_project_ids(user))
@@ -372,7 +384,7 @@ class OptionItemViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().exclude(project__issue_project__status='9')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs.distinct()
         return qs.filter(project_id__in=get_accessible_project_ids(user)).distinct()

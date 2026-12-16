@@ -27,7 +27,8 @@ def get_project_pk_from_request(request, view):
         )
     if pk is None:
         pk = (
-            query_params.get('agency__project')
+            query_params.get('building_unit__project')
+            or query_params.get('agency__project')
             or query_params.get('team__agency__project')
             or query_params.get('contract__project')
             or query_params.get('period__project')

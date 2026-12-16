@@ -1009,4 +1009,405 @@ class ItemsAdminQueryOptimizationTest(TestCase):
             _ = list(item.types.all())
 
 
+class ItemsAuditHardeningRegressionTests(APITestCase):
+    """items 앱 정밀검사 취약점 보완 회귀 테스트"""
+
+    def setUp(self):
+        self.admin_user = User.objects.create_superuser(
+            username='items_audit_admin', email='items_audit_admin@test.com', password='password123'
+        )
+        self.work_mgr = User.objects.create_user(
+            username='items_audit_wm', email='items_audit_wm@test.com', password='password123', work_manager=True
+        )
+        self.user_a = User.objects.create_user(
+            username='items_audit_ua', email='items_audit_ua@test.com', password='password123'
+        )
+        self.company = Company.objects.create(name='아이템감사건설')
+        perm_read, _ = Permission.objects.get_or_create(
+            code='contract.read', defaults={'name': '계약 조회', 'module': 'contract', 'is_for_project': True}
+        )
+        perm_update, _ = Permission.objects.get_or_create(
+            code='contract.update', defaults={'name': '계약 수정', 'module': 'contract', 'is_for_project': True}
+        )
+        role = Role.objects.create(name='분양담당_감사', category='ibs_pr_manage', creator=self.admin_user)
+        role.permissions.add(perm_read, perm_update)
+
+        self.ip_a = IssueProject.objects.create(
+            company=self.company, name='감사projA', slug='items-audit-a', type='2', creator=self.admin_user
+        )
+        self.project_a = Project.objects.create(
+            issue_project=self.ip_a, name='감사projA', kind='1',
+            start_year=2026, monthly_aggr_start_date='2026-01-01',
+            construction_start_date='2026-03-01', construction_period_months=24,
+        )
+        Member.objects.create(user=self.user_a, project=self.ip_a).roles.add(role)
+
+        self.ip_b = IssueProject.objects.create(
+            company=self.company, name='감사projB', slug='items-audit-b', type='2', creator=self.admin_user
+        )
+        self.project_b = Project.objects.create(
+            issue_project=self.ip_b, name='감사projB', kind='1',
+            start_year=2026, monthly_aggr_start_date='2026-01-01',
+            construction_start_date='2026-03-01', construction_period_months=24,
+        )
+
+        self.unit_type_a = UnitType.objects.create(
+            project=self.project_a, name='84A', color='#123456', sort='1', num_unit=50
+        )
+        self.unit_type_b = UnitType.objects.create(
+            project=self.project_b, name='59A', color='#654321', sort='1', num_unit=30
+        )
+        self.floor_type_a = UnitFloorType.objects.create(
+            project=self.project_a, sort='1', start_floor=1, end_floor=10, alias_name='저층'
+        )
+        self.bldg_a = BuildingUnit.objects.create(project=self.project_a, name='101동')
+        self.bldg_b = BuildingUnit.objects.create(project=self.project_b, name='201동')
+        self.key_unit_a = KeyUnit.objects.create(
+            project=self.project_a, unit_type=self.unit_type_a, unit_code='KU-AUD-1'
+        )
+        self.house_a = HouseUnit.objects.create(
+            building_unit=self.bldg_a, unit_type=self.unit_type_a, floor_type=self.floor_type_a,
+            bldg_line=1, floor_no=1, name='101', key_unit=self.key_unit_a,
+        )
+        self.house_a_free = HouseUnit.objects.create(
+            building_unit=self.bldg_a, unit_type=self.unit_type_a, floor_type=self.floor_type_a,
+            bldg_line=2, floor_no=1, name='102',
+        )
+        self.house_b = HouseUnit.objects.create(
+            building_unit=self.bldg_b, unit_type=self.unit_type_b,
+            bldg_line=1, floor_no=1, name='201',
+        )
+        self.option_a = OptionItem.objects.create(
+            project=self.project_a, opt_name='시스템에어컨', opt_price=5000000
+        )
+        self.option_a.types.add(self.unit_type_a)
+
+    def test_c1_locked_workspace_excluded_from_all_items_viewsets_even_for_superuser(self):
+        """[C-1] 잠금보관(status='9') 프로젝트의 items 데이터는 superuser/work_manager 포함 모든 엔드포인트에서 차단·은닉"""
+        self.ip_a.status = '9'
+        self.ip_a.save()
+
+        for actor in (self.admin_user, self.work_mgr):
+            self.client.force_authenticate(user=actor)
+
+            # building_unit__project 파라미터 직접 조회 시 IbsModulePermission이 403 차단
+            self.assertEqual(
+                self.client.get(f'/api/v1/house-unit/?building_unit__project={self.project_a.pk}').status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+            self.assertEqual(
+                self.client.get(f'/api/v1/all-house-unit/?building_unit__project={self.project_a.pk}').status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+
+            # 파라미터 없이 목록 조회 시 잠금 프로젝트 데이터 제외 확인
+            type_pks = [x['pk'] for x in self.client.get('/api/v1/type/').data['results']]
+            self.assertNotIn(self.unit_type_a.pk, type_pks)
+            self.assertIn(self.unit_type_b.pk, type_pks)
+
+            self.assertNotIn(self.floor_type_a.pk, [x['pk'] for x in self.client.get('/api/v1/floor/').data['results']])
+            self.assertNotIn(self.key_unit_a.pk, [x['pk'] for x in self.client.get('/api/v1/key-unit/').data['results']])
+            self.assertNotIn(self.bldg_a.pk, [x['pk'] for x in self.client.get('/api/v1/bldg/').data['results']])
+            self.assertNotIn(self.option_a.pk, [x['pk'] for x in self.client.get('/api/v1/option-item/').data['results']])
+            self.assertNotIn(self.house_a.pk, [x['pk'] for x in self.client.get('/api/v1/house-unit/').data['results']])
+            self.assertNotIn(self.house_a_free.pk, [x['pk'] for x in self.client.get('/api/v1/available-house-unit/').data['results']])
+            self.assertNotIn(self.house_a.pk, [x['pk'] for x in self.client.get('/api/v1/all-house-unit/').data['results']])
+            self.assertNotIn(self.house_a.pk, [x['pk'] for x in self.client.get('/api/v1/unit-summary/').data['results']])
+
+    def test_c2_bulk_delete_and_admin_delete_blocked_for_contracted_units(self):
+        """[C-2] QuerySet.delete() 일괄 삭제 및 Admin delete_queryset 경로에서도 계약 체결 KeyUnit/HouseUnit 삭제 차단"""
+        from django.contrib.admin.sites import AdminSite
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.contrib.sessions.middleware import SessionMiddleware
+        from django.test import RequestFactory
+        from items.admin import KeyUnitAdmin, HouseUnitAdmin
+
+        og = OrderGroup.objects.create(project=self.project_a, order_number=1, name='1차')
+        contract = Contract.objects.create(
+            project=self.project_a, order_group=og, serial_number='CONT-BULK-DEL',
+            key_unit=self.key_unit_a, creator=self.admin_user,
+        )
+
+        # 1. ORM QuerySet.delete() 차단 (pre_delete 시그널)
+        with self.assertRaises(ValidationError):
+            with transaction.atomic():
+                KeyUnit.objects.filter(pk=self.key_unit_a.pk).delete()
+        contract.refresh_from_db()
+        self.assertEqual(contract.key_unit_id, self.key_unit_a.pk)
+
+        with self.assertRaises(ValidationError):
+            with transaction.atomic():
+                HouseUnit.objects.filter(pk=self.house_a.pk).delete()
+        self.assertTrue(HouseUnit.objects.filter(pk=self.house_a.pk).exists())
+
+        # 2. Admin has_delete_permission / delete_queryset 차단
+        factory = RequestFactory()
+        req = factory.post('/admin/')
+        req.user = self.admin_user
+        SessionMiddleware(lambda r: None).process_request(req)
+        req._messages = FallbackStorage(req)
+
+        ku_admin = KeyUnitAdmin(KeyUnit, AdminSite())
+        self.assertFalse(ku_admin.has_delete_permission(req, self.key_unit_a))
+        ku_admin.delete_queryset(req, KeyUnit.objects.filter(pk=self.key_unit_a.pk))
+        self.assertTrue(KeyUnit.objects.filter(pk=self.key_unit_a.pk).exists())
+
+        hu_admin = HouseUnitAdmin(HouseUnit, AdminSite())
+        self.assertFalse(hu_admin.has_delete_permission(req, self.house_a))
+        hu_admin.delete_queryset(req, HouseUnit.objects.filter(pk=self.house_a.pk))
+        self.assertTrue(HouseUnit.objects.filter(pk=self.house_a.pk).exists())
+
+    def test_c3_admin_import_export_fail_closed_and_styled_color_sanitized(self):
+        """[C-3] Admin Import/Export 슈퍼유저 제한, _filter_items_admin_queryset Fail-Closed, styled_color CSS 인젝션 방어"""
+        from types import SimpleNamespace
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from items.admin import (
+            UnitTypeAdmin, UnitFloorTypeAdmin, KeyUnitAdmin,
+            BuildingUnitAdmin, HouseUnitAdmin, OptionItemAdmin,
+            _filter_items_admin_queryset,
+        )
+
+        # 1. _filter_items_admin_queryset(user=None) -> 0건
+        self.assertEqual(_filter_items_admin_queryset(UnitType.objects.all(), SimpleNamespace(user=None)).count(), 0)
+
+        # 2. 비슈퍼유저 Import/Export 차단 + FK 폼 범위 제한
+        factory = RequestFactory()
+        req_wm = factory.get('/admin/')
+        req_wm.user = self.work_mgr
+        req_ua = factory.get('/admin/')
+        req_ua.user = self.user_a
+        site = AdminSite()
+
+        for admin_cls, model_cls in (
+            (UnitTypeAdmin, UnitType),
+            (UnitFloorTypeAdmin, UnitFloorType),
+            (KeyUnitAdmin, KeyUnit),
+            (BuildingUnitAdmin, BuildingUnit),
+            (HouseUnitAdmin, HouseUnit),
+            (OptionItemAdmin, OptionItem),
+        ):
+            adm = admin_cls(model_cls, site)
+            self.assertFalse(adm.has_import_permission(req_wm))
+            self.assertFalse(adm.has_export_permission(req_wm))
+
+        ut_admin = UnitTypeAdmin(UnitType, site)
+        proj_field = UnitType._meta.get_field('project')
+        ff = ut_admin.formfield_for_foreignkey(proj_field, req_ua)
+        self.assertEqual(list(ff.queryset.values_list('pk', flat=True)), [self.project_a.pk])
+
+        # 3. styled_color CSS 인젝션 폴백
+        bad_ut = SimpleNamespace(color='red; background-image:url(x)')
+        rendered = ut_admin.styled_color(bad_ut)
+        self.assertIn('#cccccc', rendered)
+        self.assertNotIn('url(x)', rendered)
+
+    def test_h1_immutable_project_on_items_update(self):
+        """[H-1] UnitType, UnitFloorType, BuildingUnit, OptionItem 수정 시 타 프로젝트로 project 변경 차단"""
+        self.client.force_authenticate(user=self.admin_user)
+
+        self.assertEqual(
+            self.client.patch(f'/api/v1/type/{self.unit_type_a.pk}/', {'project': self.project_b.pk}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(f'/api/v1/floor/{self.floor_type_a.pk}/', {'project': self.project_b.pk}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(f'/api/v1/bldg/{self.bldg_a.pk}/', {'project': self.project_b.pk}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(f'/api/v1/option-item/{self.option_a.pk}/', {'project': self.project_b.pk}).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_h2_unit_floor_type_protected_delete_returns_400(self):
+        """[H-2] SalesPriceByGT에 연결된 UnitFloorType 삭제 시 500 대신 400 반환"""
+        from payment.models import SalesPriceByGT
+
+        og = OrderGroup.objects.create(project=self.project_a, order_number=1, name='1차')
+        SalesPriceByGT.objects.create(
+            project=self.project_a, order_group=og,
+            unit_type=self.unit_type_a, unit_floor_type=self.floor_type_a, price=500000000,
+        )
+        self.client.force_authenticate(user=self.admin_user)
+        res = self.client.delete(f'/api/v1/floor/{self.floor_type_a.pk}/')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(UnitFloorType.objects.filter(pk=self.floor_type_a.pk).exists())
+
+    def test_h3_house_unit_clean_contract_guard_and_atomic_resolve_key_unit(self):
+        """[H-3] HouseUnit.clean() 계약 세대 보호, 저장 실패 시 고아 KeyUnit 롤백, 동시성 IntegrityError 복구"""
+        from unittest.mock import patch
+
+        og = OrderGroup.objects.create(project=self.project_a, order_number=1, name='1차')
+        Contract.objects.create(
+            project=self.project_a, order_group=og, serial_number='CONT-H3',
+            key_unit=self.key_unit_a, creator=self.admin_user,
+        )
+        ku_other = KeyUnit.objects.create(project=self.project_a, unit_type=self.unit_type_a, unit_code='KU-ALT')
+        ut_other = UnitType.objects.create(project=self.project_a, name='74A', color='#222222', sort='1', num_unit=10)
+        bldg_other = BuildingUnit.objects.create(project=self.project_a, name='102동')
+
+        # 1. HouseUnit.clean() ORM 레벨 계약 세대 변조 차단
+        self.house_a.key_unit = ku_other
+        with self.assertRaises(ValidationError):
+            self.house_a.save()
+        self.house_a.refresh_from_db()
+
+        self.house_a.unit_type = ut_other
+        with self.assertRaises(ValidationError):
+            self.house_a.save()
+        self.house_a.refresh_from_db()
+
+        self.house_a.building_unit = bldg_other
+        with self.assertRaises(ValidationError):
+            self.house_a.save()
+        self.house_a.refresh_from_db()
+
+        # 2. HouseUnit 생성 중 실패 시 _resolve_key_unit에서 만든 KeyUnit도 함께 롤백(고아 방지)
+        self.client.force_authenticate(user=self.user_a)
+        with patch.object(HouseUnit, 'save', side_effect=IntegrityError('forced save error')):
+            with self.assertLogs('django.request', level='ERROR'):
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic():
+                        self.client.post('/api/v1/house-unit/', {
+                            'building_unit': self.bldg_a.pk,
+                            'unit_type': self.unit_type_a.pk,
+                            'bldg_line': 5,
+                            'floor_no': 5,
+                            'name': '505',
+                            'unit_code': 'KU-ORPH',
+                        })
+        self.assertFalse(KeyUnit.objects.filter(project=self.project_a, unit_code='KU-ORPH').exists())
+
+        # 3. 동시 생성 Race Condition으로 IntegrityError 발생 시 세이브포인트 복구 후 201 성공
+        KeyUnit.objects.create(project=self.project_a, unit_type=self.unit_type_a, unit_code='KU-RACE')
+        with patch.object(
+            KeyUnit.objects,
+            'select_for_update',
+            side_effect=[KeyUnit.objects.none(), KeyUnit.objects.all()],
+        ):
+            res_race = self.client.post('/api/v1/house-unit/', {
+                'building_unit': self.bldg_a.pk,
+                'unit_type': self.unit_type_a.pk,
+                'bldg_line': 6,
+                'floor_no': 6,
+                'name': '606',
+                'unit_code': 'KU-RACE',
+            })
+        self.assertEqual(res_race.status_code, status.HTTP_201_CREATED)
+
+    def test_h4_db_and_orm_unique_constraints(self):
+        """[H-4] UnitType, BuildingUnit, HouseUnit ORM/DB 중복 제약 및 빈 호수명(name='') 예외 허용"""
+        with self.assertRaises(ValidationError):
+            UnitType.objects.create(project=self.project_a, name='84A', color='#abcdef', sort='1', num_unit=5)
+        with self.assertRaises(ValidationError):
+            BuildingUnit.objects.create(project=self.project_a, name='101동')
+        with self.assertRaises(ValidationError):
+            HouseUnit.objects.create(
+                building_unit=self.bldg_a, unit_type=self.unit_type_a, bldg_line=1, floor_no=1, name='999'
+            )
+        with self.assertRaises(ValidationError):
+            HouseUnit.objects.create(
+                building_unit=self.bldg_a, unit_type=self.unit_type_a, bldg_line=9, floor_no=9, name='101'
+            )
+
+        # name='' 은 복수 세대 허용
+        hu_blank_1 = HouseUnit.objects.create(
+            building_unit=self.bldg_a, unit_type=self.unit_type_a, bldg_line=1, floor_no=20, name=''
+        )
+        hu_blank_2 = HouseUnit.objects.create(
+            building_unit=self.bldg_a, unit_type=self.unit_type_a, bldg_line=2, floor_no=20, name=''
+        )
+        self.assertIsNotNone(hu_blank_1.pk)
+        self.assertIsNotNone(hu_blank_2.pk)
+
+    def test_h5_pagination_capacities(self):
+        """[H-5] AvailableHouseUnitViewSet, HouseUnitSummaryViewSet 페이지네이션 상향 검증"""
+        from apiV1.views.items import AvailableHouseUnitViewSet, HouseUnitSummaryViewSet
+
+        self.assertGreaterEqual(AvailableHouseUnitViewSet.pagination_class.page_size, 1000)
+        self.assertGreaterEqual(HouseUnitSummaryViewSet.pagination_class.page_size, 1000)
+
+    def test_m1_to_m5_validation_and_protect_hardening(self):
+        """[M-1~M-5] 면적/색상 검증, Project PROTECT, 층타입 sort 불일치, unit_code 정규화, OptionItem M2M 차단"""
+        from django.db.models import ProtectedError
+
+        self.client.force_authenticate(user=self.admin_user)
+
+        # [M-1] 음수 면적, supply_area=None 시 actual>contract 역전, 비정상 color 차단
+        self.assertEqual(
+            self.client.post('/api/v1/type/', {
+                'project': self.project_a.pk, 'name': '84D', 'color': '#111111',
+                'sort': '1', 'num_unit': 5, 'actual_area': '-1.0',
+            }).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.post('/api/v1/type/', {
+                'project': self.project_a.pk, 'name': '84E', 'color': '#111111',
+                'sort': '1', 'num_unit': 5, 'actual_area': '84.0', 'contract_area': '59.0',
+            }).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.post('/api/v1/type/', {
+                'project': self.project_a.pk, 'name': '84F', 'color': 'red;position:fixed',
+                'sort': '1', 'num_unit': 5,
+            }).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        # [M-3] HouseUnit unit_type.sort != floor_type.sort 차단
+        mall_floor = UnitFloorType.objects.create(
+            project=self.project_a, sort='5', start_floor=1, end_floor=2, alias_name='상가1-2층'
+        )
+        res_sort = self.client.post('/api/v1/house-unit/', {
+            'building_unit': self.bldg_a.pk,
+            'unit_type': self.unit_type_a.pk,
+            'floor_type': mall_floor.pk,
+            'bldg_line': 8,
+            'floor_no': 1,
+            'name': '108',
+        })
+        self.assertEqual(res_sort.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('floor_type', res_sort.data)
+
+        # [M-4] unit_code 앞뒤 공백 정규화 + key_unit과 불일치 unit_code 동시 전달 차단
+        res_trim = self.client.post('/api/v1/house-unit/', {
+            'building_unit': self.bldg_a.pk,
+            'unit_type': self.unit_type_a.pk,
+            'bldg_line': 7,
+            'floor_no': 7,
+            'name': '707',
+            'unit_code': '  KU-TRIM  ',
+        })
+        self.assertEqual(res_trim.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(KeyUnit.objects.filter(project=self.project_a, unit_code='KU-TRIM').exists())
+
+        ku_free = KeyUnit.objects.create(project=self.project_a, unit_type=self.unit_type_a, unit_code='KU-FREE8')
+        res_conflict = self.client.post('/api/v1/house-unit/', {
+            'building_unit': self.bldg_a.pk,
+            'unit_type': self.unit_type_a.pk,
+            'bldg_line': 7,
+            'floor_no': 8,
+            'name': '807',
+            'key_unit': ku_free.pk,
+            'unit_code': 'KU-DIFF',
+        })
+        self.assertEqual(res_conflict.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('unit_code', res_conflict.data)
+
+        # [M-5] OptionItem.types M2M ORM 추가 시 타 프로젝트 UnitType 차단
+        with self.assertRaises(ValidationError):
+            with transaction.atomic():
+                self.option_a.types.add(self.unit_type_b)
+
+        # [M-2] Project 삭제 시 UnitType/UnitFloorType/OptionItem PROTECT 차단
+        with self.assertRaises(ProtectedError):
+            self.project_a.delete()
+
+
 

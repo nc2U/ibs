@@ -1697,7 +1697,7 @@ class ContractAndPaymentSecurityTests(APITestCase):
             building_unit=self.cp_a.house_unit.building_unit,
             key_unit=ku_comm,
             name='103호',
-            bldg_line=1,
+            bldg_line=3,
             floor_no=1
         )
         cp_comm = ContractPrice.objects.create(contract=None, house_unit=hu_comm, price=400000000)
