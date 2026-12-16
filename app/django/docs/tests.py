@@ -261,6 +261,12 @@ class DocsAppSecurityTests(TestCase):
     def test_official_letter_solo_approval_instant_completion(self):
         """승인(전결)권자 직접 기안(is_solo_approval=True) 시 전자결재 즉시 최종 승인 처리 검증"""
         from approval.models import DocCategory, DocumentType, ApprovalDocument, ApprovalStep
+        from company.models.organization import DutyTitle
+
+        ceo_duty = DutyTitle.objects.create(company=self.company_a, code='CEO', name='대표이사')
+        StaffAssignment.objects.filter(
+            staff__user=self.author_user, company=self.company_a
+        ).update(duty=ceo_duty)
 
         category = DocCategory.objects.create(name='공문카테고리', code='OFFICIAL_CAT')
         doc_type = DocumentType.objects.create(
@@ -965,6 +971,13 @@ class DocsAppSecurityTests(TestCase):
         self.assertTrue(OfficialLetter.objects.filter(pk=pending_letter.pk).exists())
 
         # 2. 반려/회수 상태 기존 ApprovalDocument가 있는 공문 재상신 시 기존 문서 재사용
+        from company.models.organization import DutyTitle
+
+        ceo_duty = DutyTitle.objects.create(company=self.company_a, code='CEO', name='대표이사')
+        StaffAssignment.objects.filter(
+            staff__user=self.author_user, company=self.company_a
+        ).update(duty=ceo_duty)
+
         old_doc = ApprovalDocument.objects.create(
             title='이전 결재문서',
             doc_type=DocumentType.objects.get(code='OL_REUSE_TYPE'),
@@ -1083,3 +1096,485 @@ class DocsAppSecurityTests(TestCase):
         self.assertEqual(res.status_code, status.HTTP_201_CREATED)
         self.assertLessEqual(len(res.data['description']), 255)
         self.assertIn('복사됨', res.data['description'])
+
+
+class DocsDeepAuditRegressionTests(TestCase):
+    """docs 앱 정밀감사(보안/결재/권한/파일/PDF/Excel/스크랩/로그) 회귀 테스트"""
+
+    def setUp(self):
+        from company.models.organization import DutyTitle
+        from accounts.models import DocScrape
+        self.client = APIClient()
+
+        self.company_a = Company.objects.create(name='감사건설A')
+        self.company_b = Company.objects.create(name='감사건설B')
+
+        self.superuser = User.objects.create_superuser(
+            username='audit_super', email='audit_super@test.com', password='password123'
+        )
+        self.work_mgr = User.objects.create_user(
+            username='audit_wm', email='audit_wm@test.com', password='password123',
+            work_manager=True,
+        )
+        self.member_a = User.objects.create_user(
+            username='audit_member_a', email='audit_member_a@test.com', password='password123'
+        )
+        self.outsider_b = User.objects.create_user(
+            username='audit_outsider_b', email='audit_outsider_b@test.com', password='password123'
+        )
+        self.no_docs_user = User.objects.create_user(
+            username='audit_nodocs', email='audit_nodocs@test.com', password='password123'
+        )
+
+        self.dept_a = Department.objects.create(company=self.company_a, name='감사관리팀')
+        self.dept_b = Department.objects.create(company=self.company_b, name='타사팀')
+        self.duty_ceo = DutyTitle.objects.create(company=self.company_a, code='CEO', name='대표이사')
+        self.duty_staff = DutyTitle.objects.create(company=self.company_a, code='STAFF', name='담당')
+
+        self.staff_wm = Staff.objects.create(
+            company=self.company_a, user=self.work_mgr, name='매니저A',
+            id_number='910101-1234567', personal_phone='010-1000-0001', date_join=date(2025, 1, 1)
+        )
+        StaffAssignment.objects.create(
+            company=self.company_a, staff=self.staff_wm, department=self.dept_a, duty=self.duty_staff, is_primary=True
+        )
+
+        self.staff_a = Staff.objects.create(
+            company=self.company_a, user=self.member_a, name='직원A',
+            id_number='910102-1234567', personal_phone='010-1000-0002', date_join=date(2025, 1, 1)
+        )
+        self.assign_a = StaffAssignment.objects.create(
+            company=self.company_a, staff=self.staff_a, department=self.dept_a, duty=self.duty_staff, is_primary=True
+        )
+
+        self.staff_b = Staff.objects.create(
+            company=self.company_b, user=self.outsider_b, name='직원B',
+            id_number='910103-1234567', personal_phone='010-1000-0003', date_join=date(2025, 1, 1)
+        )
+        StaffAssignment.objects.create(
+            company=self.company_b, staff=self.staff_b, department=self.dept_b, is_primary=True
+        )
+
+        self.perm_read = Permission.objects.create(module='docs', code='docs.read', name='읽기')
+        self.perm_create = Permission.objects.create(module='docs', code='docs.create', name='등록')
+        self.perm_update = Permission.objects.create(module='docs', code='docs.update', name='수정')
+        self.perm_delete = Permission.objects.create(module='docs', code='docs.delete', name='삭제')
+
+        self.role_docs = Role.objects.create(name='감사문서역할', creator=self.superuser)
+        self.role_docs.permissions.add(self.perm_read, self.perm_create, self.perm_update, self.perm_delete)
+        self.role_empty = Role.objects.create(name='무권한역할', creator=self.superuser)
+
+        # 회사 A 본사 워크스페이스 (work_mgr는 A 소속, B 비소속)
+        self.hq_a = IssueProject.objects.create(
+            company=self.company_a, name='감사HQ_A', slug='audit-hq-a', type='1', creator=self.superuser
+        )
+        self.hq_b = IssueProject.objects.create(
+            company=self.company_b, name='감사HQ_B', slug='audit-hq-b', type='1', creator=self.superuser
+        )
+        for u in (self.work_mgr, self.member_a):
+            m = Member.objects.create(project=self.hq_a, user=u)
+            m.roles.add(self.role_docs)
+        m_nodocs = Member.objects.create(project=self.hq_a, user=self.no_docs_user)
+        m_nodocs.roles.add(self.role_empty)
+        m_b = Member.objects.create(project=self.hq_b, user=self.outsider_b)
+        m_b.roles.add(self.role_docs)
+
+        # 상속 워크스페이스 & 잠금 워크스페이스
+        self.parent_ws = IssueProject.objects.create(
+            company=self.company_a, name='상위WS', slug='audit-parent-ws', type='1', creator=self.superuser
+        )
+        m_parent = Member.objects.create(project=self.parent_ws, user=self.member_a)
+        m_parent.roles.add(self.role_docs)
+        self.child_ws = IssueProject.objects.create(
+            company=self.company_a, name='하위WS', slug='audit-child-ws', type='1',
+            parent=self.parent_ws, is_inherit_members=True, creator=self.superuser
+        )
+        self.locked_ws = IssueProject.objects.create(
+            company=self.company_a, name='잠금WS', slug='audit-locked-ws', type='1',
+            status='9', creator=self.superuser
+        )
+        m_locked = Member.objects.create(project=self.locked_ws, user=self.member_a)
+        m_locked.roles.add(self.role_docs)
+
+        self.cate_general = Category.objects.create(doc_type='1', name='일반분류')
+        self.cate_lawsuit = Category.objects.create(doc_type='2', name='소송분류')
+
+        self.doc_private = Document.objects.create(
+            issue_project=self.hq_a, doc_type='1', category=self.cate_general,
+            title='초기비공개문서', security_level=Document.SECURITY_PRIVATE, creator=self.superuser,
+        )
+        self.doc_project = Document.objects.create(
+            issue_project=self.hq_a, doc_type='1', category=self.cate_general,
+            title='프로젝트공개문서', security_level=Document.SECURITY_PROJECT, creator=self.member_a,
+        )
+        self.doc_blind = Document.objects.create(
+            issue_project=self.hq_a, doc_type='1', category=self.cate_general,
+            title='블라인드문서', security_level=Document.SECURITY_COMPANY, is_blind=True, creator=self.member_a,
+        )
+        self.doc_locked = Document.objects.create(
+            issue_project=self.locked_ws, doc_type='1', category=self.cate_general,
+            title='잠금문서', security_level=Document.SECURITY_COMPANY, creator=self.member_a,
+        )
+
+        self.letter_a = OfficialLetter.objects.create(
+            company=self.company_a, document_number='A-2026-001',
+            title='A사 공문', recipient_name='수신처A', drafter_name='직원A',
+            content='본문A', issue_date=date(2026, 4, 1), creator=self.member_a,
+        )
+        self.letter_b = OfficialLetter.objects.create(
+            company=self.company_b, document_number='B-2026-001',
+            title='B사 공문', recipient_name='수신처B', drafter_name='직원B',
+            content='본문B', issue_date=date(2026, 4, 1), creator=self.outsider_b,
+        )
+        self.DocScrape = DocScrape
+
+    def test_solo_approval_and_empty_route_fail_closed(self):
+        """비권한자의 is_solo_approval 우회 차단 및 빈 결재선 상신 시 400 Fail-Closed 차단"""
+        from approval.models import DocCategory, DocumentType
+        from company.models.organization import DutyTitle
+        from docs.models import InboundLetter
+
+        cat = DocCategory.objects.create(name='감사결재', code='AUDIT_CAT')
+        DocumentType.objects.create(
+            category=cat, name='공문품의', code='AUDIT_OL',
+            form_template_key='OFFICIAL_LETTER', route_type=DocumentType.ROUTE_ORGANIZATION,
+        )
+        DocumentType.objects.create(
+            category=cat, name='수신보고', code='AUDIT_IN',
+            form_template_key='INBOUND_REPORT', route_type=DocumentType.ROUTE_ORGANIZATION,
+        )
+
+        # 1. 부서 책임자(work_mgr)가 있을 때 비권한자가 is_solo_approval=True로 상신해도 즉시 승인 불가 (pending 대기)
+        self.letter_a.is_solo_approval = True
+        self.letter_a.save(update_fields=['is_solo_approval'])
+
+        self.client.force_authenticate(user=self.member_a)
+        res_ol = self.client.post(f'/api/v1/official-letter/{self.letter_a.pk}/submit_approval/')
+        self.assertEqual(res_ol.status_code, status.HTTP_200_OK)
+        self.letter_a.refresh_from_db()
+        self.assertEqual(self.letter_a.approval_status, 'pending')
+
+        # 2. 부서 책임자/CEO가 없어 결재선이 비어 있는 경우 발송/수신 공문 모두 400 Fail-Closed 차단
+        duty_member = DutyTitle.objects.create(company=self.company_a, code='MEMBER', name='팀원')
+        StaffAssignment.objects.filter(staff=self.staff_wm).update(duty=duty_member)
+
+        empty_letter = OfficialLetter.objects.create(
+            company=self.company_a, document_number='A-2026-EMPTY-01',
+            title='빈 결재선 발송공문', recipient_name='수신처', drafter_name='직원A',
+            content='본문', issue_date=date(2026, 4, 2), is_solo_approval=True,
+            creator=self.member_a,
+        )
+        res_ol_empty = self.client.post(f'/api/v1/official-letter/{empty_letter.pk}/submit_approval/')
+        self.assertEqual(res_ol_empty.status_code, status.HTTP_400_BAD_REQUEST)
+        empty_letter.refresh_from_db()
+        self.assertIsNone(empty_letter.approval_document)
+
+        inbound = InboundLetter.objects.create(
+            company=self.company_a, document_number='IN-2026-999',
+            sender_name='발신기관', title='빈 결재선 수신공문', creator=self.member_a,
+        )
+        res_in = self.client.post(f'/api/v1/inbound-letter/{inbound.pk}/submit_approval/')
+        self.assertEqual(res_in.status_code, status.HTTP_400_BAD_REQUEST)
+        inbound.refresh_from_db()
+        self.assertIsNone(inbound.approval_document)
+
+    def test_inbound_submit_approval_resubmit_and_copy_attachments(self):
+        """수신 공문 전자결재 상신(전결/반려 재사용/첨부파일 안전 복사) ImportError 없이 동작 검증"""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from approval.models import DocCategory, DocumentType, ApprovalDocument
+        from docs.models import InboundLetter, InboundLetterAttachment
+
+        cat = DocCategory.objects.create(name='수신감사', code='AUDIT_IN_CAT')
+        dt = DocumentType.objects.create(
+            category=cat, name='수신보고서', code='AUDIT_IN_TYPE',
+            form_template_key='INBOUND_REPORT', route_type=DocumentType.ROUTE_ORGANIZATION,
+        )
+        self.assign_a.duty = self.duty_ceo
+        self.assign_a.save(update_fields=['duty'])
+
+        inbound = InboundLetter.objects.create(
+            company=self.company_a, document_number='IN-2026-010',
+            sender_name='국토교통부', title='회신 요청',
+            scan_file=SimpleUploadedFile('scan.pdf', b'%PDF-1.4 scan content'),
+            creator=self.member_a,
+        )
+        InboundLetterAttachment.objects.create(
+            letter=inbound,
+            file=SimpleUploadedFile('attach.txt', b'attachment body'),
+            name='참고자료.txt',
+        )
+        old_doc = ApprovalDocument.objects.create(
+            title='반려문서', doc_type=dt, drafter=self.member_a,
+            status=ApprovalDocument.STATUS_REJECTED,
+            content={'inbound_letter_id': inbound.pk},
+            content_hash='old',
+        )
+        inbound.approval_document = old_doc
+        inbound.save(update_fields=['approval_document'])
+
+        self.client.force_authenticate(user=self.member_a)
+        res = self.client.post(f'/api/v1/inbound-letter/{inbound.pk}/submit_approval/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        inbound.refresh_from_db()
+        self.assertEqual(inbound.approval_document_id, old_doc.pk)
+        old_doc.refresh_from_db()
+        self.assertEqual(old_doc.status, ApprovalDocument.STATUS_APPROVED)
+        self.assertEqual(old_doc.attachments.count(), 2)
+
+    def test_work_manager_cannot_bypass_hq_company_isolation_or_spoof_site(self):
+        """work_manager는 타사 공문 조회 및 ?site= 파라미터 스푸핑 불가"""
+        self.client.force_authenticate(user=self.work_mgr)
+        res_list = self.client.get('/api/v1/official-letter/')
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        ids = [item.get('pk') for item in res_list.data.get('results', res_list.data)]
+        self.assertIn(self.letter_a.pk, ids)
+        self.assertNotIn(self.letter_b.pk, ids)
+
+        res_spoof = self.client.get(f'/api/v1/official-letter/{self.letter_b.pk}/?site={self.hq_a.pk}')
+        self.assertIn(res_spoof.status_code, (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND))
+
+    def test_official_letter_state_upload_pdf_and_seq_validation(self):
+        """공문 상태/스푸핑/가짜 PDF 업로드/첨부 수정/미인증·비정수 채번 방어"""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from docs.models import OfficialLetterAttachment
+
+        self.client.force_authenticate(user=self.member_a)
+        # 1. approval_status 직접 스푸핑 무시
+        res_create = self.client.post('/api/v1/official-letter/', {
+            'company': self.company_a.pk,
+            'title': '스푸핑 테스트',
+            'recipient_name': '테스트처',
+            'drafter_name': '직원A',
+            'content': '내용',
+            'issue_date': '2026-04-02',
+            'approval_status': 'approved',
+        }, format='json')
+        self.assertEqual(res_create.status_code, status.HTTP_201_CREATED)
+        created_letter = OfficialLetter.objects.get(pk=res_create.data['pk'])
+        self.assertEqual(created_letter.approval_status, 'none')
+
+        # 2. 가짜 PDF (%PDF- 헤더 없음) 업로드 -> 400
+        fake_pdf = SimpleUploadedFile('evil.pdf', b'<script>alert(1)</script>', content_type='application/pdf')
+        res_upload = self.client.post(
+            f'/api/v1/official-letter/{self.letter_a.pk}/upload_pdf/',
+            {'pdf_file': fake_pdf},
+            format='multipart',
+        )
+        self.assertEqual(res_upload.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. 미승인 전자결재 공문 발송 처리 차단(400) & 단독발송 완료 후 dispatched_at 초기화(None) 차단
+        res_unapproved = self.client.patch(
+            f'/api/v1/official-letter/{self.letter_a.pk}/',
+            {'dispatched_at': '2026-04-02T10:00:00Z'},
+            format='json',
+        )
+        self.assertEqual(res_unapproved.status_code, status.HTTP_400_BAD_REQUEST)
+
+        manual_letter = OfficialLetter.objects.create(
+            company=self.company_a, document_number='A-2026-MAN-01',
+            title='직접발송 테스트', recipient_name='수신처', drafter_name='직원A',
+            content='내용', issue_date=date(2026, 4, 2), approval_mode='manual',
+            creator=self.member_a,
+        )
+        res_dispatch = self.client.patch(
+            f'/api/v1/official-letter/{manual_letter.pk}/',
+            {'dispatched_at': '2026-04-02T10:00:00Z'},
+            format='json',
+        )
+        self.assertEqual(res_dispatch.status_code, status.HTTP_200_OK)
+        res_clear = self.client.patch(
+            f'/api/v1/official-letter/{manual_letter.pk}/',
+            {'dispatched_at': None},
+            format='json',
+        )
+        self.assertEqual(res_clear.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. pending 상태 공문 첨부파일 추가 차단
+        pending_letter = OfficialLetter.objects.create(
+            company=self.company_a, document_number='A-2026-099',
+            title='결재중', recipient_name='수신', drafter_name='기안',
+            content='본문', issue_date=date(2026, 4, 2), approval_status='pending',
+            creator=self.member_a,
+        )
+        res_att = self.client.post('/api/v1/official-letter-attachment/', {
+            'letter': pending_letter.pk,
+            'file': SimpleUploadedFile('a.txt', b'hello'),
+        }, format='multipart')
+        self.assertEqual(res_att.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(OfficialLetterAttachment.objects.filter(letter=pending_letter).count(), 0)
+
+        # 5. 비정수 company 파라미터 채번 요청 -> 400
+        self.client.force_authenticate(user=self.superuser)
+        self.assertEqual(
+            self.client.get('/api/v1/official-letter/next_document_number/?company=abc').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.get('/api/v1/inbound-letter/next_receipt_number/?company=abc').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_document_permission_media_rls_and_trash_actions(self):
+        """미끼 project 키 차단, Image/Link/File RLS, Lawsuit 직렬화 필터링, 휴지통 405 검증"""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from docs.models import Link, Image, LawsuitCase
+        from apiV1.serializers.docs import LawSuitCaseSerializer
+
+        # 1. project=허용프로젝트, issue_project=잠금프로젝트 미끼 키 차단
+        self.client.force_authenticate(user=self.member_a)
+        res_decoy = self.client.post('/api/v1/docs/', {
+            'project': self.hq_a.pk,
+            'issue_project': self.locked_ws.pk,
+            'doc_type': '1',
+            'category': self.cate_general.pk,
+            'title': '잠금우회시도',
+        }, format='json')
+        self.assertIn(res_decoy.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN))
+
+        # 2. ImageViewSet: 비공개 문서 이미지는 타인 조회 불가, 프로젝트 공개 문서는 무권한자 조회 불가
+        png_bytes = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde'
+        img_priv = Image.objects.create(
+            docs=self.doc_private,
+            image=SimpleUploadedFile('priv.png', png_bytes, content_type='image/png'),
+        )
+        self.client.force_authenticate(user=self.no_docs_user)
+        res_imgs = self.client.get('/api/v1/image/')
+        self.assertEqual(res_imgs.status_code, status.HTTP_200_OK)
+        img_ids = [item.get('pk') for item in res_imgs.data.get('results', res_imgs.data)]
+        self.assertNotIn(img_priv.pk, img_ids)
+
+        # 타인의 비공개 문서에 링크/이미지 생성 시도 차단
+        res_bad_link = self.client.post('/api/v1/link/', {
+            'docs': self.doc_private.pk, 'link': 'https://example.com'
+        }, format='json')
+        self.assertIn(res_bad_link.status_code, (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND))
+
+        # 3. LawSuitCaseSerializer: 비공개/블라인드/삭제 문서 링크 미노출
+        case_obj = LawsuitCase.objects.create(
+            issue_project=self.hq_a, sort='1', level='1',
+            case_number='2026가합500', case_name='비공개링크차단',
+            plaintiff='원고', defendant='피고', case_start_date=date(2026, 1, 1),
+            creator=self.member_a,
+        )
+        priv_case_doc = Document.objects.create(
+            issue_project=self.hq_a, doc_type='2', category=self.cate_lawsuit,
+            lawsuit=case_obj, title='소송비공개', security_level=Document.SECURITY_PRIVATE,
+            creator=self.superuser,
+        )
+        Link.objects.create(docs=priv_case_doc, link='https://secret.example.com', creator=self.superuser)
+        ser = LawSuitCaseSerializer(case_obj, context={'request': type('Req', (), {'user': self.member_a})()})
+        self.assertEqual(ser.data['links'], [])
+
+        # 4. 휴지통에서 copy/hit 405 차단
+        self.doc_project.soft_delete()
+        self.client.force_authenticate(user=self.member_a)
+        self.assertEqual(
+            self.client.post(f'/api/v1/docs-trash-can/{self.doc_project.pk}/copy/', {'issue_project': self.hq_a.pk}).status_code,
+            status.HTTP_405_METHOD_NOT_ALLOWED,
+        )
+        self.assertEqual(
+            self.client.post(f'/api/v1/docs-trash-can/{self.doc_project.pk}/hit/').status_code,
+            status.HTTP_405_METHOD_NOT_ALLOWED,
+        )
+
+    def test_scrape_activity_log_and_serializer_sanitization(self):
+        """스크랩/활동로그 기밀문서 누출 차단 및 is_blind 스푸핑/위험파일 차단"""
+        from work.models.logging import ActivityLogEntry
+        from _utils.file_service import FileService
+        from docs.models import File
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        # 1. 비공개/블라인드 문서 생성 시 ActivityLogEntry 미기록 확인
+        self.assertFalse(ActivityLogEntry.objects.filter(sort='5', target_id=self.doc_private.pk).exists())
+        self.assertFalse(ActivityLogEntry.objects.filter(sort='5', target_id=self.doc_blind.pk).exists())
+
+        # 2. 비권한 문서 스크랩 시도 400 차단
+        self.client.force_authenticate(user=self.member_a)
+        res_scrape = self.client.post('/api/v1/doc-scrape/', {'docs': self.doc_private.pk}, format='json')
+        self.assertEqual(res_scrape.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 3. 일반 사용자 is_blind=True 생성 시 무시됨 + category.doc_type 불일치 차단
+        res_blind = self.client.post('/api/v1/docs/', {
+            'issue_project': self.hq_a.pk,
+            'doc_type': '1',
+            'category': self.cate_general.pk,
+            'title': '블라인드스푸핑',
+            'is_blind': True,
+        }, format='json')
+        self.assertEqual(res_blind.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(res_blind.data['is_blind'])
+
+        res_bad_cat = self.client.post('/api/v1/docs/', {
+            'issue_project': self.hq_a.pk,
+            'doc_type': '1',
+            'category': self.cate_lawsuit.pk,
+            'title': '유형불일치',
+        }, format='json')
+        self.assertEqual(res_bad_cat.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 4. FileService 위험 확장자(.html/.exe) 차단
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+        with self.assertRaises(DRFValidationError):
+            FileService.manage_files(
+                self.doc_project,
+                {'new_files': [SimpleUploadedFile('xss.html', b'<script>alert(1)</script>')]},
+                self.member_a, File, related_name='docs',
+            )
+
+    def test_pdf_xss_ssrf_and_excel_hardening(self):
+        """공문 PDF XSS/SSRF 방어 및 Excel 수식 이스케이프·파일명 정제·상속권한·잘못된 pk 400 검증"""
+        from django.test import RequestFactory
+        from docs.utils import _sanitize_letter_html, generate_official_letter_pdf
+        from docs.models import LawsuitCase
+        from docs.exports.excel import ExportSuitCases, ExportSuitCase, _escape_excel_cell, _sanitize_excel_filename
+
+        # 1. HTML sanitizer가 script/event/file:// 제거 확인
+        sanitized = _sanitize_letter_html(
+            '<p onclick="alert(1)">정상</p><script>alert(1)</script>'
+            '<a href="javascript:alert(1)">클릭</a><img src="file:///etc/passwd" />'
+        )
+        self.assertNotIn('<script', sanitized.lower())
+        self.assertNotIn('onclick', sanitized.lower())
+        self.assertNotIn('javascript:', sanitized.lower())
+        self.assertNotIn('file://', sanitized.lower())
+
+        self.letter_a.content = '본문 <script>alert(1)</script> 테스트'
+        pdf = generate_official_letter_pdf(self.letter_a)
+        self.assertTrue(pdf.read().startswith(b'%PDF-'))
+
+        # 2. Excel 수식 이스케이프 & 파일명 정제
+        self.assertEqual(_escape_excel_cell('=CMD()'), "'=CMD()")
+        self.assertEqual(_escape_excel_cell('정상텍스트'), '정상텍스트')
+        self.assertNotIn('..', _sanitize_excel_filename('../../etc/passwd', 'default'))
+
+        # 3. ExportSuitCase: 잘못된 pk -> 400, 잠금 프로젝트 -> 403, 상속 멤버(child_ws) -> 200
+        factory = RequestFactory()
+        req_bad = factory.get('/excel/suitcase/?pk=notanint')
+        req_bad.user = self.member_a
+        self.assertEqual(ExportSuitCase().get(req_bad).status_code, 400)
+
+        locked_case = LawsuitCase.objects.create(
+            issue_project=self.locked_ws, sort='1', level='1',
+            case_number='2026잠금1', case_name='잠금사건',
+            plaintiff='원고', defendant='피고', case_start_date=date(2026, 1, 1),
+            creator=self.member_a,
+        )
+        req_locked = factory.get(f'/excel/suitcase/?pk={locked_case.pk}')
+        req_locked.user = self.member_a
+        self.assertEqual(ExportSuitCase().get(req_locked).status_code, 403)
+
+        child_case = LawsuitCase.objects.create(
+            issue_project=self.child_ws, sort='1', level='1',
+            case_number='2026상속1', case_name='=SUM(1,2)',
+            plaintiff='원고', defendant='피고', case_start_date=date(2026, 1, 1),
+            creator=self.member_a,
+        )
+        req_child = factory.get(f'/excel/suitcase/?pk={child_case.pk}')
+        req_child.user = self.member_a
+        self.assertEqual(ExportSuitCase().get(req_child).status_code, 200)
+
+        req_list = factory.get('/excel/suitcases/?search=상속')
+        req_list.user = self.member_a
+        self.assertEqual(ExportSuitCases().get(req_list).status_code, 200)
+

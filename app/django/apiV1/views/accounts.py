@@ -171,7 +171,12 @@ class DocScrapeViewSet(viewsets.ModelViewSet):
         user = self.request.user
         if not user or not user.is_authenticated:
             return DocScrape.objects.none()
-        qs = DocScrape.objects.select_related('docs__issue_project').order_by('-id')
+        from apiV1.permissions._utils import build_accessible_document_queryset
+        accessible_doc_ids = build_accessible_document_queryset(user).values_list('pk', flat=True)
+        qs = DocScrape.objects.select_related('docs__issue_project').filter(
+            docs_id__in=accessible_doc_ids,
+            docs__deleted__isnull=True,
+        ).exclude(docs__issue_project__status='9').order_by('-id')
         if user.is_superuser:
             return qs
         return qs.filter(user=user)

@@ -1,14 +1,24 @@
+import os
+import re
 from datetime import timedelta
 
 from django.conf import settings
-from django.core.exceptions import ValidationError
-from django.db import models, transaction
-from django.utils import timezone
 from django.contrib.postgres.indexes import GinIndex
+from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
+from django.core.files.uploadedfile import UploadedFile
+from django.db import models, transaction
+from django.db.models import F, Q
+from django.utils import timezone
 
 from _utils.file_cleanup import file_cleanup_signals
-from _utils.file_upload import get_docs_file_path, get_docs_image_path, get_letter_pdf_path, populate_file_meta
+from _utils.file_upload import (
+    generate_safe_filename,
+    get_docs_file_path,
+    get_docs_image_path,
+    get_letter_pdf_path,
+    populate_file_meta,
+)
 from .courts import COURT_CHOICES
 
 DOC_TYPE_CHOICES = (('1', '일반문서'), ('2', '소송기록'))
@@ -31,6 +41,8 @@ class Category(models.Model):
         if self.parent_id:
             if self.pk and self.parent_id == self.pk:
                 raise ValidationError({'parent': '자기 자신을 상위 카테고리로 지정할 수 없습니다.'})
+            if self.doc_type and self.parent.doc_type and self.doc_type != self.parent.doc_type:
+                raise ValidationError({'parent': '상위 카테고리의 유형(문서/소송)이 일치하지 않습니다.'})
             visited = {self.pk} if self.pk else set()
             curr = self.parent
             while curr is not None:
@@ -51,7 +63,7 @@ class Category(models.Model):
 
 
 class BaseModel(models.Model):
-    deleted = models.DateTimeField('휴지통', null=True, blank=True)
+    deleted = models.DateTimeField('휴지통', null=True, blank=True, db_index=True)
 
     class Meta:
         abstract = True
@@ -74,7 +86,7 @@ class SoftDeleteManager(models.Manager):
 
 class Document(BaseModel):
     issue_project = models.ForeignKey('work.IssueProject', on_delete=models.PROTECT, verbose_name='업무 프로젝트')
-    doc_type = models.CharField('유형', max_length=1, choices=DOC_TYPE_CHOICES, null=True, blank=True)
+    doc_type = models.CharField('유형', max_length=1, choices=DOC_TYPE_CHOICES, null=True, blank=True, db_index=True)
     category = models.ForeignKey(Category, on_delete=models.SET_NULL, null=True, blank=True, verbose_name='카테고리')
     lawsuit = models.ForeignKey('docs.LawsuitCase', on_delete=models.SET_NULL,
                                 null=True, blank=True, verbose_name='사건번호')
@@ -112,7 +124,7 @@ class Document(BaseModel):
         help_text='보안 등급과 무관하게 열람을 허가할 사용자',
     )
 
-    is_blind = models.BooleanField('숨김', default=False)
+    is_blind = models.BooleanField('숨김', default=False, db_index=True)
     creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
     updator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
                                 related_name='updated_documents', verbose_name='편집자')
@@ -127,6 +139,10 @@ class Document(BaseModel):
 
     def clean(self):
         super().clean()
+        if self.category_id and self.doc_type and self.category.doc_type and self.category.doc_type != self.doc_type:
+            raise ValidationError({
+                'category': '선택한 카테고리의 문서 유형이 일치하지 않습니다.'
+            })
         if self.lawsuit and self.issue_project_id:
             if self.lawsuit.issue_project_id != self.issue_project_id:
                 raise ValidationError({
@@ -139,20 +155,27 @@ class Document(BaseModel):
 
     @property
     def is_new(self):
+        if not self.created:
+            return False
         return timezone.now() < self.created + timedelta(days=3)
 
-    def is_visible_to(self, user) -> bool:
+    def is_visible_to(self, user, include_deleted: bool = False) -> bool:
         """
         사용자의 이 문서 열람 가능 여부를 판단합니다.
 
         판단 순서:
-        1. 슈퍼유저 / work_manager → 전체 허용
-        2. is_blind → 위 관리자만 허용 (일반 사용자 차단)
-        3. 작성자 본인 → 허용
-        4. allowed_users(명시적 허가자) → 허용
-        5. security_level별 조건 판단
+        1. 미인증 / 소프트 삭제(휴지통 제외 옵션 미지정 시) / 잠금보관 워크스페이스 차단
+        2. 슈퍼유저 / work_manager → 전체 허용 (단, 잠금보관 제외)
+        3. is_blind → 위 관리자만 허용 (일반 사용자 차단)
+        4. 작성자 본인 → 허용
+        5. allowed_users(명시적 허가자) → 허용
+        6. security_level별 조건 판단
         """
         if not user or not user.is_authenticated:
+            return False
+        if not include_deleted and self.deleted is not None:
+            return False
+        if getattr(self.issue_project, 'status', None) == '9':
             return False
         if user.is_superuser or getattr(user, 'work_manager', False):
             return True
@@ -165,13 +188,24 @@ class Document(BaseModel):
 
         level = self.security_level
         if level == self.SECURITY_COMPANY:
-            return True
+            doc_company_id = getattr(self.issue_project, 'company_id', None)
+            if not doc_company_id:
+                return True
+            from company.models import Staff
+            from work.models.project import Member
+            return (
+                Staff.objects.filter(user=user, company_id=doc_company_id).exists()
+                or Member.objects.filter(user=user, project__company_id=doc_company_id).exists()
+            )
         if level == self.SECURITY_PROJECT:
             return self.issue_project.members.filter(user=user).exists()
         if level == self.SECURITY_TEAM:
+            if not self.creator_id:
+                return False
             from company.models import StaffAssignment
             creator_dept_ids = StaffAssignment.objects.filter(
-                staff__user_id=self.creator_id
+                staff__user_id=self.creator_id,
+                department_id__isnull=False,
             ).values_list('department_id', flat=True)
             return StaffAssignment.objects.filter(
                 staff__user=user,
@@ -181,21 +215,28 @@ class Document(BaseModel):
         return False
 
     class Meta:
+        base_manager_name = 'all_objects'
         ordering = ['-is_pinned', '-created']
         verbose_name = '02. 문서'
         verbose_name_plural = '02. 문서'
         indexes = [
+            models.Index(
+                fields=['issue_project', 'deleted', '-is_pinned', '-created'],
+                name='docs_doc_proj_del_pin_crt_idx',
+            ),
             GinIndex(fields=['title'], opclasses=['gin_trgm_ops'], name='docs_document_title_trgm'),
             GinIndex(fields=['description'], opclasses=['gin_trgm_ops'], name='docs_document_desc_trgm'),
         ]
 
 
 class Link(models.Model):
-    docs = models.ForeignKey(Document, on_delete=models.CASCADE, default=None, verbose_name='문서', related_name='links')
+    docs = models.ForeignKey(Document, on_delete=models.CASCADE, verbose_name='문서', related_name='links')
     link = models.URLField(max_length=500, verbose_name='링크')
     description = models.CharField('부가설명', max_length=255, blank=True, default='')
     hit = models.PositiveIntegerField('클릭수', default=0)
-    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_DEFAULT, default=1, verbose_name='등록자')
+    creator = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name='등록자'
+    )
     created = models.DateTimeField('등록일', auto_now_add=True)
 
     def __str__(self):
@@ -203,7 +244,7 @@ class Link(models.Model):
 
 
 class File(models.Model):
-    docs = models.ForeignKey(Document, on_delete=models.CASCADE, default=None, verbose_name='문서', related_name='files')
+    docs = models.ForeignKey(Document, on_delete=models.CASCADE, verbose_name='문서', related_name='files')
     file = models.FileField(upload_to=get_docs_file_path, storage=default_storage, verbose_name='파일')
     file_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
     file_type = models.CharField('타입', max_length=80, blank=True)
@@ -218,7 +259,7 @@ class File(models.Model):
         return self.file_name or (self.file.name.split('/')[-1] if self.file else str(self.pk))
 
     def save(self, *args, **kwargs):
-        if self.file and not self.file_name:
+        if self.file and (isinstance(getattr(self.file, 'file', None), UploadedFile) or not self.file_name):
             populate_file_meta(self)
         super().save(*args, **kwargs)
 
@@ -227,7 +268,7 @@ file_cleanup_signals(File)  # 파일인스턴스 직접 삭제시
 
 
 class Image(models.Model):
-    docs = models.ForeignKey(Document, on_delete=models.CASCADE, default=None, verbose_name='문서',
+    docs = models.ForeignKey(Document, on_delete=models.CASCADE, verbose_name='문서',
                              related_name='images')
     image = models.ImageField(upload_to=get_docs_image_path, storage=default_storage, verbose_name='이미지')
     image_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
@@ -239,7 +280,7 @@ class Image(models.Model):
         return self.image_name or (self.image.name.split('/')[-1] if self.image else str(self.pk))
 
     def save(self, *args, **kwargs):
-        if self.image and not self.image_name:
+        if self.image and (isinstance(getattr(self.image, 'file', None), UploadedFile) or not self.image_name):
             populate_file_meta(self, file_field='image', name_field='image_name', type_field='image_type',
                                size_field='image_size')
         super().save(*args, **kwargs)
@@ -262,7 +303,7 @@ class LawsuitCase(models.Model):
     court = models.CharField('법원명', max_length=10, choices=COURT_CHOICES, blank=True, default='')
     other_agency = models.CharField('기타 처리기관', max_length=30, blank=True, default='',
                                     help_text='사건 유형이 기소 전 형사 사건인 경우 해당 수사기관을 기재')
-    case_number = models.CharField('사건번호', max_length=20)
+    case_number = models.CharField('사건번호', max_length=20, db_index=True)
     case_name = models.CharField('사건명', max_length=30, db_index=True)
     plaintiff = models.CharField('원고(신청인)', max_length=30, blank=True, default='')
     plaintiff_attorney = models.CharField('원고 대리인', max_length=50, blank=True, default='')
@@ -271,8 +312,8 @@ class LawsuitCase(models.Model):
     defendant_attorney = models.CharField('피고 대리인', max_length=50, blank=True, default='')
     defendant_case_price = models.PositiveBigIntegerField('피고 소가', null=True, blank=True)
     related_debtor = models.CharField('제3채무자', max_length=30, blank=True, default='')
-    case_start_date = models.DateField('사건개시일')
-    case_end_date = models.DateField('사건종결일', null=True, blank=True)
+    case_start_date = models.DateField('사건개시일', db_index=True)
+    case_end_date = models.DateField('사건종결일', null=True, blank=True, db_index=True)
     summary = models.TextField('개요 및 경과', blank=True, default='')
     creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자',
                                 related_name='lawsuitcases')
@@ -319,15 +360,30 @@ class LawsuitCase(models.Model):
         ordering = ['-case_start_date', '-id']
         verbose_name = '03. 소송사건'
         verbose_name_plural = '03. 소송사건'
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(case_end_date__isnull=True) | Q(case_start_date__isnull=True) | Q(case_end_date__gte=F('case_start_date')),
+                name='lawsuitcase_end_gte_start',
+            ),
+        ]
 
 
 # ============================================================
 # 공문 관리 (Official Letter)
 # ============================================================
 
+def _get_company_prefix(company):
+    prefix = company.short_name.strip() if getattr(company, 'short_name', None) else ''
+    if not prefix and getattr(company, 'name', None):
+        prefix = re.sub(r'\(주\)|주식회사|\s+', '', company.name)
+    if not prefix and getattr(company, 'pk', None):
+        prefix = f'C{company.pk}'
+    return prefix
+
+
 class LetterSequence(models.Model):
     """회사별 연도별 공문 번호 시퀀스 관리"""
-    company = models.ForeignKey('company.Company', on_delete=models.CASCADE,
+    company = models.ForeignKey('company.Company', on_delete=models.PROTECT,
                                 related_name='letter_sequences', verbose_name='회사')
     year = models.PositiveIntegerField('연도')
     last_sequence = models.PositiveIntegerField('마지막 번호', default=0)
@@ -343,16 +399,12 @@ class LetterSequence(models.Model):
 
     @classmethod
     def _get_prefix(cls, company):
-        import re
-        prefix = company.short_name.strip() if getattr(company, 'short_name', None) else ''
-        if not prefix and getattr(company, 'name', None):
-            prefix = re.sub(r'\(주\)|주식회사|\s+', '', company.name)
-        return prefix
+        return _get_company_prefix(company)
 
     @classmethod
     def peek_next_document_number(cls, company):
         """다음에 발급될 예상 문서번호 조회 (시퀀스를 증가시키지 않음)"""
-        current_year = timezone.now().year
+        current_year = timezone.localdate().year
         sequence = cls.objects.filter(company=company, year=current_year).first()
         next_seq = (sequence.last_sequence + 1) if sequence else 1
         prefix = cls._get_prefix(company)
@@ -363,7 +415,7 @@ class LetterSequence(models.Model):
     @classmethod
     def get_next_document_number(cls, company):
         """다음 문서번호 생성 ([회사약칭]-YYYY-NNN 형식, 시퀀스 원자적 증가)"""
-        current_year = timezone.now().year
+        current_year = timezone.localdate().year
 
         with transaction.atomic():
             sequence, created = cls.objects.select_for_update().get_or_create(
@@ -382,10 +434,10 @@ class LetterSequence(models.Model):
 
 class OfficialLetter(models.Model):
     """공문 모델"""
-    company = models.ForeignKey('company.Company', on_delete=models.CASCADE, related_name='official_letters',
+    company = models.ForeignKey('company.Company', on_delete=models.PROTECT, related_name='official_letters',
                                 verbose_name='회사')  # 회사
-    document_number = models.CharField('문서번호', max_length=50, unique=True, db_index=True,
-                                       editable=False)  # 문서번호 (자동 생성)
+    document_number = models.CharField('문서번호', max_length=50, db_index=True,
+                                       editable=False)  # 문서번호 (회사별 고유, 자동 생성)
     recipient_name = models.CharField('수신처명', max_length=100)  # 수신처 정보
     via = models.CharField('경유', max_length=100, blank=True, default='', help_text='최종 수신처로 가기 전 거치는 중간 기관 또는 부서')
     recipient_reference = models.CharField('참조', max_length=100, blank=True, default='', help_text='참조인 또는 부서')
@@ -417,6 +469,7 @@ class OfficialLetter(models.Model):
 
     issue_date = models.DateField(
         '발신 요청일(예정일)',
+        db_index=True,
         help_text='기안자가 희망하는 발신 예정일/요청일. 실제 공문서 시행일자는 최종 결재 승인일(또는 발송 완료일)로 자동 확정됩니다.'
     )
     sender_zipcode = models.CharField('발신 우편번호', max_length=5, blank=True, default='')
@@ -503,6 +556,12 @@ class OfficialLetter(models.Model):
         ordering = ['-issue_date', '-created']
         verbose_name = '06. 공문'
         verbose_name_plural = '06. 공문'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['company', 'document_number'],
+                name='unique_official_letter_number_per_company',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.document_number} - {self.title}'
@@ -526,13 +585,23 @@ class OfficialLetter(models.Model):
                 raise ValidationError({
                     'parent_inbound_letter': '회신 대상 수신 공문의 회사가 공문 발행 회사와 일치하지 않습니다.'
                 })
+            if self.approval_document_id and self.approval_document:
+                app_company = getattr(self.approval_document, 'company', None)
+                if app_company and app_company.pk != self.company_id:
+                    raise ValidationError({
+                        'approval_document': '연동된 전자결재 문서의 회사가 공문 발행 회사와 일치하지 않습니다.'
+                    })
 
     def save(self, *args, **kwargs):
-        self.clean()
-        # 문서번호 자동 생성
-        if not self.document_number:
-            self.document_number = LetterSequence.get_next_document_number(self.company)
-        super().save(*args, **kwargs)
+        update_fields = kwargs.get('update_fields')
+        skip_clean_fields = {'pdf_file', 'approval_status', 'dispatched_at', 'approval_document'}
+        if not (update_fields and set(update_fields).issubset(skip_clean_fields)):
+            self.clean()
+        # 문서번호 자동 생성과 저장을 동일 트랜잭션으로 묶어 실패 시 채번 소실 방지
+        with transaction.atomic():
+            if not self.document_number:
+                self.document_number = LetterSequence.get_next_document_number(self.company)
+            super().save(*args, **kwargs)
 
     @property
     def effective_issue_date(self):
@@ -545,10 +614,10 @@ class OfficialLetter(models.Model):
         3. 그 외 결재 진행 중 또는 수동 발송: 기안 시 입력한 발신 예정일(issue_date)
         """
         if self.dispatched_at:
-            return self.dispatched_at.date()
+            return timezone.localdate(self.dispatched_at)
 
         if self.approval_document and self.approval_document.completed_at:
-            app_date = self.approval_document.completed_at.date()
+            app_date = timezone.localdate(self.approval_document.completed_at)
             if not self.issue_date or app_date >= self.issue_date:
                 return app_date
             return self.issue_date
@@ -557,15 +626,20 @@ class OfficialLetter(models.Model):
 
     def get_pdf_filename(self):
         """PDF 다운로드용 파일명 생성"""
-        safe_title = self.title[:30].replace(' ', '_').replace('/', '_')
-        return f'{self.document_number}_{safe_title}.pdf'
+        raw_title = (self.title or 'official_letter')[:30]
+        safe_title = re.sub(r'[\\/:*?"<>|\r\n;\s]+', '_', raw_title).strip('_') or 'official_letter'
+        safe_num = re.sub(r'[\\/:*?"<>|\r\n;\s]+', '_', self.document_number or 'doc').strip('_') or 'doc'
+        return f'{safe_num}_{safe_title}.pdf'
 
 
 file_cleanup_signals(OfficialLetter, file_field_names=['pdf_file'])  # PDF 파일 자동 삭제
 
 
 def get_letter_attachment_path(instance, filename):
-    return f'official_letters/{instance.letter.company_id}/attachments/{filename}'
+    company_id = getattr(getattr(instance, 'letter', None), 'company_id', None) or 'common'
+    safe_name = generate_safe_filename(os.path.basename(filename or 'attachment'))
+    date_path = timezone.localdate().strftime('%Y/%m')
+    return f'official_letters/{company_id}/attachments/{date_path}/{safe_name}'
 
 
 class OfficialLetterAttachment(models.Model):
@@ -575,6 +649,7 @@ class OfficialLetterAttachment(models.Model):
         related_name='attachments', verbose_name='공문'
     )
     file = models.FileField('첨부파일', max_length=500, upload_to=get_letter_attachment_path, storage=default_storage)
+    file_size = models.PositiveBigIntegerField('파일크기', null=True, blank=True)
     name = models.CharField('붙임 명칭', max_length=255, blank=True, default='',
                             help_text='공문에 표기될 명칭 (미입력 시 파일명 사용)')
     quantity = models.CharField('수량/부수', max_length=50, blank=True, default='1부',
@@ -586,6 +661,14 @@ class OfficialLetterAttachment(models.Model):
         ordering = ['ordering', 'id']
         verbose_name = '07. 공문 첨부파일'
         verbose_name_plural = '07. 공문 첨부파일'
+
+    def save(self, *args, **kwargs):
+        if self.file and (isinstance(getattr(self.file, 'file', None), UploadedFile) or self.file_size is None):
+            try:
+                self.file_size = self.file.size
+            except Exception:
+                pass
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.name or self.file.name
@@ -600,7 +683,7 @@ file_cleanup_signals(OfficialLetterAttachment, file_field_names=['file'])
 
 class InboundSequence(models.Model):
     """회사별 연도별 수신 공문 접수번호 시퀀스 관리"""
-    company = models.ForeignKey('company.Company', on_delete=models.CASCADE,
+    company = models.ForeignKey('company.Company', on_delete=models.PROTECT,
                                 related_name='inbound_sequences', verbose_name='회사')
     year = models.PositiveIntegerField('연도')
     last_sequence = models.PositiveIntegerField('마지막 번호', default=0)
@@ -616,16 +699,12 @@ class InboundSequence(models.Model):
 
     @classmethod
     def _get_prefix(cls, company):
-        import re
-        prefix = company.short_name.strip() if getattr(company, 'short_name', None) else ''
-        if not prefix and getattr(company, 'name', None):
-            prefix = re.sub(r'\(주\)|주식회사|\s+', '', company.name)
-        return prefix
+        return _get_company_prefix(company)
 
     @classmethod
     def peek_next_receipt_number(cls, company):
         """다음에 발급될 예상 사내 접수번호 조회 (시퀀스를 증가시키지 않음)"""
-        current_year = timezone.now().year
+        current_year = timezone.localdate().year
         sequence = cls.objects.filter(company=company, year=current_year).first()
         next_seq = (sequence.last_sequence + 1) if sequence else 1
         prefix = cls._get_prefix(company)
@@ -636,7 +715,7 @@ class InboundSequence(models.Model):
     @classmethod
     def get_next_receipt_number(cls, company):
         """다음 사내 접수번호 생성 ([회사약칭]-접수-YYYY-NNN 형식, 시퀀스 원자적 증가)"""
-        current_year = timezone.now().year
+        current_year = timezone.localdate().year
 
         with transaction.atomic():
             sequence, created = cls.objects.select_for_update().get_or_create(
@@ -654,17 +733,20 @@ class InboundSequence(models.Model):
 
 
 def get_inbound_scan_path(instance, filename):
-    return f'inbound_letters/{instance.company_id}/scans/{filename}'
+    company_id = getattr(instance, 'company_id', None) or 'common'
+    safe_name = generate_safe_filename(os.path.basename(filename or 'scan.pdf'))
+    date_path = timezone.localdate().strftime('%Y/%m')
+    return f'inbound_letters/{company_id}/scans/{date_path}/{safe_name}'
 
 
 class InboundLetter(models.Model):
     """수신 공문 대장 모델"""
     company = models.ForeignKey(
-        'company.Company', on_delete=models.CASCADE,
+        'company.Company', on_delete=models.PROTECT,
         related_name='inbound_letters', verbose_name='회사'
     )
     receipt_number = models.CharField(
-        '사내 접수번호', max_length=50, unique=True, db_index=True,
+        '사내 접수번호', max_length=50, db_index=True,
         blank=True, help_text='미입력 시 [회사약칭]-접수-YYYY-NNN 자동 발번'
     )
     document_number = models.CharField(
@@ -674,7 +756,7 @@ class InboundLetter(models.Model):
     sender_name = models.CharField('발신처(기관/업체명)', max_length=100, db_index=True)
     sender_contact = models.CharField('발신처 연락처/담당자', max_length=100, blank=True, default='')
 
-    received_date = models.DateField('접수일자', default=timezone.now, db_index=True)
+    received_date = models.DateField('접수일자', default=timezone.localdate, db_index=True)
     reply_due_date = models.DateField(
         '회신 기한', null=True, blank=True, db_index=True,
         help_text='대외 회신이 필요한 경우 답변 마감 기한 (D-Day 모니터링 연동)'
@@ -732,6 +814,16 @@ class InboundLetter(models.Model):
         ordering = ['-received_date', '-created']
         verbose_name = '09. 수신 공문'
         verbose_name_plural = '09. 수신 공문'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['company', 'receipt_number'],
+                name='unique_inbound_letter_number_per_company',
+            ),
+            models.CheckConstraint(
+                condition=Q(reply_due_date__isnull=True) | Q(reply_due_date__gte=F('received_date')),
+                name='inboundletter_due_gte_received',
+            ),
+        ]
 
     def __str__(self):
         return f'[{self.receipt_number}] {self.title} ({self.sender_name})'
@@ -747,6 +839,12 @@ class InboundLetter(models.Model):
                 raise ValidationError({
                     'recipient_manager': '처리 담당자의 소속 회사가 수신 공문 회사와 일치하지 않습니다.'
                 })
+            if self.approval_document_id and self.approval_document:
+                app_company = getattr(self.approval_document, 'company', None)
+                if app_company and app_company.pk != self.company_id:
+                    raise ValidationError({
+                        'approval_document': '연동된 전자결재 문서의 회사가 수신 공문 회사와 일치하지 않습니다.'
+                    })
         if self.received_date and self.reply_due_date:
             rec_date = getattr(self.received_date, 'date', lambda: self.received_date)()
             due_date = getattr(self.reply_due_date, 'date', lambda: self.reply_due_date)()
@@ -756,10 +854,14 @@ class InboundLetter(models.Model):
                 })
 
     def save(self, *args, **kwargs):
-        self.clean()
-        if not self.receipt_number:
-            self.receipt_number = InboundSequence.get_next_receipt_number(self.company)
-        super().save(*args, **kwargs)
+        update_fields = kwargs.get('update_fields')
+        skip_clean_fields = {'status', 'approval_document', 'scan_file'}
+        if not (update_fields and set(update_fields).issubset(skip_clean_fields)):
+            self.clean()
+        with transaction.atomic():
+            if not self.receipt_number:
+                self.receipt_number = InboundSequence.get_next_receipt_number(self.company)
+            super().save(*args, **kwargs)
 
     @property
     def d_day(self):
@@ -774,7 +876,10 @@ file_cleanup_signals(InboundLetter, file_field_names=['scan_file'])
 
 
 def get_inbound_attachment_path(instance, filename):
-    return f'inbound_letters/{instance.letter.company_id}/attachments/{filename}'
+    company_id = getattr(getattr(instance, 'letter', None), 'company_id', None) or 'common'
+    safe_name = generate_safe_filename(os.path.basename(filename or 'attachment'))
+    date_path = timezone.localdate().strftime('%Y/%m')
+    return f'inbound_letters/{company_id}/attachments/{date_path}/{safe_name}'
 
 
 class InboundLetterAttachment(models.Model):
@@ -784,6 +889,7 @@ class InboundLetterAttachment(models.Model):
         related_name='attachments', verbose_name='수신 공문'
     )
     file = models.FileField('첨부파일', max_length=500, upload_to=get_inbound_attachment_path, storage=default_storage)
+    file_size = models.PositiveBigIntegerField('파일크기', null=True, blank=True)
     name = models.CharField('첨부 명칭', max_length=255, blank=True, default='',
                             help_text='미입력 시 파일명 사용')
     quantity = models.CharField('수량/부수', max_length=50, blank=True, default='1부')
@@ -794,6 +900,14 @@ class InboundLetterAttachment(models.Model):
         ordering = ['ordering', 'id']
         verbose_name = '10. 수신 공문 첨부파일'
         verbose_name_plural = '10. 수신 공문 첨부파일'
+
+    def save(self, *args, **kwargs):
+        if self.file and (isinstance(getattr(self.file, 'file', None), UploadedFile) or self.file_size is None):
+            try:
+                self.file_size = self.file.size
+            except Exception:
+                pass
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.name or self.file.name

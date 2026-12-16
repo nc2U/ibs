@@ -256,12 +256,16 @@ class FileServiceTestCase(TestCase):
     """FileService 파일 관리 및 file_cleanup 테스트"""
 
     def test_manage_files_create_new_file(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from rest_framework.exceptions import ValidationError
+
         mock_instance = MagicMock()
         mock_file_model = MagicMock()
         mock_user = MagicMock()
 
+        uploaded = SimpleUploadedFile('sample.pdf', b'%PDF-1.4 content', content_type='application/pdf')
         initial_data = {
-            "new_files": ["fake_file_content"],
+            "new_files": [uploaded],
             "descriptions": ["설명 텍스트"],
         }
 
@@ -275,10 +279,20 @@ class FileServiceTestCase(TestCase):
 
         mock_file_model.objects.create.assert_called_once_with(
             meeting=mock_instance,
-            file="fake_file_content",
+            file=uploaded,
             creator=mock_user,
             description="설명 텍스트",
         )
+
+        # 문자열 스토리지 경로 주입 시 ValidationError 차단 검증
+        with self.assertRaises(ValidationError):
+            FileService.manage_files(
+                instance=mock_instance,
+                initial_data={"new_files": ["official_letters/1/attachments/secret.pdf"]},
+                creator=mock_user,
+                file_model=mock_file_model,
+                related_name="docs",
+            )
 
     def test_manage_files_with_dict_old_files(self):
         mock_instance = MagicMock()

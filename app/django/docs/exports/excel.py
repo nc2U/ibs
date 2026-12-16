@@ -1,13 +1,29 @@
+import re
+
 from django.db.models import Q
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 
 from _excel.mixins import ExcelExportMixin
+from apiV1.permissions._utils import get_issue_project_ids_with_permission, is_project_locked
 from company.models import Company
 from docs.courts import COURT_CHOICES
 from docs.models import LawsuitCase
 from project.models import Project
+
+_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r')
+
+
+def _escape_excel_cell(value):
+    if isinstance(value, str) and value.startswith(_FORMULA_PREFIXES):
+        return f"'{value}"
+    return value
+
+
+def _sanitize_excel_filename(raw_name, default):
+    cleaned = re.sub(r'[^\w\-가-힣.]', '_', (raw_name or '').strip()).strip('._')
+    return (cleaned or default)[:100]
 
 
 class ExportSuitCases(ExcelExportMixin):
@@ -15,15 +31,13 @@ class ExportSuitCases(ExcelExportMixin):
 
     def get(self, request):
         today_str = timezone.localdate().strftime('%Y-%m-%d')
-        # 워크북 생성
-        output, workbook, worksheet = self.create_workbook('소송_목록')
 
         # data start --------------------------------------------- #
         user = getattr(request, 'user', None)
         if not user or not user.is_authenticated:
             return HttpResponse('인증이 필요합니다.', status=401)
 
-        is_admin = user.is_superuser or getattr(user, 'work_manager', False)
+        is_admin = user.is_superuser
         from work.models.project import IssueProject
 
         com_id = request.GET.get('company')
@@ -31,7 +45,7 @@ class ExportSuitCases(ExcelExportMixin):
         if com_id:
             try:
                 company = Company.objects.get(pk=com_id)
-            except (Company.DoesNotExist, ValueError):
+            except (Company.DoesNotExist, ValueError, TypeError):
                 return HttpResponse('존재하지 않는 회사입니다.', status=404)
 
         proj_id = request.GET.get('project')
@@ -39,8 +53,70 @@ class ExportSuitCases(ExcelExportMixin):
         if proj_id:
             try:
                 project = Project.objects.get(pk=proj_id)
-            except (Project.DoesNotExist, ValueError):
+            except (Project.DoesNotExist, ValueError, TypeError):
                 return HttpResponse('존재하지 않는 프로젝트입니다.', status=404)
+
+        base_qs = LawsuitCase.objects.exclude(issue_project__status='9')
+        if is_admin:
+            obj_list = base_qs
+        else:
+            readable_ids = get_issue_project_ids_with_permission(user, 'docs.read')
+            if project and not IssueProject.objects.filter(project=project, pk__in=readable_ids).exists():
+                return HttpResponse('해당 프로젝트의 소송 사건을 열람할 권한이 없습니다.', status=403)
+            obj_list = base_qs.filter(issue_project_id__in=readable_ids)
+
+        if company:
+            obj_list = obj_list.filter(issue_project__company=company)
+
+        is_real_dev = request.GET.get('is_real_dev')
+        issue_project = request.GET.get('issue_project')
+        related_case = request.GET.get('related_case')
+        sort = request.GET.get('sort')
+        level = request.GET.get('level')
+        court = request.GET.get('court')
+        in_progress = request.GET.get('in_progress')
+
+        if project:
+            obj_list = obj_list.filter(issue_project__project=project)
+        if is_real_dev == 'false':
+            obj_list = obj_list.exclude(issue_project__type='2')
+        elif is_real_dev == 'true':
+            obj_list = obj_list.filter(issue_project__type='2')
+
+        if issue_project:
+            try:
+                obj_list = obj_list.filter(issue_project_id=int(issue_project))
+            except (ValueError, TypeError):
+                obj_list = obj_list.none()
+
+        if related_case:
+            try:
+                rc_pk = int(related_case)
+                obj_list = obj_list.filter(Q(pk=rc_pk) | Q(related_case_id=rc_pk))
+            except (ValueError, TypeError):
+                obj_list = obj_list.none()
+        obj_list = obj_list.filter(case_end_date__isnull=True) if in_progress == 'true' else obj_list
+        obj_list = obj_list.filter(case_end_date__isnull=False) if in_progress == 'false' else obj_list
+        obj_list = obj_list.filter(sort=sort) if sort else obj_list
+        obj_list = obj_list.filter(level=level) if level else obj_list
+        obj_list = obj_list.filter(court=court) if court else obj_list
+
+        search = request.GET.get('search')
+        if search:
+            obj_list = obj_list.filter(
+                Q(other_agency__icontains=search) |
+                Q(case_number__icontains=search) |
+                Q(case_name__icontains=search) |
+                Q(plaintiff__icontains=search) |
+                Q(plaintiff_attorney__icontains=search) |
+                Q(defendant__icontains=search) |
+                Q(defendant_attorney__icontains=search) |
+                Q(case_start_date__icontains=search) |
+                Q(case_end_date__icontains=search) |
+                Q(summary__icontains=search))
+
+        # 워크북 생성 (모든 검증/권한 통과 후 생성)
+        output, workbook, worksheet = self.create_workbook('소송_목록')
 
         # 포맷 생성
         title_format = self.create_title_format(workbook)
@@ -99,8 +175,9 @@ class ExportSuitCases(ExcelExportMixin):
         # 1. Title
         row_num = 0
         worksheet.set_row(row_num, 50)
+        title_prefix = _escape_excel_cell(str(project or company or '전체'))
         worksheet.merge_range(row_num, 0, row_num, len(header_src) - 1,
-                              f"{project or company or '전체'} 소송사건 목록",
+                              f"{title_prefix} 소송사건 목록",
                               title_format)
 
         # 2. Pre Header - Date
@@ -121,71 +198,6 @@ class ExportSuitCases(ExcelExportMixin):
             worksheet.write(row_num, col_num, title, h_format)
 
         # 4. Body
-        # Get some data to write to the spreadsheet.
-        base_qs = LawsuitCase.objects.exclude(issue_project__status='9')
-        if is_admin:
-            obj_list = base_qs
-        else:
-            accessible_projects = IssueProject.objects.exclude(status='9').filter(members__user=user)
-            readable_ids = [
-                ip.pk for ip in accessible_projects
-                if 'docs.read' in ip.get_user_permissions(user)
-            ]
-            if project and not any(
-                ip.project_id == project.pk and ip.pk in readable_ids
-                for ip in accessible_projects
-            ):
-                return HttpResponse('해당 프로젝트의 소송 사건을 열람할 권한이 없습니다.', status=403)
-            obj_list = base_qs.filter(issue_project_id__in=readable_ids)
-
-        if company:
-            obj_list = obj_list.filter(issue_project__company=company)
-
-        is_real_dev = request.GET.get('is_real_dev')
-        issue_project = request.GET.get('issue_project')
-        related_case = request.GET.get('related_case')
-        sort = request.GET.get('sort')
-        level = request.GET.get('level')
-        court = request.GET.get('court')
-        in_progress = request.GET.get('in_progress')
-
-        if is_real_dev == 'false':
-            obj_list = obj_list.filter(issue_project__project__isnull=True)
-        elif project:
-            obj_list = obj_list.filter(issue_project__project=project)
-        elif is_real_dev == 'true':
-            obj_list = obj_list.filter(issue_project__project__isnull=False)
-
-        if issue_project:
-            try:
-                obj_list = obj_list.filter(issue_project_id=int(issue_project))
-            except (ValueError, TypeError):
-                obj_list = obj_list.none()
-
-        if related_case:
-            try:
-                rc_pk = int(related_case)
-                obj_list = obj_list.filter(Q(pk=rc_pk) | Q(related_case_id=rc_pk))
-            except (ValueError, TypeError):
-                obj_list = obj_list.none()
-        obj_list = obj_list.filter(case_end_date__isnull=True) if in_progress == 'true' else obj_list
-        obj_list = obj_list.filter(case_end_date__isnull=False) if in_progress == 'false' else obj_list
-        obj_list = obj_list.filter(sort=sort) if sort else obj_list
-        obj_list = obj_list.filter(level=level) if level else obj_list
-        obj_list = obj_list.filter(court=court) if court else obj_list
-
-        search = request.GET.get('search')
-        if search:
-            obj_list = obj_list.filter(
-                Q(other_agency__icontains=search) |
-                Q(case_number__icontains=search) |
-                Q(case_name__icontains=search) |
-                Q(plaintiff__icontains=search) |
-                Q(defendant__icontains=search) |
-                Q(case_start_date__icontains=search) |
-                Q(case_end_date__icontains=search) |
-                Q(summary__icontains=search))
-
         data = list(obj_list.values_list(*params))
 
         # 관련 사건(related_case) ID 수집 및 사전 맵핑 (N+1 쿼리 제거)
@@ -221,13 +233,13 @@ class ExportSuitCases(ExcelExportMixin):
                     bformat = center_format
                 else:
                     bformat = left_format
-                worksheet.write(row_num, col_num, cell_data, bformat)
+                worksheet.write(row_num, col_num, _escape_excel_cell(cell_data), bformat)
 
         # data finish -------------------------------------------- #
 
         # Set up the Http response.
-        filename = request.GET.get('filename') or 'lawsuit_cases'
-        filename = f'{filename}-{today_str}'
+        safe_filename = _sanitize_excel_filename(request.GET.get('filename'), 'lawsuit_cases')
+        filename = f'{safe_filename}-{today_str}'
         return self.create_response(output, workbook, filename)
 
 
@@ -236,31 +248,33 @@ class ExportSuitCase(ExcelExportMixin):
 
     def get(self, request):
         today_str = timezone.localdate().strftime('%Y-%m-%d')
-        # 워크북 생성
-        output, workbook, worksheet = self.create_workbook('소송_사건', False, 25)
 
         # data start --------------------------------------------- #
         user = getattr(request, 'user', None)
         if not user or not user.is_authenticated:
             return HttpResponse('인증이 필요합니다.', status=401)
 
-        is_admin = user.is_superuser or getattr(user, 'work_manager', False)
+        try:
+            case_pk = int(request.GET.get('pk'))
+        except (TypeError, ValueError):
+            return HttpResponse('유효한 사건 ID(pk)가 필요합니다.', status=400)
+
+        is_admin = user.is_superuser
         obj = get_object_or_404(
             LawsuitCase.objects.select_related('issue_project', 'related_case'),
-            pk=request.GET.get('pk')
+            pk=case_pk,
         )
 
-        if obj.issue_project and obj.issue_project.status == '9':
+        if is_project_locked(obj.issue_project):
             return HttpResponse('잠금 보관된 프로젝트의 소송 사건은 열람할 수 없습니다.', status=403)
 
-        # RLS 권한 제어: 관리자가 아닌 경우 해당 사건의 워크스페이스 멤버십 및 docs.read 권한 확인
+        # RLS 권한 제어: 관리자가 아닌 경우 해당 사건의 docs.read 권한(상속 포함) 확인
         if not is_admin:
-            from work.models.project import IssueProject
-            ip = IssueProject.objects.exclude(status='9').filter(
-                pk=obj.issue_project_id, members__user=user
-            ).first()
-            if not ip or 'docs.read' not in ip.get_user_permissions(user):
+            if obj.issue_project_id not in get_issue_project_ids_with_permission(user, 'docs.read'):
                 return HttpResponse('해당 소송 사건을 열람할 권한이 없습니다.', status=403)
+
+        # 워크북 생성 (모든 검증/권한 통과 후 생성)
+        output, workbook, worksheet = self.create_workbook('소송_사건', False, 25)
 
         # 포맷 생성
         title_format = self.create_title_format(workbook)
@@ -271,7 +285,7 @@ class ExportSuitCase(ExcelExportMixin):
         # 1. Title
         row_num = 0
         worksheet.set_row(row_num, 50)
-        worksheet.merge_range(row_num, 0, row_num, 3, str(obj), title_format)
+        worksheet.merge_range(row_num, 0, row_num, 3, _escape_excel_cell(str(obj)), title_format)
 
         # 3. Header - 1
         row_num = 1
@@ -295,43 +309,43 @@ class ExportSuitCase(ExcelExportMixin):
 
         row_num = 3
         worksheet.write(row_num, 0, '사건 번호', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, str(obj.case_number), center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(str(obj.case_number)), center_format)
 
         row_num = 4
         worksheet.write(row_num, 0, '사건명', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, str(obj.case_name), center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(str(obj.case_name)), center_format)
 
         row_num = 5
         worksheet.write(row_num, 0, '유형', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, obj.get_sort_display() or '', center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(obj.get_sort_display() or ''), center_format)
 
         row_num = 6
         worksheet.write(row_num, 0, '심급', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, obj.get_level_display() or '', center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(obj.get_level_display() or ''), center_format)
 
         row_num = 7
         worksheet.write(row_num, 0, '관련 사건', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, str(obj.related_case or ''), center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(str(obj.related_case or '')), center_format)
 
         row_num = 8
         worksheet.write(row_num, 0, '관할 법원', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, obj.get_court_display() or '', center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(obj.get_court_display() or ''), center_format)
 
         row_num = 9
         worksheet.write(row_num, 0, '처리기관', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, str(obj.other_agency), center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(str(obj.other_agency)), center_format)
 
         row_num = 10
         worksheet.write(row_num, 0, '원고(채권자)', h_format)
-        worksheet.write(row_num, 1, str(obj.plaintiff), center_format)
+        worksheet.write(row_num, 1, _escape_excel_cell(str(obj.plaintiff)), center_format)
         worksheet.write(row_num, 2, '피고(채무자)', h_format)
-        worksheet.write(row_num, 3, str(obj.defendant), center_format)
+        worksheet.write(row_num, 3, _escape_excel_cell(str(obj.defendant)), center_format)
 
         row_num = 11
         worksheet.write(row_num, 0, '원고측 대리인', h_format)
-        worksheet.write(row_num, 1, str(obj.plaintiff_attorney), center_format)
+        worksheet.write(row_num, 1, _escape_excel_cell(str(obj.plaintiff_attorney)), center_format)
         worksheet.write(row_num, 2, '피고측 대리인', h_format)
-        worksheet.write(row_num, 3, str(obj.defendant_attorney), center_format)
+        worksheet.write(row_num, 3, _escape_excel_cell(str(obj.defendant_attorney)), center_format)
 
         row_num = 12
         worksheet.write(row_num, 0, '원고 소가', h_format)
@@ -341,7 +355,7 @@ class ExportSuitCase(ExcelExportMixin):
 
         row_num = 13
         worksheet.write(row_num, 0, '제3채무자', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, str(obj.related_debtor), center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(str(obj.related_debtor)), center_format)
 
         row_num = 14
         worksheet.write(row_num, 0, '사건개시일', h_format)
@@ -351,11 +365,11 @@ class ExportSuitCase(ExcelExportMixin):
 
         row_num = 15
         worksheet.write(row_num, 0, '개요 및 경과', h_format)
-        worksheet.merge_range(row_num, 1, row_num, 3, str(obj.summary), center_format)
+        worksheet.merge_range(row_num, 1, row_num, 3, _escape_excel_cell(str(obj.summary)), center_format)
 
         # data finish -------------------------------------------- #
 
         # Set up the Http response.
-        filename = request.GET.get('filename') or 'lawsuit_case'
-        filename = f'{filename}-{today_str}'
+        safe_filename = _sanitize_excel_filename(request.GET.get('filename'), 'lawsuit_case')
+        filename = f'{safe_filename}-{today_str}'
         return self.create_response(output, workbook, filename)

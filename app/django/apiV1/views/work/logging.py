@@ -88,10 +88,12 @@ class ActivityLogEntryViewSet(viewsets.ModelViewSet):
         )
         base_filter = Q(project__is_public=True) | Q(project_id__in=member_all_project_ids)
 
-        # 3. 업무(sort='1') 및 의견(sort='2') 로그에 대한 비공개/가시성 접근 제한
+        # 3. 업무(sort='1'), 의견(sort='2'), 문서(sort='5') 로그에 대한 비공개/가시성 접근 제한
+        from apiV1.permissions._utils import build_accessible_document_queryset
         from apiV1.views.work.issue import build_issue_queryset, build_issue_comment_queryset
         from work.models.issue import IssueComment
         accessible_issue_ids = build_issue_queryset(user).values_list('pk', flat=True)
+        accessible_doc_ids = build_accessible_document_queryset(user).values_list('pk', flat=True)
         hidden_private_comment_ids = IssueComment.objects.filter(
             is_private=True
         ).exclude(
@@ -99,9 +101,10 @@ class ActivityLogEntryViewSet(viewsets.ModelViewSet):
         ).values_list('pk', flat=True)
 
         final_qs = queryset.filter(base_filter).filter(
-            ~Q(sort__in=['1', '2']) |
+            ~Q(sort__in=['1', '2', '5']) |
             (Q(sort='1') & Q(target_id__in=accessible_issue_ids)) |
-            (Q(sort='2') & Q(parent_id__in=accessible_issue_ids) & ~Q(target_id__in=hidden_private_comment_ids))
+            (Q(sort='2') & Q(parent_id__in=accessible_issue_ids) & ~Q(target_id__in=hidden_private_comment_ids)) |
+            (Q(sort='5') & Q(target_id__in=accessible_doc_ids))
         )
 
         return final_qs.select_related('project', 'creator')

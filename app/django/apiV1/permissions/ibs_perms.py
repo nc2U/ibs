@@ -71,58 +71,82 @@ class HqProjectModulePermission(permissions.BasePermission):
             request._cached_all_hq_perms = all_perms
         return all_perms
 
-    def has_permission(self, request, view) -> bool:
-        # 1. 미인증 요청 차단
-        if not request.user or not request.user.is_authenticated:
-            return False
-
-        # 2. 슈퍼유저 전체 허용 (work_manager는 본사 보안 격리 원칙에 따라 HQ 명시적 권한 필요)
-        if request.user.is_superuser:
-            return True
-
+    @staticmethod
+    def _resolve_company_from_request(request, view):
         req_company = None
         if hasattr(request, 'data') and isinstance(request.data, dict):
             req_company = request.data.get('company')
         if not req_company and hasattr(request, 'query_params'):
             req_company = request.query_params.get('company')
+        if req_company:
+            return req_company
 
-        project_pk = get_project_pk_from_request(request, view)
-        issue_project = resolve_issue_project(project_pk, request) if project_pk else None
-        if issue_project:
-            # 1-A. 잠금보관(9) 워크스페이스는 슈퍼유저를 포함하여 비즈니스 데이터 접근 전면 차단
-            if is_project_locked(issue_project):
+        # 공문 첨부파일 등 letter FK 기반 회사 역추적
+        letter_id = None
+        if hasattr(request, 'data') and isinstance(request.data, dict):
+            letter_id = request.data.get('letter')
+        if not letter_id and hasattr(request, 'query_params'):
+            letter_id = request.query_params.get('letter')
+        if letter_id:
+            try:
+                lid = int(letter_id)
+            except (TypeError, ValueError):
+                lid = None
+            if lid:
+                model = None
+                qs = getattr(view, 'queryset', None)
+                if qs is not None and hasattr(qs, 'model'):
+                    model = qs.model
+                if model is not None:
+                    letter_field = next((f for f in model._meta.fields if f.name == 'letter'), None)
+                    if letter_field is not None and letter_field.related_model is not None:
+                        return (
+                            letter_field.related_model.objects.filter(pk=lid)
+                            .values_list('company_id', flat=True)
+                            .first()
+                        )
+        return None
+
+    @staticmethod
+    def _find_hq_issue_project(company_ref):
+        from work.models.project import IssueProject
+        if not company_ref:
+            return None
+        filter_kwargs = {'type': '1'}
+        if isinstance(company_ref, int) or str(company_ref).isdigit():
+            filter_kwargs['company_id'] = int(company_ref)
+        else:
+            filter_kwargs['company__name'] = str(company_ref)
+        return IssueProject.objects.filter(**filter_kwargs).first()
+
+    def has_permission(self, request, view) -> bool:
+        # 1. 미인증 요청 차단
+        if not request.user or not request.user.is_authenticated:
+            return False
+
+        req_company = self._resolve_company_from_request(request, view)
+        target_hq_ip = self._find_hq_issue_project(req_company) if req_company else None
+
+        # 1-A. 잠금보관(9) 및 닫힘(2) 본사 워크스페이스는 슈퍼유저를 포함하여 선제 차단
+        if target_hq_ip:
+            if is_project_locked(target_hq_ip):
                 return False
-            # 1-B. 닫힘(2) 워크스페이스 — 읽기만 허용
-            if is_project_closed(issue_project) and request.method not in permissions.SAFE_METHODS:
+            if is_project_closed(target_hq_ip) and request.method not in permissions.SAFE_METHODS:
                 return False
+
+        # 2. 슈퍼유저 전체 허용 (work_manager는 본사 보안 격리 원칙에 따라 HQ 명시적 권한 필요)
+        if request.user.is_superuser:
+            return True
 
         required_perm = getattr(view, 'required_permission', None)
 
-        # 본사 사용자 권한 계산
-        if not issue_project and req_company:
-            from work.models.project import IssueProject
-            filter_kwargs = {'type': '1'}
-            if str(req_company).isdigit():
-                filter_kwargs['company_id'] = req_company
-            else:
-                filter_kwargs['company__name'] = str(req_company)
-            target_hq_ip = IssueProject.objects.filter(**filter_kwargs).first()
-            if target_hq_ip:
-                if is_project_locked(target_hq_ip):
-                    return False
-                if is_project_closed(target_hq_ip) and request.method not in permissions.SAFE_METHODS:
-                    return False
-                user_perms = set(target_hq_ip.get_user_permissions(request.user))
-            else:
-                user_perms = self._get_all_hq_user_permissions(request.user, request)
-        elif issue_project:
-            user_perms = set(issue_project.get_user_permissions(request.user))
+        # 본사 사용자 권한 계산 (특정 회사 요청 시 해당 회사의 type='1' HQ 워크스페이스만 검사)
+        if req_company:
+            user_perms = set(target_hq_ip.get_user_permissions(request.user)) if target_hq_ip else set()
         else:
             user_perms = self._get_all_hq_user_permissions(request.user, request)
 
         # 3. 조회 요청 (SAFE_METHODS: GET, HEAD, OPTIONS)
-        # [M-5] required_perm이 명시된 경우 반드시 해당 권한을 보유해야 허용.
-        # required_perm이 지정되지 않은 일반 조회에서만 본사 워크스페이스 멤버 또는 Staff 허용.
         if request.method in permissions.SAFE_METHODS:
             if required_perm:
                 return _has_required_perm(required_perm, user_perms)
@@ -139,42 +163,33 @@ class HqProjectModulePermission(permissions.BasePermission):
         if not request.user or not request.user.is_authenticated:
             return False
 
-        # 2. 슈퍼유저 전체 허용 (work_manager는 본사 보안 격리 원칙에 따라 HQ 명시적 권한 필요)
-        if request.user.is_superuser:
-            return True
-
         obj_company_id = getattr(obj, 'company_id', None)
         if obj_company_id is None and hasattr(obj, 'company'):
             obj_company = getattr(obj, 'company', None)
             if obj_company is not None:
                 obj_company_id = getattr(obj_company, 'pk', None)
+        if obj_company_id is None and hasattr(obj, 'letter'):
+            letter = getattr(obj, 'letter', None)
+            if letter is not None:
+                obj_company_id = getattr(letter, 'company_id', None)
 
-        project_pk = get_project_pk_from_request(request, view)
-        issue_project = resolve_issue_project(project_pk, request) if project_pk else None
+        target_hq_ip = self._find_hq_issue_project(obj_company_id) if obj_company_id else None
 
-        if issue_project:
-            # 1-A. 잠금보관(9) 워크스페이스는 슈퍼유저를 포함하여 비즈니스 데이터 접근 전면 차단
-            if is_project_locked(issue_project):
+        # 1-A. 잠금보관(9) 및 닫힘(2) 본사 워크스페이스는 슈퍼유저 포함 제한
+        if target_hq_ip:
+            if is_project_locked(target_hq_ip):
                 return False
-            # 1-B. 닫힘(2) — 읽기 전용
-            if is_project_closed(issue_project) and request.method not in permissions.SAFE_METHODS:
+            if is_project_closed(target_hq_ip) and request.method not in permissions.SAFE_METHODS:
                 return False
+
+        # 2. 슈퍼유저 전체 허용 (work_manager는 본사 보안 격리 원칙에 따라 HQ 명시적 권한 필요)
+        if request.user.is_superuser:
+            return True
 
         required_perm = getattr(view, 'required_permission', None)
 
-        if not issue_project and obj_company_id:
-            from work.models.project import IssueProject
-            target_hq_ip = IssueProject.objects.filter(type='1', company_id=obj_company_id).first()
-            if target_hq_ip:
-                if is_project_locked(target_hq_ip):
-                    return False
-                if is_project_closed(target_hq_ip) and request.method not in permissions.SAFE_METHODS:
-                    return False
-                user_perms = set(target_hq_ip.get_user_permissions(request.user))
-            else:
-                user_perms = self._get_all_hq_user_permissions(request.user, request)
-        elif issue_project:
-            user_perms = set(issue_project.get_user_permissions(request.user))
+        if obj_company_id:
+            user_perms = set(target_hq_ip.get_user_permissions(request.user)) if target_hq_ip else set()
         else:
             user_perms = self._get_all_hq_user_permissions(request.user, request)
 

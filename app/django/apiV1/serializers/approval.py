@@ -426,7 +426,7 @@ class ApprovalDocumentSerializer(serializers.ModelSerializer):
 
             inbound = attrs.get('related_inbound_letter')
             if inbound:
-                if not user.is_superuser and drafter_company_id and inbound.company_id != drafter_company_id:
+                if not user.is_superuser and (not drafter_company_id or inbound.company_id != drafter_company_id):
                     raise serializers.ValidationError(
                         {'related_inbound_letter': '타 회사의 수신공문을 결재 문서에 연결할 수 없습니다.'}
                     )
@@ -445,7 +445,7 @@ class ApprovalDocumentSerializer(serializers.ModelSerializer):
                 ol = OfficialLetter.objects.filter(pk=ol_id).first()
                 if not ol:
                     raise serializers.ValidationError({'content': '연결하려는 공문을 찾을 수 없습니다.'})
-                if not user.is_superuser and drafter_company_id and ol.company_id != drafter_company_id:
+                if not user.is_superuser and (not drafter_company_id or ol.company_id != drafter_company_id):
                     raise serializers.ValidationError({'content': '타 회사의 공문을 결재 문서에 연결할 수 없습니다.'})
                 if ol.approval_document_id and ol.approval_document_id != current_doc_id:
                     raise serializers.ValidationError({'content': '이미 다른 결재 문서에 연결된 공문입니다.'})

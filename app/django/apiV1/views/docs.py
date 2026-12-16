@@ -1,10 +1,13 @@
 import logging
+from types import SimpleNamespace
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import F, Q
 from django.http import FileResponse
 from django.utils import timezone
-from django_filters import BooleanFilter, ModelChoiceFilter, CharFilter, DateFilter
+from django.utils.html import escape
+from django_filters import BooleanFilter, ModelChoiceFilter, CharFilter, DateFilter, NumberFilter
 from django_filters.rest_framework import FilterSet
 from rest_framework import viewsets, status
 from rest_framework.exceptions import ValidationError, PermissionDenied
@@ -16,13 +19,17 @@ logger = logging.getLogger(__name__)
 from apiV1.permissions.auth_perms import permissions, IsProjectStaffOrReadOnly, IsWorkManagerReadOnly, IsStaffOrReadOnly
 from apiV1.permissions.work_perms import ProjectPermission, DocumentPermission
 from apiV1.permissions.ibs_perms import HqProjectModulePermission  # [H-4] 공문서 본사 권한 검증
-from apiV1.permissions._utils import get_company_ids_with_permission
+from apiV1.permissions._utils import (
+    get_company_ids_with_permission,
+    get_issue_project_ids_with_permission,
+    build_accessible_document_queryset,
+)
 from company.models import Company
 from work.models import IssueProject
 from docs.models import (LetterSequence, Category, LawsuitCase, Document, Link,
                          File, Image, OfficialLetter, OfficialLetterAttachment,
                          InboundSequence, InboundLetter, InboundLetterAttachment)
-from docs.utils import generate_official_letter_pdf
+from docs.utils import generate_official_letter_pdf, validate_docs_uploaded_file
 from ..pagination import PageNumberPaginationOneHundred, PageNumberPaginationThreeThousand
 from ..serializers.docs import (CategorySerializer, LawSuitCaseSerializer,
                                 SimpleLawSuitCaseSerializer, DocumentSerializer, LinkSerializer,
@@ -37,6 +44,7 @@ class CategoryViewSet(viewsets.ModelViewSet):
     queryset = Category.objects.all()
     serializer_class = CategorySerializer
     permission_classes = (permissions.IsAuthenticated, IsWorkManagerReadOnly)
+    pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('doc_type', 'active')
 
 
@@ -69,14 +77,16 @@ class LawSuitCaseFilterSet(FilterSet):
 
 class LawSuitCaseViewSet(viewsets.ModelViewSet):
     queryset = LawsuitCase.objects.select_related(
-        'issue_project', 'related_case', 'creator', 'updator'
+        'issue_project', 'related_case', 'creator', 'creator__profile', 'updator', 'updator__profile'
     ).prefetch_related(
+        'document_set__issue_project',
         'document_set__category',
         'document_set__links',
-        'document_set__files'
+        'document_set__files',
+        'document_set__allowed_users',
     )
     serializer_class = LawSuitCaseSerializer
-    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, ProjectPermission)
+    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, DocumentPermission)
     pagination_class = PageNumberPaginationOneHundred
     filterset_class = LawSuitCaseFilterSet
     search_fields = ('other_agency', 'case_number', 'case_name', 'plaintiff',
@@ -99,11 +109,10 @@ class LawSuitCaseViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset().exclude(issue_project__status='9')
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             return queryset
-        # 사용자가 멤버로 속한 워크스페이스의 소송 데이터만 반환
-        accessible_projects = IssueProject.objects.filter(members__user=user)
-        return queryset.filter(issue_project__in=accessible_projects)
+        accessible_project_ids = get_issue_project_ids_with_permission(user, 'docs.read')
+        return queryset.filter(issue_project_id__in=accessible_project_ids)
 
     def perform_create(self, serializer):
         serializer.save(creator=self.request.user)
@@ -116,7 +125,7 @@ class AllLawSuitCaseViewSet(viewsets.ReadOnlyModelViewSet):
     """문서 등록/수정 시 소송 선택 드롭다운 전용 ReadOnly 뷰셋"""
     queryset = LawsuitCase.objects.select_related('issue_project').all()
     serializer_class = SimpleLawSuitCaseSerializer
-    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, ProjectPermission)
+    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, DocumentPermission)
     pagination_class = PageNumberPaginationThreeThousand
     filterset_class = LawSuitCaseFilterSet
 
@@ -127,10 +136,10 @@ class AllLawSuitCaseViewSet(viewsets.ReadOnlyModelViewSet):
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset().exclude(issue_project__status='9')
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             return queryset
-        accessible_projects = IssueProject.objects.filter(members__user=user)
-        return queryset.filter(issue_project__in=accessible_projects)
+        accessible_project_ids = get_issue_project_ids_with_permission(user, 'docs.read')
+        return queryset.filter(issue_project_id__in=accessible_project_ids)
 
 
 class DocumentFilterSet(FilterSet):
@@ -152,7 +161,7 @@ class DocumentFilterSet(FilterSet):
 
 class DocumentViewSet(viewsets.ModelViewSet):
     queryset = Document.objects.select_related(
-        'issue_project', 'category', 'lawsuit', 'creator', 'updator'
+        'issue_project', 'category', 'lawsuit', 'creator', 'creator__profile', 'updator', 'updator__profile'
     ).prefetch_related(
         'links__creator', 'files__creator', 'allowed_users', 'docscrape_set',
         'creator__staff__assignments__department'
@@ -180,37 +189,7 @@ class DocumentViewSet(viewsets.ModelViewSet):
         return mapping.get(self.action, None)
 
     def get_queryset(self):
-        user = self.request.user
-        queryset = super().get_queryset().exclude(issue_project__status='9')
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return queryset
-
-        from company.models import StaffAssignment
-        # 작성자의 부서 기반 팀공개(2등급) 판단을 위한 사용자 소속 부서 ID 목록
-        user_dept_ids = StaffAssignment.objects.filter(
-            staff__user=user, department__isnull=False
-        ).values_list('department_id', flat=True)
-
-        # [M-2] 공개 프로젝트 또는 사용자가 멤버인 프로젝트
-        accessible_projects = IssueProject.objects.filter(Q(is_public=True) | Q(members__user=user))
-
-        return queryset.filter(
-            issue_project__in=accessible_projects
-        ).filter(
-            # 4등급(전사공개): 모든 인증 사용자 허용
-            Q(security_level=Document.SECURITY_COMPANY)
-            # 3등급(프로젝트공개): 해당 워크스페이스 멤버
-            | (Q(security_level=Document.SECURITY_PROJECT)
-               & Q(issue_project__members__user=user))
-            # 2등급(팀공개): 작성자 소속 부서와 일치하는 구성원
-            | (Q(security_level=Document.SECURITY_TEAM)
-               & Q(creator__staff__assignments__department_id__in=user_dept_ids))
-            # 1등급(비공개): 작성자 본인
-            | Q(creator=user)
-            # 명시적 허가자
-            | Q(allowed_users=user)
-        ).filter(is_blind=False).distinct()
-
+        return build_accessible_document_queryset(self.request.user, super().get_queryset())
 
     @action(detail=True, methods=['post'], url_path='hit')
     def hit(self, request, *args, **kwargs):
@@ -221,39 +200,35 @@ class DocumentViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'], url_path='copy')
     def copy_and_create(self, request, *args, **kwargs):
-        origin_pk = kwargs.get('pk')
-        issue_project = request.data.get('issue_project') or request.data.get('project')
+        raw_proj = request.data.get('issue_project') or request.data.get('project')
         doc_type = request.data.get('doc_type')
 
-        if not issue_project:
+        if not raw_proj:
             return Response(
                 {'detail': 'issue_project는 필수입니다.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        from work.models.project import IssueProject
-        target_project = IssueProject.objects.filter(pk=issue_project).first()
+        proj_str = str(raw_proj).strip()
+        if proj_str.isdigit():
+            target_project = IssueProject.objects.filter(pk=int(proj_str)).first()
+        else:
+            target_project = IssueProject.objects.filter(slug=proj_str).first()
         if not target_project:
             return Response(
                 {'detail': '대상 프로젝트를 찾을 수 없습니다.'},
                 status=status.HTTP_404_NOT_FOUND
             )
 
-        if target_project.status in ['2', '9']:
+        if target_project.status in ('2', '9'):
             return Response(
                 {'detail': '닫힘 또는 잠금 상태의 프로젝트에는 문서를 복사할 수 없습니다.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
 
         user = request.user
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
-            if not target_project.members.filter(user=user).exists():
-                return Response(
-                    {'detail': '대상 프로젝트에 문서를 생성할 권한이 없습니다.'},
-                    status=status.HTTP_403_FORBIDDEN
-                )
-            perms = target_project.get_user_permissions(user)
-            if 'docs.create' not in perms:
+        if not user.is_superuser:
+            if target_project.pk not in get_issue_project_ids_with_permission(user, 'docs.create'):
                 return Response(
                     {'detail': '대상 프로젝트에 문서 등록 권한(docs.create)이 없습니다.'},
                     status=status.HTTP_403_FORBIDDEN
@@ -263,10 +238,12 @@ class DocumentViewSet(viewsets.ModelViewSet):
             # [H-1] self.get_object()를 호출하여 RLS 및 보안등급(비공개 등) 필터를 거치도록 수정 (IDOR 차단)
             org_instance = self.get_object()
             copied_at = timezone.localtime(timezone.now()).strftime('%Y-%m-%d %H:%M')
+            safe_user = escape(request.user.username)
+            safe_proj = escape(org_instance.issue_project.name)
             add_text = (
                 f'<br /><br /><p>'
-                f'[이 게시물은 {request.user.username} 님에 의해 {copied_at} '
-                f'{org_instance.issue_project.name} 에서 복사됨]'
+                f'[이 게시물은 {safe_user} 님에 의해 {copied_at} '
+                f'{safe_proj} 에서 복사됨]'
                 f'</p>'
             )
 
@@ -276,17 +253,25 @@ class DocumentViewSet(viewsets.ModelViewSet):
                 full_desc = org_instance.description[:keep_len] + add_text
 
             new_instance_data = {
-                'issue_project': issue_project,
-                'doc_type': doc_type,
+                'issue_project': target_project.pk,
+                'doc_type': doc_type or org_instance.doc_type,
                 'category': org_instance.category.pk if org_instance.category else None,
-                'lawsuit': org_instance.lawsuit.pk if org_instance.lawsuit else None,
+                'lawsuit': (
+                    org_instance.lawsuit.pk
+                    if org_instance.lawsuit and target_project.pk == org_instance.issue_project_id
+                    else None
+                ),
                 'title': org_instance.title,
                 'execution_date': org_instance.execution_date if org_instance.execution_date else None,
                 'description': full_desc,
+                'security_level': org_instance.security_level,
             }
 
-            serializer = DocumentSerializer(data=new_instance_data, context={'request': request, 'view': self})
-
+            clean_request = SimpleNamespace(user=request.user, META=request.META, data={})
+            serializer = DocumentSerializer(
+                data=new_instance_data,
+                context={'request': clean_request, 'view': self},
+            )
             serializer.is_valid(raise_exception=True)
             serializer.save(creator=request.user)
 
@@ -312,9 +297,10 @@ class DocumentViewSet(viewsets.ModelViewSet):
 
 
 class LinkViewSet(viewsets.ModelViewSet):
-    queryset = Link.objects.all()
+    queryset = Link.objects.select_related('creator', 'docs', 'docs__issue_project').order_by('-id')
     serializer_class = LinkSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, DocumentPermission)
+    pagination_class = PageNumberPaginationOneHundred
 
     @property
     def required_permission(self):
@@ -330,30 +316,11 @@ class LinkViewSet(viewsets.ModelViewSet):
         return mapping.get(self.action, None)
 
     def get_queryset(self):
-        user = self.request.user
-        queryset = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return queryset
-
-        from work.models import IssueProject
-        from company.models import StaffAssignment
-        accessible_projects = IssueProject.objects.filter(Q(is_public=True) | Q(members__user=user))
-        user_dept_ids = StaffAssignment.objects.filter(
-            staff__user=user, department__isnull=False
-        ).values_list('department_id', flat=True)
-
-        return queryset.filter(
-            docs__issue_project__in=accessible_projects
-        ).filter(
-            Q(docs__security_level=Document.SECURITY_COMPANY)
-            | (Q(docs__security_level=Document.SECURITY_PROJECT)
-               & Q(docs__issue_project__members__user=user))
-            # LinkViewSet
-            | (Q(docs__security_level=Document.SECURITY_TEAM)
-               & Q(docs__creator__staff__assignments__department_id__in=user_dept_ids))
-            | Q(docs__creator=user)
-            | Q(docs__allowed_users=user)
-        ).filter(docs__is_blind=False).distinct()
+        accessible_doc_ids = build_accessible_document_queryset(self.request.user).values_list('pk', flat=True)
+        return super().get_queryset().filter(
+            docs_id__in=accessible_doc_ids,
+            docs__deleted__isnull=True,
+        ).exclude(docs__issue_project__status='9')
 
     @action(detail=True, methods=['post'], url_path='hit')
     def hit(self, request, *args, **kwargs):
@@ -370,9 +337,10 @@ class LinkViewSet(viewsets.ModelViewSet):
 
 
 class FileViewSet(viewsets.ModelViewSet):
-    queryset = File.objects.all()
+    queryset = File.objects.select_related('creator', 'docs', 'docs__issue_project').order_by('-id')
     serializer_class = FileSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, DocumentPermission)
+    pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('docs',)
     search_fields = ('file_name', 'description')
 
@@ -390,29 +358,11 @@ class FileViewSet(viewsets.ModelViewSet):
         return mapping.get(self.action, None)
 
     def get_queryset(self):
-        user = self.request.user
-        queryset = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return queryset
-
-        from work.models import IssueProject
-        from company.models import StaffAssignment
-        accessible_projects = IssueProject.objects.filter(Q(is_public=True) | Q(members__user=user))
-        user_dept_ids = StaffAssignment.objects.filter(
-            staff__user=user, department__isnull=False
-        ).values_list('department_id', flat=True)
-
-        return queryset.filter(
-            docs__issue_project__in=accessible_projects
-        ).filter(
-            Q(docs__security_level=Document.SECURITY_COMPANY)
-            | (Q(docs__security_level=Document.SECURITY_PROJECT)
-               & Q(docs__issue_project__members__user=user))
-            | (Q(docs__security_level=Document.SECURITY_TEAM)
-               & Q(docs__creator__staff__assignments__department_id__in=user_dept_ids))
-            | Q(docs__creator=user)
-            | Q(docs__allowed_users=user)
-        ).filter(docs__is_blind=False).distinct()
+        accessible_doc_ids = build_accessible_document_queryset(self.request.user).values_list('pk', flat=True)
+        return super().get_queryset().filter(
+            docs_id__in=accessible_doc_ids,
+            docs__deleted__isnull=True,
+        ).exclude(docs__issue_project__status='9')
 
     @action(detail=True, methods=['post'], url_path='hit')
     def hit(self, request, *args, **kwargs):
@@ -426,9 +376,10 @@ class FileViewSet(viewsets.ModelViewSet):
 
 
 class ImageViewSet(viewsets.ModelViewSet):
-    queryset = Image.objects.all()
+    queryset = Image.objects.select_related('docs', 'docs__issue_project').order_by('-id')
     serializer_class = ImageSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, DocumentPermission)
+    pagination_class = PageNumberPaginationOneHundred
 
     @property
     def required_permission(self):
@@ -443,28 +394,11 @@ class ImageViewSet(viewsets.ModelViewSet):
         return mapping.get(self.action, None)
 
     def get_queryset(self):
-        user = self.request.user
-        queryset = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return queryset
-
-        from work.models import IssueProject
-        from company.models import StaffAssignment
-        accessible_projects = IssueProject.objects.filter(Q(is_public=True) | Q(members__user=user))
-        user_dept_ids = StaffAssignment.objects.filter(
-            staff__user=user, department__isnull=False
-        ).values_list('department_id', flat=True)
-
-        return queryset.filter(
-            docs__issue_project__in=accessible_projects
-        ).filter(
-            Q(docs__security_level=Document.SECURITY_COMPANY)
-            | Q(docs__security_level=Document.SECURITY_PROJECT)
-            | (Q(docs__security_level=Document.SECURITY_TEAM)
-               & Q(docs__creator__staff__assignments__department_id__in=user_dept_ids))
-            | Q(docs__creator=user)
-            | Q(docs__allowed_users=user)
-        ).filter(docs__is_blind=False).distinct()
+        accessible_doc_ids = build_accessible_document_queryset(self.request.user).values_list('pk', flat=True)
+        return super().get_queryset().filter(
+            docs_id__in=accessible_doc_ids,
+            docs__deleted__isnull=True,
+        ).exclude(docs__issue_project__status='9')
 
 
 class DocsInTrashViewSet(DocumentViewSet):
@@ -475,19 +409,20 @@ class DocsInTrashViewSet(DocumentViewSet):
         user = self.request.user
         queryset = Document.all_objects.filter(
             deleted__isnull=False
-        ).exclude(issue_project__status='9').select_related('category', 'issue_project', 'creator')
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        ).exclude(issue_project__status='9').select_related(
+            'category', 'issue_project', 'creator', 'creator__profile'
+        )
+        if user.is_superuser:
             return queryset
 
-        from work.models import IssueProject
         from company.models import StaffAssignment
-        accessible_projects = IssueProject.objects.filter(members__user=user)
+        accessible_project_ids = get_issue_project_ids_with_permission(user, 'docs.read')
         user_dept_ids = StaffAssignment.objects.filter(
             staff__user=user, department__isnull=False
         ).values_list('department_id', flat=True)
 
         return queryset.filter(
-            issue_project__in=accessible_projects
+            issue_project_id__in=accessible_project_ids
         ).filter(
             Q(security_level=Document.SECURITY_COMPANY)
             | Q(security_level=Document.SECURITY_PROJECT)
@@ -503,9 +438,23 @@ class DocsInTrashViewSet(DocumentViewSet):
             status=status.HTTP_405_METHOD_NOT_ALLOWED,
         )
 
+    @action(detail=True, methods=['post'], url_path='copy')
+    def copy_and_create(self, request, *args, **kwargs):
+        return Response(
+            {'detail': '휴지통 문서는 복사할 수 없습니다.'},
+            status=status.HTTP_405_METHOD_NOT_ALLOWED,
+        )
+
+    @action(detail=True, methods=['post'], url_path='hit')
+    def hit(self, request, *args, **kwargs):
+        return Response(
+            {'detail': '휴지통 문서에서는 조회수를 증가시킬 수 없습니다.'},
+            status=status.HTTP_405_METHOD_NOT_ALLOWED,
+        )
+
     def _can_manage_trash_item(self, request, instance):
         user = request.user
-        is_admin = user.is_superuser or getattr(user, 'work_manager', False)
+        is_admin = user.is_superuser
         is_creator = instance.creator == user
         return is_admin or is_creator
 
@@ -552,12 +501,23 @@ class OfficialLetterFilterSet(FilterSet):
                   'dispatch_method', 'approval_status')
 
 
+def _dispatch_task_safely(task, *args):
+    try:
+        task.delay(*args)
+    except Exception:
+        logger.warning('Celery task delay fallback (%s): %s', getattr(task, 'name', task), args)
+        try:
+            task(*args)
+        except Exception:
+            logger.exception('Synchronous task execution failed (%s)', getattr(task, 'name', task))
+
+
 class OfficialLetterViewSet(viewsets.ModelViewSet):
     queryset = OfficialLetter.objects.select_related(
         'company', 'company__logo',
         'seal', 'seal__internal_manager__position', 'seal__final_approval_duty',
         'co_seal', 'co_seal__internal_manager__position', 'co_seal__final_approval_duty',
-        'creator', 'creator__staff', 'updator',
+        'creator', 'creator__profile', 'creator__staff', 'updator', 'updator__profile',
         'approval_document', 'approval_document__drafter__staff',
         'parent_inbound_letter'
     ).prefetch_related(
@@ -581,8 +541,8 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             'update': 'docs.update',
             'partial_update': 'docs.update',
             'destroy': 'docs.delete',
-            'generate_pdf': 'docs.create',
-            'upload_pdf': 'docs.create',
+            'generate_pdf': 'docs.update',
+            'upload_pdf': 'docs.update',
             'download_pdf': 'docs.read',
             'next_document_number': 'docs.read',
             'submit_approval': 'docs.create'
@@ -592,17 +552,18 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             return queryset
         accessible_companies = get_company_ids_with_permission(user, 'docs.read')
         return queryset.filter(company_id__in=accessible_companies)
 
+    @transaction.atomic
     def perform_create(self, serializer):
         user = self.request.user
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+        if not user.is_superuser:
             accessible_companies = get_company_ids_with_permission(user, 'docs.create')
             company = serializer.validated_data.get('company')
-            if company and company.pk not in accessible_companies:
+            if not company or company.pk not in accessible_companies:
                 raise PermissionDenied('소속 회사 이외의 회사 명의로 공문을 등록할 수 없습니다.')
         letter = serializer.save(creator=self.request.user)
         if letter.dispatched_at and letter.parent_inbound_letter:
@@ -611,6 +572,7 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
                 parent.status = 'replied'
                 parent.save(update_fields=['status'])
 
+    @transaction.atomic
     def perform_update(self, serializer):
         letter = self.get_object()
         validated_data = serializer.validated_data
@@ -621,7 +583,18 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             'recipient_address', 'recipient_contact'
         }
         requested_fields = set(validated_data.keys())
-        is_dispatch_meta_only = requested_fields and requested_fields.issubset(dispatch_fields)
+        is_dispatch_meta_only = bool(requested_fields) and requested_fields.issubset(dispatch_fields)
+
+        if letter.dispatched_at is not None and 'dispatched_at' in requested_fields and validated_data.get('dispatched_at') is None:
+            raise ValidationError('이미 발송 완료된 공문의 발송 일시는 초기화할 수 없습니다.')
+
+        if (
+            'dispatched_at' in requested_fields
+            and validated_data.get('dispatched_at') is not None
+            and letter.approval_mode == 'approval'
+            and letter.approval_status != 'approved'
+        ):
+            raise ValidationError('전자결재가 최종 승인된 공문만 발송 처리할 수 있습니다.')
 
         # 1. 발송 완료된 공문: 본문 서식 변경은 전면 금지, 관리 대장 정보(등기번호, 완료일시 등)만 수정 가능
         if letter.dispatched_at is not None and not is_dispatch_meta_only:
@@ -632,7 +605,7 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             raise ValidationError('전자결재가 진행 중인 공문서는 수정할 수 없습니다. 기안을 회수하거나 반려된 후에 수정해 주세요.')
 
         # 3. 결재 최종 승인 완료된 공문: 본문 서식 수정은 관리자만 가능, 발송 대장 정보 수정은 일반 사용자(작성/관리자)도 허용
-        is_manager = self.request.user.is_superuser or getattr(self.request.user, 'work_manager', False)
+        is_manager = self.request.user.is_superuser
         if letter.approval_status == 'approved' and not is_manager and not is_dispatch_meta_only:
             raise PermissionDenied('최종 결재 승인된 공문서는 관리자만 수정할 수 있습니다.')
 
@@ -658,7 +631,7 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             raise ValidationError('전자결재가 진행 중인 공문서는 삭제할 수 없습니다. 기안을 회수하거나 반려된 후에 삭제해 주세요.')
 
         # 3. 결재 승인 완료된 공문은 관리자만 삭제 가능
-        is_manager = self.request.user.is_superuser or getattr(self.request.user, 'work_manager', False)
+        is_manager = self.request.user.is_superuser
         if instance.approval_status == 'approved' and not is_manager:
             raise PermissionDenied('최종 결재 승인된 공문서는 관리자만 삭제할 수 있습니다.')
 
@@ -675,8 +648,8 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
-        # 2. 결재 승인 완료된 공문은 관리자(슈퍼유저/work_manager)만 재생성 가능
-        is_manager = request.user.is_superuser or getattr(request.user, 'work_manager', False)
+        # 2. 결재 승인 완료된 공문은 관리자(슈퍼유저)만 재생성 가능
+        is_manager = request.user.is_superuser
         if letter.approval_status == 'approved' and not is_manager:
             return Response(
                 {'detail': '최종 결재 승인된 공문서는 관리자만 시스템 PDF를 재생성할 수 있습니다.'},
@@ -703,11 +676,15 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
         """실물 날인 스캔본 등 완성된 PDF 파일을 직접 업로드하여 보관"""
         letter = self.get_object()
 
-        # 발송 완료된 공문의 스캔 파일 교체는 관리자(슈퍼유저/work_manager)만 허용
-        is_manager = request.user.is_superuser or getattr(request.user, 'work_manager', False)
+        is_manager = request.user.is_superuser
         if letter.dispatched_at is not None and not is_manager:
             return Response(
                 {'detail': '이미 발송 완료된 공문의 최종 스캔본 등록/교체는 관리자만 가능합니다.'},
+                status=status.HTTP_403_FORBIDDEN
+            )
+        if letter.approval_status in ('pending', 'approved') and not is_manager:
+            return Response(
+                {'detail': '전자결재 진행 중이거나 승인 완료된 공문에는 스캔 PDF를 직접 업로드할 수 없습니다.'},
                 status=status.HTTP_403_FORBIDDEN
             )
 
@@ -716,8 +693,11 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
         if not uploaded_file:
             return Response({'error': '업로드할 PDF 파일이 전달되지 않았습니다.'}, status=status.HTTP_400_BAD_REQUEST)
 
-        if not uploaded_file.name.lower().endswith('.pdf'):
-            return Response({'error': 'PDF 파일 형식(.pdf)만 업로드할 수 있습니다.'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            validate_docs_uploaded_file(uploaded_file, pdf_only=True)
+        except DjangoValidationError as exc:
+            msg = exc.messages[0] if getattr(exc, 'messages', None) else str(exc)
+            return Response({'error': msg}, status=status.HTTP_400_BAD_REQUEST)
 
         # 기존 PDF 교체 저장
         letter.pdf_file = uploaded_file
@@ -741,6 +721,11 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
                 need_generation = True
 
         if need_generation:
+            hq_closed_or_locked = IssueProject.objects.filter(
+                company_id=letter.company_id, type='1', status__in=('2', '9')
+            ).exists()
+            if letter.dispatched_at is not None or hq_closed_or_locked:
+                return Response({'error': 'PDF 파일을 찾을 수 없습니다.'}, status=status.HTTP_404_NOT_FOUND)
             try:
                 pdf_file = generate_official_letter_pdf(letter)
                 letter.pdf_file = pdf_file
@@ -768,19 +753,21 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             return Response({'error': '회사 ID가 필요합니다.'},
                             status=status.HTTP_400_BAD_REQUEST)
 
+        try:
+            company_pk = int(company_id)
+        except (ValueError, TypeError):
+            return Response({'error': '유효한 회사 ID가 아닙니다.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         user = request.user
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+        if not user.is_superuser:
             accessible_companies = get_company_ids_with_permission(user, 'docs.read')
-            try:
-                company_pk = int(company_id)
-            except (ValueError, TypeError):
-                company_pk = None
-            if not company_pk or company_pk not in accessible_companies:
+            if company_pk not in accessible_companies:
                 return Response({'error': '해당 회사의 공문 번호를 조회할 권한이 없습니다.'},
                                 status=status.HTTP_403_FORBIDDEN)
 
         try:
-            company = Company.objects.get(pk=company_id)
+            company = Company.objects.get(pk=company_pk)
             next_number = LetterSequence.peek_next_document_number(company)
             return Response({'next_document_number': next_number})
         except Company.DoesNotExist:
@@ -793,9 +780,13 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
         """공문을 전자결재(ApprovalDocument)로 상신"""
         from approval.models import ApprovalDocument, DocumentType, ApprovalStep
         from company.models import StaffAssignment
-        from approval.services.route_builder import build_dynamic_approval_route
-        from approval.tasks import notify_approvers_task
-        letter = self.get_object()
+        from approval.services.route_builder import build_dynamic_approval_route, check_drafter_auto_approval
+        from approval.tasks import notify_approvers_task, generate_approval_pdf_task
+        letter = OfficialLetter.objects.select_for_update(of=('self',)).get(pk=self.get_object().pk)
+
+        if not request.user.is_superuser and letter.creator_id != request.user.pk:
+            if letter.company_id not in get_company_ids_with_permission(request.user, 'docs.update'):
+                raise PermissionDenied('해당 공문의 전자결재를 상신할 권한이 없습니다.')
 
         if letter.dispatched_at:
             return Response({'detail': '이미 대외 발송이 완료된 공문은 전자결재를 상신할 수 없습니다.'}, status=status.HTTP_400_BAD_REQUEST)
@@ -822,7 +813,7 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             staff__user=request.user
         ).first()
 
-        # ApprovalDocument 생성
+        # ApprovalDocument payload
         content_payload = {
             'receiver': letter.recipient_name,
             'refer_to': letter.recipient_reference,
@@ -833,6 +824,29 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             'official_letter_id': letter.pk,
             'body': f"[대외 공문 발송 품의]\n\n• 수신처: {letter.recipient_name}\n• 참조: {letter.recipient_reference or '-'}\n• 기안/담당: {letter.drafter_name}{f' ({letter.drafter_position})' if letter.drafter_position else ''}\n• 시행일자: {letter.issue_date}\n\n[공문 본문]\n{letter.content}",
         }
+
+        # 동적 결재선 빌드 및 자동전결 여부 사전 판정 (ApprovalDocument 생성 전 검증)
+        steps = build_dynamic_approval_route(
+            doc_type=doc_type,
+            drafter_user=request.user,
+            drafter_assignment=assignment,
+            content=content_payload,
+            seal=letter.seal,
+        )
+        is_auto, auto_role_label = check_drafter_auto_approval(
+            doc_type=doc_type,
+            drafter_user=request.user,
+            assignment=assignment,
+            content=content_payload,
+            seal=letter.seal,
+        )
+        is_instant_approval = is_auto or (letter.is_solo_approval and request.user.is_superuser)
+
+        if not is_instant_approval and not steps:
+            return Response(
+                {'detail': '지정된 결재선이 없거나 단독 전결 권한이 없습니다.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         # 기존 결재 문서(회수 DRAFT 또는 반려 REJECTED)가 있으면 고아 문서가 생기지 않도록 재사용
         existing_doc = letter.approval_document
@@ -867,24 +881,13 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             doc.content_hash = doc.compute_hash()
             doc.save()
 
-        # 동적 결재선 빌드 및 저장 (공문 인장에 지정된 전결 기준 자동 연동)
-        steps = build_dynamic_approval_route(
-            doc_type=doc_type,
-            drafter_user=request.user,
-            drafter_assignment=assignment,
-            content=content_payload,
-            seal=letter.seal,
-        )
-
-        is_instant_approval = letter.is_solo_approval or not steps
-
         if is_instant_approval:
-            # 승인(전결)권자 직접 기안인 경우: 1개의 승인된 Step 생성 후 즉시 최종 승인 처리
-            role_label = '승인권자 승인'
-            if letter.seal and letter.seal.final_approval_duty:
-                role_label = f'{letter.seal.final_approval_duty.name} 승인'
-            elif assignment and assignment.duty:
-                role_label = f'{assignment.duty.name} 승인'
+            role_label = auto_role_label or '승인권자 승인'
+            if not auto_role_label:
+                if letter.seal and letter.seal.final_approval_duty:
+                    role_label = f'{letter.seal.final_approval_duty.name} 승인'
+                elif assignment and assignment.duty:
+                    role_label = f'{assignment.duty.name} 승인'
 
             step = ApprovalStep.objects.create(
                 document=doc,
@@ -901,10 +904,11 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
             doc.doc_number = doc.generate_doc_number()
             doc.save(update_fields=['status', 'completed_at', 'content_hash', 'doc_number'])
 
-            # 공문 상태 최종 승인 동기화
+            # 공문 상태 최종 승인 동기화 및 기존 PDF 초기화
             letter.approval_document = doc
             letter.approval_status = 'approved'
-            letter.save(update_fields=['approval_document', 'approval_status'])
+            letter.pdf_file = None
+            letter.save(update_fields=['approval_document', 'approval_status', 'pdf_file'])
 
             # 공문서 PDF 자동 생성
             try:
@@ -915,8 +919,9 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
                 logger.warning('공문 PDF 자동 생성 실패 (letter pk=%s): %s', letter.pk, e)
 
             # 전자결재 품의서 PDF 생성 비동기 태스크
-            from approval.tasks import generate_approval_pdf_task
-            generate_approval_pdf_task.delay(doc.pk)
+            transaction.on_commit(
+                lambda doc_id=doc.pk: _dispatch_task_safely(generate_approval_pdf_task, doc_id)
+            )
 
             return Response({
                 'detail': '승인(전결)권자 직접 기안으로 전자결재가 즉시 최종 승인 처리되었습니다.',
@@ -942,10 +947,9 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
         # 1차 결재자 알림 발송
         first_step = doc.steps.filter(step_order=1).first()
         if first_step:
-            try:
-                notify_approvers_task.delay(doc.pk, first_step.pk)
-            except Exception:
-                notify_approvers_task(doc.pk, first_step.pk)
+            transaction.on_commit(
+                lambda doc_id=doc.pk, step_id=first_step.pk: _dispatch_task_safely(notify_approvers_task, doc_id, step_id)
+            )
 
         return Response({
             'detail': '전자결재가 성공적으로 상신되었습니다.',
@@ -956,7 +960,7 @@ class OfficialLetterViewSet(viewsets.ModelViewSet):
 
 def _ensure_letter_company_perm(user, letter, perm_code, denied_msg):
     """공문/수신공문 첨부파일 뷰셋의 회사별 본사 권한 검증"""
-    if user.is_superuser or getattr(user, 'work_manager', False):
+    if user.is_superuser:
         return
     accessible_companies = get_company_ids_with_permission(user, perm_code)
     if letter and letter.company_id not in accessible_companies:
@@ -967,6 +971,7 @@ class OfficialLetterAttachmentViewSet(viewsets.ModelViewSet):
     queryset = OfficialLetterAttachment.objects.select_related('letter', 'letter__company')
     serializer_class = OfficialLetterAttachmentSerializer
     permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly, HqProjectModulePermission)
+    pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('letter',)
 
     @property
@@ -984,15 +989,20 @@ class OfficialLetterAttachmentViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             return queryset
         accessible_companies = get_company_ids_with_permission(user, 'docs.read')
         return queryset.filter(letter__company_id__in=accessible_companies)
 
     def perform_create(self, serializer):
         letter = serializer.validated_data.get('letter')
-        if letter and letter.dispatched_at is not None:
-            raise ValidationError('이미 대외 발송이 완료된 공문에는 첨부파일을 추가할 수 없습니다.')
+        if letter:
+            if letter.dispatched_at is not None:
+                raise ValidationError('이미 대외 발송이 완료된 공문에는 첨부파일을 추가할 수 없습니다.')
+            if letter.approval_status == 'pending':
+                raise ValidationError('전자결재가 진행 중인 공문에는 첨부파일을 추가할 수 없습니다.')
+            if letter.approval_status == 'approved' and not self.request.user.is_superuser:
+                raise PermissionDenied('최종 결재 승인된 공문에는 관리자만 첨부파일을 추가할 수 있습니다.')
         _ensure_letter_company_perm(
             self.request.user, letter, 'docs.create', '소속 회사 이외의 공문에 첨부파일을 추가할 수 없습니다.'
         )
@@ -1000,16 +1010,26 @@ class OfficialLetterAttachmentViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         instance = self.get_object()
-        if instance.letter and instance.letter.dispatched_at is not None:
-            raise ValidationError('이미 대외 발송이 완료된 공문의 첨부파일은 수정할 수 없습니다.')
+        if instance.letter:
+            if instance.letter.dispatched_at is not None:
+                raise ValidationError('이미 대외 발송이 완료된 공문의 첨부파일은 수정할 수 없습니다.')
+            if instance.letter.approval_status == 'pending':
+                raise ValidationError('전자결재가 진행 중인 공문의 첨부파일은 수정할 수 없습니다.')
+            if instance.letter.approval_status == 'approved' and not self.request.user.is_superuser:
+                raise PermissionDenied('최종 결재 승인된 공문의 첨부파일은 관리자만 수정할 수 있습니다.')
         _ensure_letter_company_perm(
             self.request.user, instance.letter, 'docs.update', '소속 회사 이외의 공문 첨부파일을 수정할 수 없습니다.'
         )
         serializer.save()
 
     def perform_destroy(self, instance):
-        if instance.letter and instance.letter.dispatched_at is not None:
-            raise ValidationError('이미 대외 발송이 완료된 공문의 첨부파일은 삭제할 수 없습니다.')
+        if instance.letter:
+            if instance.letter.dispatched_at is not None:
+                raise ValidationError('이미 대외 발송이 완료된 공문의 첨부파일은 삭제할 수 없습니다.')
+            if instance.letter.approval_status == 'pending':
+                raise ValidationError('전자결재가 진행 중인 공문의 첨부파일은 삭제할 수 없습니다.')
+            if instance.letter.approval_status == 'approved' and not self.request.user.is_superuser:
+                raise PermissionDenied('최종 결재 승인된 공문의 첨부파일은 관리자만 삭제할 수 있습니다.')
         _ensure_letter_company_perm(
             self.request.user, instance.letter, 'docs.delete', '소속 회사 이외의 공문 첨부파일을 삭제할 수 없습니다.'
         )
@@ -1026,8 +1046,8 @@ class InboundLetterFilterSet(FilterSet):
     reply_due_date_from = DateFilter(field_name='reply_due_date', lookup_expr='gte', label='회신기한(시작)')
     reply_due_date_to = DateFilter(field_name='reply_due_date', lookup_expr='lte', label='회신기한(종료)')
     status = CharFilter(field_name='status', label='처리 상태')
-    recipient_dept = CharFilter(field_name='recipient_dept', label='배부 부서')
-    recipient_manager = CharFilter(field_name='recipient_manager', label='담당자')
+    recipient_dept = NumberFilter(field_name='recipient_dept', label='배부 부서')
+    recipient_manager = NumberFilter(field_name='recipient_manager', label='담당자')
 
     class Meta:
         model = InboundLetter
@@ -1038,7 +1058,8 @@ class InboundLetterFilterSet(FilterSet):
 
 class InboundLetterViewSet(viewsets.ModelViewSet):
     queryset = InboundLetter.objects.select_related(
-        'company', 'recipient_dept', 'recipient_manager', 'creator', 'updator', 'approval_document'
+        'company', 'recipient_dept', 'recipient_manager',
+        'creator', 'creator__profile', 'updator', 'updator__profile', 'approval_document'
     ).prefetch_related('attachments', 'reply_letters')
     permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly, HqProjectModulePermission)
     pagination_class = PageNumberPaginationOneHundred
@@ -1068,24 +1089,26 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             return queryset
         accessible_companies = get_company_ids_with_permission(user, 'docs.read')
         return queryset.filter(company_id__in=accessible_companies)
 
+    @transaction.atomic
     def perform_create(self, serializer):
         user = self.request.user
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+        if not user.is_superuser:
             accessible_companies = get_company_ids_with_permission(user, 'docs.create')
             company = serializer.validated_data.get('company')
-            if company and company.pk not in accessible_companies:
+            if not company or company.pk not in accessible_companies:
                 raise PermissionDenied('소속 회사 이외의 수신 공문을 등록할 수 없습니다.')
         serializer.save(creator=self.request.user)
 
+    @transaction.atomic
     def perform_update(self, serializer):
         letter = self.get_object()
         validated_data = serializer.validated_data
-        is_manager = self.request.user.is_superuser or getattr(self.request.user, 'work_manager', False)
+        is_manager = self.request.user.is_superuser
         clear_scan = self.request.data.get('clear_scan_file') in ('true', '1', True)
 
         # 배부/처리 상태 등 사후 관리 필드 목록 (수신 공문 원본 내용이 아닌 처리 대장 필드)
@@ -1115,7 +1138,7 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
         if instance.status == 'closed':
             raise ValidationError('이미 종결 처리된 수신 공문은 법적 증빙 문서로 삭제할 수 없습니다.')
 
-        is_manager = self.request.user.is_superuser or getattr(self.request.user, 'work_manager', False)
+        is_manager = self.request.user.is_superuser
         if instance.approval_document:
             app_status = instance.approval_document.status
             if app_status == 'pending':
@@ -1132,19 +1155,21 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
             return Response({'error': '회사 ID가 필요합니다.'},
                             status=status.HTTP_400_BAD_REQUEST)
 
+        try:
+            company_pk = int(company_id)
+        except (ValueError, TypeError):
+            return Response({'error': '유효한 회사 ID가 아닙니다.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
         user = request.user
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+        if not user.is_superuser:
             accessible_companies = get_company_ids_with_permission(user, 'docs.read')
-            try:
-                company_pk = int(company_id)
-            except (ValueError, TypeError):
-                company_pk = None
-            if not company_pk or company_pk not in accessible_companies:
+            if company_pk not in accessible_companies:
                 return Response({'error': '해당 회사의 접수 번호를 조회할 권한이 없습니다.'},
                                 status=status.HTTP_403_FORBIDDEN)
 
         try:
-            company = Company.objects.get(pk=company_id)
+            company = Company.objects.get(pk=company_pk)
             next_number = InboundSequence.peek_next_receipt_number(company)
             return Response({'next_receipt_number': next_number})
         except Company.DoesNotExist:
@@ -1157,12 +1182,16 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
         """수신 공문을 전자결재(ApprovalDocument)로 상신"""
         from approval.models import ApprovalDocument, DocumentType, ApprovalStep, ApprovalAttachment
         from company.models import StaffAssignment
-        from approval.services.route_builder import build_dynamic_approval_route
+        from approval.services.route_builder import build_dynamic_approval_route, check_drafter_auto_approval
         from approval.tasks import notify_approvers_task, generate_approval_pdf_task
-        from approval.services.document_service import archive_to_docs
+        from approval.services.document_service import archive_to_docs, _copy_file_field_as_content
         from work.models import IssueProject
 
-        letter = self.get_object()
+        letter = InboundLetter.objects.select_for_update(of=('self',)).get(pk=self.get_object().pk)
+
+        if not request.user.is_superuser and letter.creator_id != request.user.pk:
+            if letter.company_id not in get_company_ids_with_permission(request.user, 'docs.update'):
+                raise PermissionDenied('해당 수신 공문의 전자결재를 상신할 권한이 없습니다.')
 
         if letter.status == 'closed':
             return Response({'detail': '이미 종결 처리된 수신 공문은 전자결재를 상신할 수 없습니다.'},
@@ -1195,7 +1224,7 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
         # 클라이언트에서 전송한 추가 품의 정보 (선택사항)
         req_data = request.data if isinstance(request.data, dict) else {}
         action_type = req_data.get('action_type', 'REPLY_LETTER')
-        review_opinion = (req_data.get('review_opinion') or '').strip()
+        review_opinion = str(req_data.get('review_opinion') or '').strip()
         reply_planned_date = req_data.get('reply_planned_date', '')
         action_budget = req_data.get('action_budget') or 0
 
@@ -1224,72 +1253,100 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
         if letter.company:
             workspace = IssueProject.objects.filter(company=letter.company, type='1').first() or IssueProject.objects.filter(company=letter.company).first()
 
-        doc = ApprovalDocument(
-            title=f'[수신 공문 보고] {letter.title}',
-            doc_type=doc_type,
-            security_level=doc_type.default_security_level or ApprovalDocument.SECURITY_DEPT,
-            drafter=request.user,
-            drafter_assignment=assignment,
-            workspace=workspace,
-            related_inbound_letter=letter,
-            content=content_payload,
-            status=ApprovalDocument.STATUS_PENDING,
-            current_step=1,
-            submitted_at=timezone.now(),
-        )
-        doc.content_hash = doc.compute_hash()
-        doc.save()
-
-        # 스캔본 및 첨부파일을 결재 문서 첨부파일로 복사
-        if letter.scan_file:
-            ApprovalAttachment.objects.create(
-                document=doc,
-                file=letter.scan_file,
-                file_name=letter.scan_file.name.split('/')[-1],
-                creator=request.user,
-            )
-        for att in letter.attachments.all():
-            if att.file:
-                att_file_name = att.name or (att.file.name.split('/')[-1] if att.file else '')
-                att_file_size = None
-                try:
-                    att_file_size = att.file.size
-                except Exception:
-                    pass
-                ApprovalAttachment.objects.create(
-                    document=doc,
-                    file=att.file,
-                    file_name=att_file_name,
-                    file_size=att_file_size,
-                    creator=request.user,
-                )
-
         steps = build_dynamic_approval_route(
             doc_type=doc_type,
             drafter_user=request.user,
             drafter_assignment=assignment,
             content=content_payload,
         )
+        is_instant_approval, auto_role_label = check_drafter_auto_approval(
+            doc_type=doc_type,
+            drafter_user=request.user,
+            assignment=assignment,
+            content=content_payload,
+        )
 
-        is_ceo = False
-        company = assignment.company if assignment else letter.company
-        if company:
-            from apiV1.views.approval import _get_company_ceos
-            ceo_users = _get_company_ceos(company, set())
-            is_ceo = request.user in ceo_users or any(u.id == request.user.id for u in ceo_users)
-        if not is_ceo and assignment and assignment.duty and (assignment.duty.code == 'CEO' or '대표' in assignment.duty.name):
-            is_ceo = True
+        if not is_instant_approval and not steps:
+            return Response(
+                {'detail': '지정된 결재선이 없습니다. 결재선 설정을 확인해주세요.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
-        effective_final_duty = doc_type.final_approval_duty
-        drafter_duty = assignment.duty if assignment and assignment.duty else None
-        is_final_authority = False
-        if effective_final_duty and drafter_duty and drafter_duty.id == effective_final_duty.id:
-            is_final_authority = True
+        existing_doc = letter.approval_document
+        if existing_doc and existing_doc.status in (
+            ApprovalDocument.STATUS_DRAFT,
+            ApprovalDocument.STATUS_REJECTED,
+        ):
+            existing_doc.steps.all().delete()
+            existing_doc.attachments.all().delete()
+            existing_doc.title = f'[수신 공문 보고] {letter.title}'
+            existing_doc.doc_type = doc_type
+            existing_doc.security_level = doc_type.default_security_level or ApprovalDocument.SECURITY_DEPT
+            existing_doc.drafter = request.user
+            existing_doc.drafter_assignment = assignment
+            existing_doc.workspace = workspace
+            existing_doc.related_inbound_letter = letter
+            existing_doc.content = content_payload
+            existing_doc.status = ApprovalDocument.STATUS_PENDING
+            existing_doc.current_step = 1
+            existing_doc.submitted_at = timezone.now()
+            existing_doc.completed_at = None
+            existing_doc.content_hash = existing_doc.compute_hash()
+            existing_doc.save()
+            doc = existing_doc
+        else:
+            doc = ApprovalDocument(
+                title=f'[수신 공문 보고] {letter.title}',
+                doc_type=doc_type,
+                security_level=doc_type.default_security_level or ApprovalDocument.SECURITY_DEPT,
+                drafter=request.user,
+                drafter_assignment=assignment,
+                workspace=workspace,
+                related_inbound_letter=letter,
+                content=content_payload,
+                status=ApprovalDocument.STATUS_PENDING,
+                current_step=1,
+                submitted_at=timezone.now(),
+            )
+            doc.content_hash = doc.compute_hash()
+            doc.save()
 
-        is_instant_approval = (is_ceo or is_final_authority or not steps)
+        # 스캔본 및 첨부파일을 결재 문서 첨부파일로 안전하게 복사
+        if letter.scan_file:
+            scan_name = letter.scan_file.name.split('/')[-1]
+            copied_scan = _copy_file_field_as_content(letter.scan_file, scan_name)
+            if copied_scan is not None:
+                att_obj = ApprovalAttachment(
+                    document=doc,
+                    file_name=scan_name,
+                    creator=request.user,
+                )
+                att_obj.file.save(copied_scan.name, copied_scan, save=False)
+                att_obj.save()
+        for att in letter.attachments.all():
+            if att.file:
+                att_file_name = att.name or (att.file.name.split('/')[-1] if att.file else '')
+                copied_att = _copy_file_field_as_content(att.file, att_file_name)
+                if copied_att is None:
+                    continue
+                att_file_size = getattr(att, 'file_size', None)
+                if att_file_size is None:
+                    try:
+                        att_file_size = att.file.size
+                    except Exception:
+                        att_file_size = None
+                att_obj = ApprovalAttachment(
+                    document=doc,
+                    file_name=att_file_name,
+                    file_size=att_file_size,
+                    creator=request.user,
+                )
+                att_obj.file.save(copied_att.name, copied_att, save=False)
+                att_obj.save()
 
         if is_instant_approval:
-            role_label = '대표이사 승인' if is_ceo else (f'{drafter_duty.name} 승인' if drafter_duty else '전결권자 승인')
+            drafter_duty = assignment.duty if assignment and assignment.duty else None
+            role_label = auto_role_label or (f'{drafter_duty.name} 승인' if drafter_duty else '전결권자 승인')
             step = ApprovalStep.objects.create(
                 document=doc,
                 step_order=1,
@@ -1310,7 +1367,9 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
             letter.save(update_fields=['approval_document', 'status'])
 
             archive_to_docs(doc)
-            generate_approval_pdf_task.delay(doc.pk)
+            transaction.on_commit(
+                lambda doc_id=doc.pk: _dispatch_task_safely(generate_approval_pdf_task, doc_id)
+            )
 
             return Response({
                 'detail': '승인(전결)권자 직접 기안으로 전자결재가 즉시 최종 승인 처리되었습니다.',
@@ -1334,10 +1393,9 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
 
         first_step = doc.steps.filter(step_order=1).first()
         if first_step:
-            try:
-                notify_approvers_task.delay(doc.pk, first_step.pk)
-            except Exception:
-                notify_approvers_task(doc.pk, first_step.pk)
+            transaction.on_commit(
+                lambda doc_id=doc.pk, step_id=first_step.pk: _dispatch_task_safely(notify_approvers_task, doc_id, step_id)
+            )
 
         return Response({
             'detail': '수신 공문 처리 보고가 전자결재로 성공적으로 상신되었습니다.',
@@ -1347,9 +1405,10 @@ class InboundLetterViewSet(viewsets.ModelViewSet):
 
 
 class InboundLetterAttachmentViewSet(viewsets.ModelViewSet):
-    queryset = InboundLetterAttachment.objects.select_related('letter', 'letter__company')
+    queryset = InboundLetterAttachment.objects.select_related('letter', 'letter__company', 'letter__approval_document')
     serializer_class = InboundLetterAttachmentSerializer
     permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly, HqProjectModulePermission)
+    pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('letter',)
 
     @property
@@ -1367,15 +1426,26 @@ class InboundLetterAttachmentViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             return queryset
         accessible_companies = get_company_ids_with_permission(user, 'docs.read')
         return queryset.filter(letter__company_id__in=accessible_companies)
 
+    def _validate_attachment_mutable(self, letter, action_label):
+        if not letter:
+            return
+        if letter.status == 'closed':
+            raise ValidationError(f'종결 처리된 수신 공문의 첨부파일은 {action_label}할 수 없습니다.')
+        if letter.approval_document:
+            app_status = letter.approval_document.status
+            if app_status == 'pending':
+                raise ValidationError(f'전자결재가 진행 중인 수신 공문의 첨부파일은 {action_label}할 수 없습니다.')
+            if app_status == 'approved' and not self.request.user.is_superuser:
+                raise PermissionDenied(f'최종 결재 승인된 수신 공문의 첨부파일은 관리자만 {action_label}할 수 있습니다.')
+
     def perform_create(self, serializer):
         letter = serializer.validated_data.get('letter')
-        if letter and letter.status == 'closed':
-            raise ValidationError('종결 처리된 수신 공문에는 첨부파일을 추가할 수 없습니다.')
+        self._validate_attachment_mutable(letter, '추가')
         _ensure_letter_company_perm(
             self.request.user, letter, 'docs.create', '소속 회사 이외의 수신 공문에 첨부파일을 추가할 수 없습니다.'
         )
@@ -1383,16 +1453,14 @@ class InboundLetterAttachmentViewSet(viewsets.ModelViewSet):
 
     def perform_update(self, serializer):
         instance = self.get_object()
-        if instance.letter and instance.letter.status == 'closed':
-            raise ValidationError('종결 처리된 수신 공문의 첨부파일은 수정할 수 없습니다.')
+        self._validate_attachment_mutable(instance.letter, '수정')
         _ensure_letter_company_perm(
             self.request.user, instance.letter, 'docs.update', '소속 회사 이외의 수신 공문 첨부파일을 수정할 수 없습니다.'
         )
         serializer.save()
 
     def perform_destroy(self, instance):
-        if instance.letter and instance.letter.status == 'closed':
-            raise ValidationError('종결 처리된 수신 공문의 첨부파일은 삭제할 수 없습니다.')
+        self._validate_attachment_mutable(instance.letter, '삭제')
         _ensure_letter_company_perm(
             self.request.user, instance.letter, 'docs.delete', '소속 회사 이외의 수신 공문 첨부파일을 삭제할 수 없습니다.'
         )

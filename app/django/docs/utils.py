@@ -1,13 +1,164 @@
 """
-공문 PDF 생성 유틸리티
+공문 PDF 생성 및 파일 검증 유틸리티
 """
+import base64
+import html
 import io
+import mimetypes
+import os
+import re
+from html.parser import HTMLParser
 
+from django.conf import settings
 from django.core.files.base import ContentFile
+from django.core.files.uploadedfile import UploadedFile
+from django.db.models import prefetch_related_objects
 from django.template.loader import render_to_string
+from django.utils import timezone
+from rest_framework.exceptions import ValidationError
 from weasyprint import HTML
 
+from _pdf.mixins import PdfExportMixin
 from company.models import Logo
+
+MAX_DOCS_UPLOAD_SIZE = 50 * 1024 * 1024  # 50MB
+BLOCKED_DOCS_EXTENSIONS = frozenset({
+    '.html', '.htm', '.svg', '.xhtml', '.js', '.mjs',
+    '.exe', '.sh', '.bat', '.cmd', '.ps1', '.php', '.jsp', '.asp', '.aspx',
+})
+SCAN_ALLOWED_EXTENSIONS = frozenset({'.pdf', '.jpg', '.jpeg', '.png', '.gif', '.webp', '.tif', '.tiff'})
+IMAGE_ALLOWED_EXTENSIONS = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tif', '.tiff'})
+
+
+def validate_docs_uploaded_file(uploaded_file, pdf_only: bool = False, allowed_extensions=None):
+    """문서/공문 업로드 파일 크기·확장자·시그니처(PDF) 검증"""
+    if not uploaded_file:
+        return uploaded_file
+    if not isinstance(uploaded_file, UploadedFile):
+        raise ValidationError('실제 업로드 파일 객체만 전송할 수 있습니다.')
+    if getattr(uploaded_file, 'size', 0) > MAX_DOCS_UPLOAD_SIZE:
+        raise ValidationError('파일 크기는 50MB를 초과할 수 없습니다.')
+
+    ext = os.path.splitext(getattr(uploaded_file, 'name', '') or '')[1].lower()
+    if ext in BLOCKED_DOCS_EXTENSIONS:
+        raise ValidationError(f'보안상 허용되지 않는 파일 확장자({ext})입니다.')
+    if pdf_only and ext != '.pdf':
+        raise ValidationError('PDF 파일(.pdf)만 업로드할 수 있습니다.')
+    if allowed_extensions is not None and ext not in allowed_extensions:
+        raise ValidationError(f'허용되지 않는 파일 형식({ext})입니다.')
+
+    if ext == '.pdf':
+        pos = None
+        try:
+            pos = uploaded_file.tell()
+            uploaded_file.seek(0)
+            header = uploaded_file.read(16)
+        finally:
+            try:
+                uploaded_file.seek(pos if pos is not None else 0)
+            except Exception:
+                pass
+        if not header.lstrip().startswith(b'%PDF-'):
+            raise ValidationError('유효한 PDF 파일 시그니처(%PDF-)가 아닙니다.')
+
+    return uploaded_file
+
+
+class _OfficialLetterHtmlSanitizer(HTMLParser):
+    """공문 본문 HTML에서 위험 태그(link/style/img/script 등)와 속성을 제거하는 화이트리스트 기반 Sanitizer"""
+
+    ALLOWED_TAGS = frozenset({
+        'p', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'del',
+        'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot',
+        'tr', 'th', 'td', 'blockquote', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+        'hr', 'span', 'code', 'pre',
+    })
+    VOID_TAGS = frozenset({'br', 'hr'})
+    DROP_CONTENT_TAGS = frozenset({'script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'form'})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self._chunks = []
+        self._drop_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        tag_l = tag.lower()
+        if tag_l in self.DROP_CONTENT_TAGS:
+            self._drop_depth += 1
+            return
+        if self._drop_depth > 0 or tag_l not in self.ALLOWED_TAGS:
+            return
+        attr_str = ''
+        if tag_l == 'p':
+            for k, v in attrs:
+                if k.lower() == 'class' and v == 'empty-line':
+                    attr_str = ' class="empty-line"'
+                    break
+        elif tag_l in ('td', 'th'):
+            safe_parts = []
+            for k, v in attrs:
+                kl = k.lower()
+                if kl in ('colspan', 'rowspan') and v and str(v).isdigit():
+                    safe_parts.append(f' {kl}="{v}"')
+            attr_str = ''.join(safe_parts)
+        self._chunks.append(f'<{tag_l}{attr_str}>')
+
+    def handle_startendtag(self, tag, attrs):
+        tag_l = tag.lower()
+        if self._drop_depth > 0 or tag_l not in self.ALLOWED_TAGS:
+            return
+        if tag_l in self.VOID_TAGS:
+            self._chunks.append(f'<{tag_l}>')
+        else:
+            self.handle_starttag(tag, attrs)
+            self._chunks.append(f'</{tag_l}>')
+
+    def handle_endtag(self, tag):
+        tag_l = tag.lower()
+        if tag_l in self.DROP_CONTENT_TAGS:
+            if self._drop_depth > 0:
+                self._drop_depth -= 1
+            return
+        if self._drop_depth > 0 or tag_l not in self.ALLOWED_TAGS or tag_l in self.VOID_TAGS:
+            return
+        self._chunks.append(f'</{tag_l}>')
+
+    def handle_data(self, data):
+        if self._drop_depth == 0:
+            self._chunks.append(html.escape(data, quote=False))
+
+    def handle_entityref(self, name):
+        if self._drop_depth == 0:
+            self._chunks.append(f'&{name};')
+
+    def handle_charref(self, name):
+        if self._drop_depth == 0:
+            self._chunks.append(f'&#{name};')
+
+    def get_sanitized(self) -> str:
+        return ''.join(self._chunks)
+
+
+def _sanitize_letter_html(raw_html: str) -> str:
+    parser = _OfficialLetterHtmlSanitizer()
+    parser.feed(raw_html or '')
+    parser.close()
+    return parser.get_sanitized()
+
+
+def _field_to_data_uri(file_field) -> str | None:
+    if not file_field or not getattr(file_field, 'name', None):
+        return None
+    try:
+        with file_field.open('rb') as f:
+            data = f.read()
+        mime_type = mimetypes.guess_type(file_field.name)[0] or 'image/png'
+        if not mime_type.startswith('image/') or mime_type == 'image/svg+xml':
+            return None
+        b64 = base64.b64encode(data).decode('ascii')
+        return f'data:{mime_type};base64,{b64}'
+    except Exception:
+        return None
 
 
 def _strip_drafter_titles(name):
@@ -40,7 +191,7 @@ def get_letter_approval_line(letter):
         # 전자결재 연동이 없는 수동 발송의 경우
         # 발송 완료일시가 있으면 발송일(시행), 없으면 발신 요청일(승인)
         if letter.dispatched_at:
-            final_date = letter.dispatched_at.strftime('%Y. %m. %d.')
+            final_date = timezone.localtime(letter.dispatched_at).strftime('%Y. %m. %d.')
             date_label = '시행'
         elif letter.issue_date:
             final_date = letter.issue_date.strftime('%Y. %m. %d.')
@@ -97,7 +248,12 @@ def get_letter_approval_line(letter):
         if not staff and user:
             # 혹시 역참조나 캐싱 문제 방지를 위해 Staff 모델 직접 조회
             from company.models import Staff
-            staff = Staff.objects.filter(user=user).first()
+            staff = (
+                Staff.objects.select_related('executive__rank', 'position')
+                .prefetch_related('assignments__duty')
+                .filter(user=user)
+                .first()
+            )
 
         name = staff.name if staff else ''
         if not name and user:
@@ -108,15 +264,16 @@ def get_letter_approval_line(letter):
         duty_obj = None
         if assignment and assignment.duty:
             duty_obj = assignment.duty
-        elif staff and hasattr(staff, 'duty') and staff.duty:
-            duty_obj = staff.duty
+        elif staff:
+            duty_obj = getattr(staff, 'duty', None)
 
         if duty_obj and duty_obj.name:
             return duty_obj.name, name
 
         # 2. 직책이 없으나 임원인 경우 임원 직위(ExecutiveRank) 확인 (사장, 전무, 상무 등)
-        if staff and hasattr(staff, 'executive') and staff.executive and staff.executive.rank:
-            rank_name = staff.executive.rank.name
+        staff_exec = getattr(staff, 'executive', None) if staff else None
+        if staff_exec and staff_exec.rank:
+            rank_name = staff_exec.rank.name
             return rank_name, name
 
         # 3. 직책이 없는 일반 팀원인 경우
@@ -131,14 +288,32 @@ def get_letter_approval_line(letter):
     drafter_staff = getattr(drafter, 'staff', None) if drafter else None
     if not drafter_staff and drafter:
         from company.models import Staff
-        drafter_staff = Staff.objects.filter(user=drafter).first()
+        drafter_staff = (
+            Staff.objects.select_related('executive__rank', 'position')
+            .prefetch_related('assignments__duty')
+            .filter(user=drafter)
+            .first()
+        )
 
     drafter_name = drafter_staff.name if drafter_staff else (
         getattr(getattr(drafter, 'profile', None), 'name', '') or (drafter.username if drafter else '')
     )
 
     # 2. 결재 단계 순회
-    steps = approval_doc.steps.all().order_by('step_order').prefetch_related('approvers', 'actions__approver')
+    steps = list(
+        approval_doc.steps.all()
+        .order_by('step_order')
+        .prefetch_related(
+            'approvers__profile',
+            'approvers__staff__executive__rank',
+            'approvers__staff__position',
+            'approvers__staff__assignments__duty',
+            'actions__approver__profile',
+            'actions__approver__staff__executive__rank',
+            'actions__approver__staff__position',
+            'actions__approver__staff__assignments__duty',
+        )
+    )
     total_steps = len(steps)
 
     middle_steps = []
@@ -154,7 +329,7 @@ def get_letter_approval_line(letter):
                 approved_action = action
                 break
 
-        approver_obj = approved_action.approver if approved_action else step.approvers.first()
+        approver_obj = approved_action.approver if approved_action else next(iter(step.approvers.all()), None)
         duty_title, person_name = _get_staff_duty_or_name(approver_obj, is_final=is_final)
 
         if is_final:
@@ -165,7 +340,7 @@ def get_letter_approval_line(letter):
                 'name': person_name,
             }
             if approved_action and approved_action.acted_at:
-                final_date = approved_action.acted_at.strftime('%Y. %m. %d.')
+                final_date = timezone.localtime(approved_action.acted_at).strftime('%Y. %m. %d.')
         else:
             # 중간 단계: 직책이 있으면 직책 표기, 팀원이면 이름만
             middle_steps.append({
@@ -182,7 +357,7 @@ def get_letter_approval_line(letter):
 
     if not final_date:
         if approval_doc.completed_at:
-            final_date = approval_doc.completed_at.strftime('%Y. %m. %d.')
+            final_date = timezone.localtime(approval_doc.completed_at).strftime('%Y. %m. %d.')
         elif letter.issue_date:
             final_date = letter.issue_date.strftime('%Y. %m. %d.')
 
@@ -223,27 +398,27 @@ def generate_official_letter_pdf(letter):
     Returns:
         ContentFile: 생성된 PDF 파일
     """
-    # 회사 로고 URL 가져오기
+    # 회사 로고 Data URI / URL 가져오기
     logo_url = None
     try:
         logo = Logo.objects.get(company=letter.company)
         if logo.generic_logo:
-            logo_url = logo.generic_logo.url
+            logo_url = _field_to_data_uri(logo.generic_logo) or logo.generic_logo.url
     except Logo.DoesNotExist:
         pass
 
-    # 날인 인감 이미지 URL 가져오기
+    # 날인 인감 이미지 Data URI / URL 가져오기
     seal_url = None
     if letter.seal and letter.seal.seal_image:
         try:
-            seal_url = letter.seal.seal_image.url
+            seal_url = _field_to_data_uri(letter.seal.seal_image) or letter.seal.seal_image.url
         except Exception:
             pass
 
     co_seal_url = None
     if letter.co_seal and letter.co_seal.seal_image:
         try:
-            co_seal_url = letter.co_seal.seal_image.url
+            co_seal_url = _field_to_data_uri(letter.co_seal.seal_image) or letter.co_seal.seal_image.url
         except Exception:
             pass
 
@@ -261,26 +436,30 @@ def generate_official_letter_pdf(letter):
         'email': (drafter_staff.email if drafter_staff and drafter_staff.email else getattr(company, 'email', '')) or '',
     }
 
-    # 공문 본문 마크다운 -> HTML 변환 (표, 줄바꿈 유지)
+    # 공문 본문 마크다운 -> 안전 HTML 변환 (HTML 태그 이스케이프 및 화이트리스트 정제)
     import markdown2
-    import re
     letter_content_html = ''
     if letter.content:
         normalized_content = letter.content.replace('\r\n', '\n')
         # 1) 행 시작의 숫자+마침표('1. ', '2. ')가 마크다운 <ol> 리스트로 자동 변환되어 숫자와 텍스트가 분리되는 현상 방지
         list_escaped = re.sub(r'(?m)^(\s*\d+)\.\s+', r'\1\\. ', normalized_content)
-        # 2) 3개 이상 연속된 엔터(빈 줄 1개 이상)가 있을 때, 마크다운 파서가 이를 1개 문단 분리로 축약하지 않도록 빈 문단 보존
+        # 2) 3개 이상 연속된 엔터(빈 줄 1개 이상)가 있을 때, 마크다운 파서가 이를 1개 문단 분리로 축약하지 않도록 센티넬 토큰 삽입
+        empty_line_token = 'DOCSEMPTYLINESENTINEL9f8e7d'
         preprocessed_content = re.sub(
             r'\n{3,}',
-            lambda m: '\n\n' + ('<p class="empty-line">&nbsp;</p>\n\n' * (len(m.group(0)) - 2)),
+            lambda m: '\n\n' + ((f'{empty_line_token}\n\n') * (len(m.group(0)) - 2)),
             list_escaped
         )
         raw_html = markdown2.markdown(
             preprocessed_content,
-            extras=['tables', 'break-on-newline', 'crlf']
+            extras=['tables', 'break-on-newline', 'crlf'],
+            safe_mode='escape',
         )
+        raw_html = raw_html.replace(f'<p>{empty_line_token}</p>', '<p class="empty-line">&nbsp;</p>')
+        raw_html = raw_html.replace(empty_line_token, '<p class="empty-line">&nbsp;</p>')
+        sanitized_html = _sanitize_letter_html(raw_html)
         # HTML 태그 외부의 2개 이상 연속 스페이스('  +')를 &nbsp;로 변환하여 PDF 렌더링 시 다중 띄어쓰기 보존
-        parts = re.split(r'(<[^>]+>)', raw_html)
+        parts = re.split(r'(<[^>]+>)', sanitized_html)
         for i in range(len(parts)):
             if not parts[i].startswith('<'):
                 lines = parts[i].split('\n')
@@ -322,9 +501,13 @@ def generate_official_letter_pdf(letter):
     if not rep_single_name:
         rep_single_name = default_rep_name
 
+    prefetch_related_objects([letter], 'attachments')
+    attachments_list = list(letter.attachments.all())
+
     # 템플릿 컨텍스트 준비
     context = {
         'letter': letter,
+        'attachments_list': attachments_list,
         'letter_content_html': letter_content_html,
         'company': company,
         'logo_url': logo_url,
@@ -339,8 +522,9 @@ def generate_official_letter_pdf(letter):
     }
 
     # 1차 렌더링: 최종 페이지의 document-bottom 위치 측정하여 바닥 밀착용 spacer 계산
+    base_dir = str(settings.BASE_DIR)
     html_string = render_to_string('pdf/official_letter.html', context)
-    doc = HTML(string=html_string, base_url='/').render()
+    doc = HTML(string=html_string, base_url=base_dir, url_fetcher=PdfExportMixin.safe_url_fetcher).render()
 
     def _find_bottom_box(box):
         elem = getattr(box, 'element', None)
@@ -363,7 +547,9 @@ def generate_official_letter_pdf(letter):
             if needed_spacer > 0:
                 context['bottom_spacer_height'] = needed_spacer
                 html_string = render_to_string('pdf/official_letter.html', context)
-                doc = HTML(string=html_string, base_url='/').render()
+                doc = HTML(
+                    string=html_string, base_url=base_dir, url_fetcher=PdfExportMixin.safe_url_fetcher
+                ).render()
 
     # 최종 PDF 파일 버퍼에 작성
     pdf_buffer = io.BytesIO()

@@ -357,7 +357,16 @@
   <div class="content-wrapper">
     <div class="content-section">{% if letter_content_html %}{{ letter_content_html|safe }}{% else %}{{ letter.content|linebreaks }}{% endif %}</div>
 
-    {% if letter.attachments.exists %}
+    {% if attachments_list %}
+      <div class="attachment-section">
+        <div class="attachment-title">붙임</div>
+        <div class="attachment-list">
+          {% for att in attachments_list %}
+            <div>{{ forloop.counter }}. {{ att.name|default:att.file.name }}{% if att.quantity %} {{ att.quantity }}{% else %} 1부{% endif %}.</div>
+          {% endfor %}
+        </div>
+      </div>
+    {% elif attachments_list is None and letter.attachments.exists %}
       <div class="attachment-section">
         <div class="attachment-title">붙임</div>
         <div class="attachment-list">

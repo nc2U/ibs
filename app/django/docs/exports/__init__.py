@@ -1,7 +1,7 @@
 """
-Project Exports Module
+Docs Exports Module
 
-프로젝트 관련 내보내기 기능 모듈
+문서/소송 관련 내보내기 기능 모듈
 """
 
 from .excel import (

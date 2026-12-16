@@ -76,6 +76,15 @@ def _get_user_company_ids(user) -> set[int]:
     return company_ids
 
 
+def _get_explicit_drafter_company_id(document: ApprovalDocument):
+    assignment = getattr(document, 'drafter_assignment', None)
+    if assignment and getattr(assignment, 'company_id', None):
+        return assignment.company_id
+    drafter = getattr(document, 'drafter', None)
+    staff = getattr(drafter, 'staff', None) if drafter else None
+    return getattr(staff, 'company_id', None) if staff else None
+
+
 def _get_authorized_official_letter(document: ApprovalDocument, official_letter_id: int | None):
     """결재 문서와 동일 회사이고 타 문서에 미연결된 공문만 반환 (IDOR 차단)"""
     if not official_letter_id:
@@ -86,9 +95,11 @@ def _get_authorized_official_letter(document: ApprovalDocument, official_letter_
     ).filter(pk=official_letter_id).first()
     if not letter:
         return None
-    doc_company = document.company
-    if doc_company and letter.company_id != doc_company.pk:
-        return None
+    is_super = bool(getattr(getattr(document, 'drafter', None), 'is_superuser', False))
+    if not is_super:
+        drafter_company_id = _get_explicit_drafter_company_id(document)
+        if not drafter_company_id or letter.company_id != drafter_company_id:
+            return None
     if letter.approval_document_id and letter.approval_document_id != document.pk:
         return None
     return letter
@@ -100,10 +111,11 @@ def _is_authorized_inbound_letter(document: ApprovalDocument, inbound, user=None
         return False
     if inbound.approval_document_id and inbound.approval_document_id != document.pk:
         return False
-    if user and user.is_superuser:
+    is_super = bool((user and user.is_superuser) or getattr(getattr(document, 'drafter', None), 'is_superuser', False))
+    if is_super:
         return True
-    doc_company = document.company
-    if doc_company and inbound.company_id != doc_company.pk:
+    drafter_company_id = _get_explicit_drafter_company_id(document)
+    if not drafter_company_id or inbound.company_id != drafter_company_id:
         return False
     return True
 
@@ -429,6 +441,7 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
     def perform_update(self, serializer):
+        old_inbound = getattr(serializer.instance, 'related_inbound_letter', None) if serializer.instance else None
         doc = serializer.save()
         user = self.request.user
         inbound = doc.related_inbound_letter
@@ -440,6 +453,9 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
                 inbound = candidate_inbound
                 doc.related_inbound_letter = inbound
                 doc.save(update_fields=['related_inbound_letter'])
+        if old_inbound and old_inbound != inbound and old_inbound.approval_document_id == doc.pk:
+            old_inbound.approval_document = None
+            old_inbound.save(update_fields=['approval_document'])
         if inbound and _is_authorized_inbound_letter(doc, inbound, user=user) and inbound.approval_document != doc:
             inbound.approval_document = doc
             inbound.save(update_fields=['approval_document'])
@@ -567,8 +583,8 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
                 document.doc_type, request.user, assignment, document.content, seal=seal
             )
 
-            if is_auto or is_letter_solo:
-                # 단독/각자 대표이사 또는 승인(전결)권자 직접 기안인 경우 → 승인된 Step + Action 생성 후 즉시 최종 승인 처리
+            if is_auto or (is_letter_solo and request.user.is_superuser):
+                # 단독/각자 대표이사 또는 전결권자 직접 기안인 경우 → 승인된 Step + Action 생성 후 즉시 최종 승인 처리
                 document.steps.all().delete()
                 drafter_duty = assignment.duty if assignment and assignment.duty else None
                 role_label = auto_role_label or (
@@ -607,12 +623,14 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
                     inbound.status = 'closed' if action_type == 'RECEIPT_ONLY' else 'in_progress'
                     inbound.save(update_fields=['approval_document', 'status'])
 
-                # 연동 공문 동기화 및 PDF 생성
+                # 연동 공문 동기화 및 PDF 재생성 (기존 초안 PDF 제거)
                 if official_letter:
                     from docs.utils import generate_official_letter_pdf
                     official_letter.approval_document = document
                     official_letter.approval_status = 'approved'
-                    official_letter.save(update_fields=['approval_document', 'approval_status'])
+                    if official_letter.pdf_file:
+                        official_letter.pdf_file = None
+                    official_letter.save(update_fields=['approval_document', 'approval_status', 'pdf_file'])
                     try:
                         pdf_file = generate_official_letter_pdf(official_letter)
                         official_letter.pdf_file = pdf_file
@@ -632,6 +650,12 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
 
         # 서비스 레이어로 위임: 결재선 생성 + content_hash + 상태 전이 원자적 처리
         submit_document(document, route_steps)
+
+        # 연동 발송공문 동기화 (다단계 결재 중 편집/삭제 차단)
+        if official_letter:
+            official_letter.approval_document = document
+            official_letter.approval_status = 'pending'
+            official_letter.save(update_fields=['approval_document', 'approval_status'])
 
         # 연동 수신공문 동기화
         if document.related_inbound_letter and _is_authorized_inbound_letter(document, document.related_inbound_letter, user=request.user):
@@ -803,8 +827,11 @@ class ApprovalDocumentViewSet(viewsets.ModelViewSet):
         official_letter = _get_authorized_official_letter(document, official_letter_id)
         if official_letter:
             from docs.utils import generate_official_letter_pdf
+            official_letter.approval_document = document
             official_letter.approval_status = 'approved'
-            official_letter.save(update_fields=['approval_status'])
+            if official_letter.pdf_file:
+                official_letter.pdf_file = None
+            official_letter.save(update_fields=['approval_document', 'approval_status', 'pdf_file'])
             try:
                 pdf_file = generate_official_letter_pdf(official_letter)
                 official_letter.pdf_file = pdf_file

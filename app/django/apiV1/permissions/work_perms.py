@@ -179,7 +179,7 @@ class ProjectPermission(permissions.BasePermission):
         if not request.user or not request.user.is_authenticated:
             return False
 
-        # 잠금보관('9') 프로젝트 선제 차단 (슈퍼유저/관리자라도 프로젝트 자체 수정/조회 외에는 차단)
+        # 잠금보관('9') 및 닫힘('2') 프로젝트 선제 차단 (슈퍼유저/관리자라도 제한)
         project_slug = self.get_project_slug(view, request.data, request.query_params)
         if project_slug:
             project = self.find_project(project_slug, request)
@@ -190,6 +190,10 @@ class ProjectPermission(permissions.BasePermission):
                 ]
                 is_admin = request.user.is_superuser or getattr(request.user, 'work_manager', False)
                 if not (is_project_view and is_allowed_action and is_admin):
+                    return False
+            if project and project.status == '2' and request.method not in permissions.SAFE_METHODS:
+                is_project_view = 'project' in view.__class__.__name__.lower()
+                if not is_project_view:
                     return False
 
         # 슈퍼유저/관리자 예외 처리
@@ -707,13 +711,64 @@ class NewsPermission(ProjectPermission):
 
 
 class DocumentPermission(ProjectPermission):
+    def has_permission(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return False
+
+        action = getattr(view, 'action', None)
+        is_admin = request.user.is_superuser or getattr(request.user, 'work_manager', False)
+
+        # 모델별 권위 있는 대상 식별자(issue_project vs docs)로 미끼 'project' 키 스푸핑 차단
+        model = None
+        qs = getattr(view, 'queryset', None)
+        if qs is not None and hasattr(qs, 'model'):
+            model = qs.model
+
+        from docs.models import Document, Link, File, Image, LawsuitCase
+        if action == 'create' and getattr(view, 'basename', None) == 'docs-trash-can':
+            return True
+        if action == 'create' and model in (Document, LawsuitCase):
+            target = request.data.get('issue_project') if isinstance(request.data, dict) else None
+            if not target:
+                return False
+            project = self.find_project(target, request)
+            if not project or project.status in ('2', '9'):
+                return False
+            if is_admin:
+                return True
+            required_perm = getattr(view, 'required_permission', 'docs.create')
+            user_perms = project.get_user_permissions(request.user)
+            return required_perm in user_perms if required_perm else False
+
+        if action == 'create' and model in (Link, File, Image):
+            raw_docs = request.data.get('docs') if isinstance(request.data, dict) else None
+            try:
+                docs_id = int(raw_docs)
+            except (TypeError, ValueError):
+                return False
+            doc = Document.all_objects.select_related('issue_project').filter(pk=docs_id).first()
+            if not doc or doc.deleted is not None or not doc.issue_project or doc.issue_project.status in ('2', '9'):
+                return False
+            if not doc.is_visible_to(request.user):
+                return False
+            if is_admin:
+                return True
+            user_perms = doc.issue_project.get_user_permissions(request.user)
+            if 'docs.create' not in user_perms:
+                return False
+            is_doc_owner = doc.creator_id == request.user.pk
+            return ('docs.update' in user_perms) or (is_doc_owner and ('docs.own_update' in user_perms or 'docs.create' in user_perms))
+
+        return super().has_permission(request, view)
+
     def has_object_permission(self, request, view, obj):
         # 1. 대상 문서 객체 추출 (Document 본인이거나 첨부파일의 상위 docs)
         doc = obj if hasattr(obj, 'is_visible_to') else getattr(obj, 'docs', None)
 
         # 2. 문서 레벨 보안 검증 (4단계 등급, allowed_users, is_blind 등)
         if doc and hasattr(doc, 'is_visible_to'):
-            if not doc.is_visible_to(request.user):
+            include_deleted = getattr(view, 'basename', None) == 'docs-trash-can'
+            if not doc.is_visible_to(request.user, include_deleted=include_deleted):
                 return False
 
         # 3. 기본 프로젝트 레벨 권한 검증 (공개 여부, 멤버십, required_permission)

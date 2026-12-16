@@ -7,11 +7,15 @@ from django.db import transaction
 from rest_framework import serializers
 
 from _utils.file_service import FileService
+from apiV1.permissions._utils import get_issue_project_ids_with_permission
 from apiV1.serializers.accounts import SimpleUserSerializer
 from apiV1.serializers.work import SimpleIssueProjectSerializer
 from docs.models import (Category, LawsuitCase, Document, Link, File, Image,
                          OfficialLetter, OfficialLetterAttachment,
                          InboundLetter, InboundLetterAttachment)
+from docs.utils import (validate_docs_uploaded_file, SCAN_ALLOWED_EXTENSIONS,
+                        IMAGE_ALLOWED_EXTENSIONS)
+from work.models import IssueProject
 
 User = get_user_model()
 
@@ -21,6 +25,15 @@ class CategorySerializer(serializers.ModelSerializer):
     class Meta:
         model = Category
         fields = ('pk', 'doc_type', 'color', 'name', 'parent', 'order', 'active', 'default')
+
+    def validate(self, attrs):
+        parent = attrs.get('parent', self.instance.parent if self.instance else None)
+        doc_type = attrs.get('doc_type', self.instance.doc_type if self.instance else None)
+        if self.instance and parent and parent.pk == self.instance.pk:
+            raise serializers.ValidationError({'parent': '자기 자신을 상위 카테고리로 지정할 수 없습니다.'})
+        if parent and doc_type and parent.doc_type != doc_type:
+            raise serializers.ValidationError({'parent': '상위 카테고리의 문서 유형(doc_type)이 일치하지 않습니다.'})
+        return attrs
 
 
 class FilesInLawSuitCaseSerializer(serializers.ModelSerializer):
@@ -52,15 +65,44 @@ class LawSuitCaseSerializer(serializers.ModelSerializer):
                   'case_end_date', 'summary', 'creator', 'updator', 'links', 'files', 'created', 'prev_pk', 'next_pk')
         read_only_fields = ('__str__',)
 
+    def validate(self, attrs):
+        issue_project = attrs.get('issue_project', self.instance.issue_project if self.instance else None)
+        related_case = attrs.get('related_case', self.instance.related_case if self.instance else None)
+        case_start_date = attrs.get('case_start_date', self.instance.case_start_date if self.instance else None)
+        case_end_date = attrs.get('case_end_date', self.instance.case_end_date if self.instance else None)
+
+        if self.instance and related_case and related_case.pk == self.instance.pk:
+            raise serializers.ValidationError({'related_case': '자기 자신을 관련 사건으로 지정할 수 없습니다.'})
+        if related_case and issue_project and related_case.issue_project_id != issue_project.pk:
+            raise serializers.ValidationError({'related_case': '동일 프로젝트의 사건만 관련 사건으로 연결할 수 있습니다.'})
+        if case_start_date and case_end_date and case_end_date < case_start_date:
+            raise serializers.ValidationError({'case_end_date': '종료일은 시작일보다 빠를 수 없습니다.'})
+
+        request = self.context.get('request')
+        if issue_project:
+            is_changing_project = not self.instance or ('issue_project' in attrs and attrs['issue_project'].pk != self.instance.issue_project_id)
+            if is_changing_project:
+                if issue_project.status != '1':
+                    raise serializers.ValidationError({'issue_project': '닫힘 또는 잠금 상태의 프로젝트에는 소송 사건을 등록/이동할 수 없습니다.'})
+                user = getattr(request, 'user', None)
+                if user and user.is_authenticated and not user.is_superuser:
+                    req_perm = 'docs.update' if self.instance else 'docs.create'
+                    if issue_project.pk not in get_issue_project_ids_with_permission(user, req_perm):
+                        raise serializers.ValidationError({'issue_project': '해당 프로젝트에 대한 소송 관리 권한이 없습니다.'})
+        return attrs
+
     @staticmethod
     def get_proj_sort(obj):
         return obj.issue_project.type if obj.issue_project else None
 
-    @staticmethod
-    def get_links(obj):
-        """뷰셋의 prefetch_related 캐시를 재사용 (중복 쿼리 방지)"""
+    def get_links(self, obj):
+        """뷰셋의 prefetch_related 캐시를 재사용 (중복 쿼리 및 비공개/삭제 문서 노출 방지)"""
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
         links = []
-        for doc in obj.document_set.all().order_by('id'):
+        for doc in sorted(obj.document_set.all(), key=lambda d: d.id):
+            if doc.deleted is not None or not doc.is_visible_to(user):
+                continue
             category_data = {
                 'color': doc.category.color if doc.category else '',
                 'name': doc.category.name if doc.category else ''
@@ -73,11 +115,14 @@ class LawSuitCaseSerializer(serializers.ModelSerializer):
                     'link': link.link})
         return links
 
-    @staticmethod
-    def get_files(obj):
-        """뷰셋의 prefetch_related 캐시를 재사용 (중복 쿼리 방지)"""
+    def get_files(self, obj):
+        """뷰셋의 prefetch_related 캐시를 재사용 (중복 쿼리 및 비공개/삭제 문서 노출 방지)"""
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
         files = []
-        for doc in obj.document_set.all().order_by('id'):
+        for doc in sorted(obj.document_set.all(), key=lambda d: d.id):
+            if doc.deleted is not None or not doc.is_visible_to(user):
+                continue
             category_data = {
                 'color': doc.category.color if doc.category else '',
                 'name': doc.category.name if doc.category else ''
@@ -93,17 +138,17 @@ class LawSuitCaseSerializer(serializers.ModelSerializer):
 
     def get_prev_pk(self, obj):
         view = self.context.get('view')
-        if view and view.action != 'retrieve':
+        if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(LawsuitCase.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         prev_obj = queryset.filter(pk__lt=obj.pk).order_by('-case_start_date', '-pk').first()
         return prev_obj.pk if prev_obj else None
 
     def get_next_pk(self, obj):
         view = self.context.get('view')
-        if view and view.action != 'retrieve':
+        if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(LawsuitCase.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         next_obj = queryset.filter(pk__gt=obj.pk).order_by('case_start_date', 'pk').first()
         return next_obj.pk if next_obj else None
 
@@ -142,8 +187,10 @@ def validate_link(value):
             raise serializers.ValidationError('허용되지 않는 URL 스킴입니다. http:// 또는 https:// 링크만 등록할 수 있습니다.')
         url = f"https://{url}"
         parsed_url = urlparse(url)
-    if parsed_url.scheme.lower() not in ('http', 'https'):
+    if parsed_url.scheme.lower() not in ('http', 'https') or not parsed_url.netloc:
         raise serializers.ValidationError('허용되지 않는 URL 스킴입니다. http:// 또는 https:// 링크만 등록할 수 있습니다.')
+    if len(url) > 500:
+        raise serializers.ValidationError('링크 URL은 500자를 초과할 수 없습니다.')
     return url
 
 
@@ -180,7 +227,7 @@ class DocumentSerializer(serializers.ModelSerializer):
                   'is_pinned', 'security_level', 'security_level_desc', 'creator_dept_name', 'allowed_users',
                   'is_blind', 'deleted', 'links', 'files',
                   'creator', 'updator', 'created', 'updated', 'is_new', 'prev_pk', 'next_pk')
-        read_only_fields = ('ip',)
+        read_only_fields = ('ip', 'hit', 'deleted')
 
     def _is_visible_to_user(self, obj) -> bool:
         """
@@ -199,12 +246,11 @@ class DocumentSerializer(serializers.ModelSerializer):
             obj._is_visible_cached = False
             return False
 
-        # 슈퍼유저 또는 work_manager는 항상 열람 가능
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        if user.is_superuser:
             obj._is_visible_cached = True
             return True
 
-        if obj.is_blind:
+        if obj.deleted is not None or obj.is_blind:
             obj._is_visible_cached = False
             return False
 
@@ -286,7 +332,7 @@ class DocumentSerializer(serializers.ModelSerializer):
         view = self.context.get('view')
         if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(Document.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         prev_obj = queryset.filter(pk__lt=obj.pk).order_by('-pk').first()
         return prev_obj.pk if prev_obj else None
 
@@ -294,22 +340,66 @@ class DocumentSerializer(serializers.ModelSerializer):
         view = self.context.get('view')
         if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(Document.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         next_obj = queryset.filter(pk__gt=obj.pk).order_by('pk').first()
         return next_obj.pk if next_obj else None
 
+    def validate(self, attrs):
+        raw_proj = self.initial_data.get('issue_project')
+        if raw_proj is not None and str(raw_proj).strip() != '':
+            raw_str = str(raw_proj).strip()
+            if raw_str.isdigit():
+                proj = IssueProject.objects.filter(pk=int(raw_str)).first()
+            else:
+                proj = IssueProject.objects.filter(slug=raw_str).first()
+            if not proj:
+                raise serializers.ValidationError({'issue_project': '유효하지 않은 프로젝트입니다.'})
+            attrs['issue_project'] = proj
+        elif not self.instance and 'issue_project' not in attrs:
+            raise serializers.ValidationError({'issue_project': 'issue_project는 필수입니다.'})
+
+        target_proj = attrs.get('issue_project', self.instance.issue_project if self.instance else None)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+
+        if target_proj:
+            if target_proj.status != '1':
+                raise serializers.ValidationError({'issue_project': '닫힘 또는 잠금 상태의 프로젝트에는 문서를 등록/수정할 수 없습니다.'})
+            if (
+                self.instance
+                and 'issue_project' in attrs
+                and target_proj.pk != self.instance.issue_project_id
+                and user
+                and user.is_authenticated
+                and not user.is_superuser
+            ):
+                if target_proj.pk not in get_issue_project_ids_with_permission(user, 'docs.update'):
+                    raise serializers.ValidationError({'issue_project': '대상 프로젝트로 문서를 이동할 권한이 없습니다.'})
+
+        doc_type = attrs.get('doc_type', self.instance.doc_type if self.instance else None)
+        category = attrs.get('category', self.instance.category if self.instance else None)
+        if category:
+            if not self.instance and not category.active:
+                raise serializers.ValidationError({'category': '비활성화된 카테고리입니다.'})
+            if doc_type and category.doc_type and category.doc_type != doc_type:
+                raise serializers.ValidationError({'category': '문서 유형(doc_type)과 일치하지 않는 카테고리입니다.'})
+
+        lawsuit = attrs.get('lawsuit', self.instance.lawsuit if self.instance else None)
+        if lawsuit and target_proj and lawsuit.issue_project_id != target_proj.pk:
+            raise serializers.ValidationError({'lawsuit': '소송 사건은 동일 프로젝트의 문서에만 연결할 수 있습니다.'})
+
+        if 'is_blind' in attrs and not (user and user.is_authenticated and user.is_superuser):
+            attrs.pop('is_blind', None)
+
+        return attrs
 
     @transaction.atomic
     def create(self, validated_data):
         request = self.context.get('request')
         user = request.user
 
-        issue_project = self.initial_data.get('issue_project')
-        if issue_project and str(issue_project).isdigit():
-            validated_data['issue_project_id'] = int(issue_project)
-
         validated_data['ip'] = request.META.get('REMOTE_ADDR') or ''
-        validated_data['device'] = request.META.get('HTTP_USER_AGENT') or ''
+        validated_data['device'] = (request.META.get('HTTP_USER_AGENT') or '')[:255]
 
         if user and user.is_authenticated:
             validated_data['creator'] = user
@@ -332,7 +422,9 @@ class DocumentSerializer(serializers.ModelSerializer):
                     creator=user if (user and user.is_authenticated) else None
                 )
 
-        FileService.manage_files(docs, request.data, user, File, related_name='docs')
+        request_data = getattr(request, 'data', {})
+        if request_data:
+            FileService.manage_files(docs, request_data, user, File, related_name='docs')
         return docs
 
     @transaction.atomic
@@ -340,12 +432,8 @@ class DocumentSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         user = request.user
 
-        issue_project = self.initial_data.get('issue_project')
-        if issue_project and str(issue_project).isdigit():
-            validated_data['issue_project_id'] = int(issue_project)
-
         validated_data['ip'] = request.META.get('REMOTE_ADDR') or None
-        validated_data['device'] = request.META.get('HTTP_USER_AGENT') or ''
+        validated_data['device'] = (request.META.get('HTTP_USER_AGENT') or '')[:255]
 
         if hasattr(request, 'user') and request.user:
             instance.updator = request.user
@@ -373,13 +461,16 @@ class DocumentSerializer(serializers.ModelSerializer):
             try:
                 link = json.loads(json_link) if isinstance(json_link, str) else json_link
                 if isinstance(link, dict):
-                    link_object = Link.objects.get(pk=link.get('pk'), docs=instance)
+                    link_pk = link.get('pk')
+                    if not link_pk or not str(link_pk).isdigit():
+                        continue
+                    link_object = Link.objects.get(pk=int(link_pk), docs=instance)
                     if link.get('del'):
                         link_object.delete()
                     elif link.get('link'):
                         link_object.link = validate_link(link.get('link'))
                         link_object.save()
-            except (json.JSONDecodeError, Link.DoesNotExist):
+            except (json.JSONDecodeError, Link.DoesNotExist, ValueError, TypeError):
                 continue
 
         for link in new_links:
@@ -390,7 +481,9 @@ class DocumentSerializer(serializers.ModelSerializer):
                     creator=user if (user and user.is_authenticated) else None
                 )
 
-        FileService.manage_files(instance, request.data, user, File, related_name='docs')
+        request_data = getattr(request, 'data', {})
+        if request_data:
+            FileService.manage_files(instance, request_data, user, File, related_name='docs')
 
         return instance
 
@@ -406,6 +499,11 @@ class LinkSerializer(serializers.ModelSerializer):
     def validate_link(self, value):
         return validate_link(value)
 
+    def validate(self, attrs):
+        if self.instance and 'docs' in attrs and attrs['docs'] != self.instance.docs:
+            raise serializers.ValidationError({'docs': '링크의 소속 문서는 변경할 수 없습니다.'})
+        return attrs
+
 
 class FileSerializer(serializers.ModelSerializer):
     creator = serializers.SlugField(read_only=True)
@@ -416,12 +514,32 @@ class FileSerializer(serializers.ModelSerializer):
                   'file_size', 'description', 'hit', 'creator', 'created')
         read_only_fields = ('file_name', 'file_type', 'file_size', 'hit', 'created')
 
+    def validate_file(self, value):
+        if value:
+            validate_docs_uploaded_file(value)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'docs' in attrs and attrs['docs'] != self.instance.docs:
+            raise serializers.ValidationError({'docs': '파일의 소속 문서는 변경할 수 없습니다.'})
+        return attrs
+
 
 class ImageSerializer(serializers.ModelSerializer):
     class Meta:
         model = Image
         fields = ('pk', 'docs', 'image', 'image_name', 'image_type', 'image_size', 'created')
         read_only_fields = ('image_name', 'image_type', 'image_size', 'created')
+
+    def validate_image(self, value):
+        if value:
+            validate_docs_uploaded_file(value, allowed_extensions=IMAGE_ALLOWED_EXTENSIONS)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'docs' in attrs and attrs['docs'] != self.instance.docs:
+            raise serializers.ValidationError({'docs': '이미지의 소속 문서는 변경할 수 없습니다.'})
+        return attrs
 
 
 class DocumentInTrashSerializer(serializers.ModelSerializer):
@@ -455,10 +573,22 @@ class OfficialLetterAttachmentSerializer(serializers.ModelSerializer):
         fields = ('pk', 'letter', 'file', 'name', 'file_name', 'file_size', 'quantity', 'ordering', 'created')
         read_only_fields = ('created',)
 
+    def validate_file(self, value):
+        if value:
+            validate_docs_uploaded_file(value)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'letter' in attrs and attrs['letter'] != self.instance.letter:
+            raise serializers.ValidationError({'letter': '첨부파일의 소속 공문은 변경할 수 없습니다.'})
+        return attrs
+
     def get_file_name(self, obj):
         return obj.file.name.split('/')[-1] if obj.file else ''
 
     def get_file_size(self, obj):
+        if getattr(obj, 'file_size', None) is not None:
+            return obj.file_size
         try:
             return obj.file.size if obj.file else 0
         except Exception:
@@ -506,7 +636,29 @@ class OfficialLetterSerializer(serializers.ModelSerializer):
                   'approval_document', 'approval_document_detail', 'approval_status', 'approval_status_desc',
                   'parent_inbound_letter', 'parent_inbound_letter_detail',
                   'creator', 'updator', 'created', 'updated', 'prev_pk', 'next_pk')
-        read_only_fields = ('document_number', 'pdf_file', 'effective_issue_date')
+        read_only_fields = (
+            'document_number', 'pdf_file', 'effective_issue_date',
+            'approval_status', 'approval_document',
+        )
+
+    def validate(self, attrs):
+        if self.instance and 'company' in attrs and attrs['company'] != self.instance.company:
+            raise serializers.ValidationError({'company': '공문의 발행 회사는 변경할 수 없습니다.'})
+        company = attrs.get('company', self.instance.company if self.instance else None)
+        seal = attrs.get('seal', self.instance.seal if self.instance else None)
+        co_seal = attrs.get('co_seal', self.instance.co_seal if self.instance else None)
+        parent_inbound = attrs.get(
+            'parent_inbound_letter',
+            self.instance.parent_inbound_letter if self.instance else None,
+        )
+        if company:
+            if seal and seal.company_id != company.pk:
+                raise serializers.ValidationError({'seal': '해당 회사의 인장만 선택할 수 있습니다.'})
+            if co_seal and co_seal.company_id != company.pk:
+                raise serializers.ValidationError({'co_seal': '해당 회사의 공동 인장만 선택할 수 있습니다.'})
+            if parent_inbound and parent_inbound.company_id != company.pk:
+                raise serializers.ValidationError({'parent_inbound_letter': '동일 회사의 수신 공문에 대해서만 회신 공문으로 연결할 수 있습니다.'})
+        return attrs
 
     def get_parent_inbound_letter_detail(self, obj):
         if obj.parent_inbound_letter:
@@ -582,18 +734,18 @@ class OfficialLetterSerializer(serializers.ModelSerializer):
 
     def get_prev_pk(self, obj):
         view = self.context.get('view')
-        if view and view.action != 'retrieve':
+        if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(OfficialLetter.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         # 개선: pk 비교 기준 정렬을 pk 기준으로 통일 (순서 논리 오류 방지)
         prev_obj = queryset.filter(pk__lt=obj.pk).order_by('-pk').first()
         return prev_obj.pk if prev_obj else None
 
     def get_next_pk(self, obj):
         view = self.context.get('view')
-        if view and view.action != 'retrieve':
+        if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(OfficialLetter.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         # 개선: pk 비교 기준 정렬을 pk 기준으로 통일 (순서 논리 오류 방지)
         next_obj = queryset.filter(pk__gt=obj.pk).order_by('pk').first()
         return next_obj.pk if next_obj else None
@@ -636,10 +788,22 @@ class InboundLetterAttachmentSerializer(serializers.ModelSerializer):
         fields = ('pk', 'letter', 'file', 'name', 'file_name', 'file_size', 'quantity', 'ordering', 'created')
         read_only_fields = ('created',)
 
+    def validate_file(self, value):
+        if value:
+            validate_docs_uploaded_file(value)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'letter' in attrs and attrs['letter'] != self.instance.letter:
+            raise serializers.ValidationError({'letter': '첨부파일의 소속 수신 공문은 변경할 수 없습니다.'})
+        return attrs
+
     def get_file_name(self, obj):
         return obj.file.name.split('/')[-1] if obj.file else ''
 
     def get_file_size(self, obj):
+        if getattr(obj, 'file_size', None) is not None:
+            return obj.file_size
         try:
             return obj.file.size if obj.file else 0
         except Exception:
@@ -675,7 +839,30 @@ class InboundLetterSerializer(serializers.ModelSerializer):
             'creator', 'updator', 'created', 'updated',
             'prev_pk', 'next_pk',
         )
-        read_only_fields = ('receipt_number',)
+        read_only_fields = ('receipt_number', 'approval_document')
+
+    def validate_scan_file(self, value):
+        if value:
+            validate_docs_uploaded_file(value, allowed_extensions=SCAN_ALLOWED_EXTENSIONS)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'company' in attrs and attrs['company'] != self.instance.company:
+            raise serializers.ValidationError({'company': '수신 공문의 소속 회사는 변경할 수 없습니다.'})
+        company = attrs.get('company', self.instance.company if self.instance else None)
+        received_date = attrs.get('received_date', self.instance.received_date if self.instance else None)
+        reply_due_date = attrs.get('reply_due_date', self.instance.reply_due_date if self.instance else None)
+        if received_date and reply_due_date and reply_due_date < received_date:
+            raise serializers.ValidationError({'reply_due_date': '회신 기한은 접수일보다 빠를 수 없습니다.'})
+
+        recipient_dept = attrs.get('recipient_dept', self.instance.recipient_dept if self.instance else None)
+        recipient_manager = attrs.get('recipient_manager', self.instance.recipient_manager if self.instance else None)
+        if company:
+            if recipient_dept and recipient_dept.company_id != company.pk:
+                raise serializers.ValidationError({'recipient_dept': '해당 회사의 부서만 지정할 수 있습니다.'})
+            if recipient_manager and recipient_manager.company_id != company.pk:
+                raise serializers.ValidationError({'recipient_manager': '해당 회사의 담당자만 지정할 수 있습니다.'})
+        return attrs
 
     def get_reply_letters(self, obj):
         return [
@@ -703,17 +890,17 @@ class InboundLetterSerializer(serializers.ModelSerializer):
 
     def get_prev_pk(self, obj):
         view = self.context.get('view')
-        if view and view.action != 'retrieve':
+        if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(InboundLetter.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         prev_obj = queryset.filter(pk__lt=obj.pk).order_by('-pk').first()
         return prev_obj.pk if prev_obj else None
 
     def get_next_pk(self, obj):
         view = self.context.get('view')
-        if view and view.action != 'retrieve':
+        if not view or getattr(view, 'action', None) != 'retrieve':
             return None
-        queryset = view.filter_queryset(InboundLetter.objects.all())
+        queryset = view.filter_queryset(view.get_queryset())
         next_obj = queryset.filter(pk__gt=obj.pk).order_by('pk').first()
         return next_obj.pk if next_obj else None
 

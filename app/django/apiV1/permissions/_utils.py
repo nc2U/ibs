@@ -245,12 +245,10 @@ def is_project_closed(issue_project):
     return issue_project and issue_project.status == '2'
 
 
-def get_project_ids_with_permission(user, required_perm: str):
+def get_issue_project_ids_with_permission(user, required_perm: str):
     """
-    [H-7] 사용자가 특정 required_perm을 실제로 보유한 IBS 프로젝트 ID 목록을 반환합니다.
-
-    직접 멤버십뿐 아니라 상위 워크스페이스로부터의 멤버 상속(is_inherit_members=True)까지 포함하여
-    IssueProject.get_user_permissions()를 통해 required_perm 보유 여부를 검증합니다.
+    사용자가 required_perm을 보유한 비잠금(status != '9') IssueProject PK 목록을 반환합니다.
+    (직접 멤버십 + is_inherit_members=True 하위 워크스페이스 상속 포함)
     """
     if not user or not user.is_authenticated:
         return []
@@ -278,51 +276,68 @@ def get_project_ids_with_permission(user, required_perm: str):
 
     candidate_ips = _IssueProject.objects.filter(
         pk__in=candidate_ip_ids,
-        project__isnull=False,
-    ).exclude(status='9').select_related('project', 'parent')
+    ).exclude(status='9').select_related('parent')
 
     allowed_ids = []
     for ip in candidate_ips:
         perms = set(ip.get_user_permissions(user))
         if required_perm in perms:
-            allowed_ids.append(ip.project.id)
+            allowed_ids.append(ip.pk)
     return allowed_ids
+
+
+def get_project_ids_with_permission(user, required_perm: str):
+    """
+    [H-7] 사용자가 특정 required_perm을 실제로 보유한 IBS 프로젝트 ID 목록을 반환합니다.
+
+    직접 멤버십뿐 아니라 상위 워크스페이스로부터의 멤버 상속(is_inherit_members=True)까지 포함하여
+    IssueProject.get_user_permissions()를 통해 required_perm 보유 여부를 검증합니다.
+    """
+    if not user or not user.is_authenticated:
+        return []
+
+    from work.models.project import IssueProject as _IssueProject
+    allowed_ip_ids = get_issue_project_ids_with_permission(user, required_perm)
+    if not allowed_ip_ids:
+        return []
+    return list(
+        _IssueProject.objects.filter(
+            pk__in=allowed_ip_ids,
+            project__isnull=False,
+        ).values_list('project__id', flat=True)
+    )
 
 
 def get_company_ids_with_permission(user, required_perm: str = None):
     """
     사용자가 접근 권한을 보유한 회사(Company) PK 목록을 반환합니다.
-    1. 슈퍼유저 / work_manager: 전체 회사 ID 반환
-    2. 소속 Staff (직접 연결 또는 이메일 매칭): 해당 회사 ID
-    3. 본사 워크스페이스(IssueProject type='1') 멤버십 및 required_perm 보유 회사 ID
+    1. 슈퍼유저: 잠금 보관(status='9') 본사 워크스페이스를 제외한 회사 ID 반환
+       (work_manager는 본사 보안 격리 원칙에 따라 HQ 명시적 권한 필요)
+    2. 본사 워크스페이스(IssueProject type='1', 비잠금) 멤버십 및 required_perm 보유 회사 ID
+    3. required_perm 미지정 시에만 소속 Staff 회사 ID 보완 포함 (빈 이메일 매칭 금지)
     """
     if not user or not user.is_authenticated:
         return []
 
     from company.models import Company, Staff
-    if user.is_superuser or getattr(user, 'work_manager', False):
-        return list(Company.objects.values_list('id', flat=True))
+    from work.models.project import IssueProject
+
+    if user.is_superuser:
+        locked_company_ids = IssueProject.objects.filter(
+            type='1', status='9', company__isnull=False
+        ).values_list('company_id', flat=True)
+        return list(Company.objects.exclude(id__in=locked_company_ids).values_list('id', flat=True))
 
     from django.db.models import Q
-    from work.models.project import IssueProject
 
     allowed_company_ids = set()
 
-    # 1. Staff 소속 (직접 외래키 또는 이메일 일치)
-    if hasattr(user, 'staff') and user.staff and user.staff.company_id:
-        allowed_company_ids.add(user.staff.company_id)
-    for cid in Staff.objects.filter(
-        Q(user=user) | Q(email=user.email),
-        company__isnull=False
-    ).values_list('company_id', flat=True):
-        allowed_company_ids.add(cid)
-
-    # 2. 본사 워크스페이스(type='1') 멤버십 및 권한 검증
+    # 1. 본사 워크스페이스(type='1', 비잠금) 멤버십 및 권한 검증
     hq_ips = IssueProject.objects.filter(
         type='1',
         members__user=user,
-        company__isnull=False
-    ).select_related('company')
+        company__isnull=False,
+    ).exclude(status='9').select_related('company')
 
     for ip in hq_ips:
         if required_perm:
@@ -332,6 +347,71 @@ def get_company_ids_with_permission(user, required_perm: str = None):
         else:
             allowed_company_ids.add(ip.company_id)
 
+    # 2. required_perm이 지정되지 않은 일반 소속 조회에서만 Staff 소속 보완 (잠금 HQ 제외)
+    if not required_perm:
+        locked_company_ids = set(
+            IssueProject.objects.filter(
+                type='1', status='9', company__isnull=False
+            ).values_list('company_id', flat=True)
+        )
+        if hasattr(user, 'staff') and user.staff and user.staff.company_id:
+            if user.staff.company_id not in locked_company_ids:
+                allowed_company_ids.add(user.staff.company_id)
+        staff_q = Q(user=user)
+        user_email = (getattr(user, 'email', '') or '').strip()
+        if user_email:
+            staff_q = staff_q | Q(email=user_email)
+        for cid in Staff.objects.filter(
+            staff_q,
+            company__isnull=False,
+        ).values_list('company_id', flat=True):
+            if cid not in locked_company_ids:
+                allowed_company_ids.add(cid)
+
     return list(allowed_company_ids)
+
+
+def build_accessible_document_queryset(user, base_qs=None):
+    """사용자 권한·회사·보안등급·블라인드·잠금 상태를 모두 반영한 열람 가능 Document 쿼리셋 반환"""
+    from django.db.models import Q
+    from company.models import Staff, StaffAssignment
+    from docs.models import Document
+    from work.models.project import Member
+
+    qs = (base_qs if base_qs is not None else Document.objects.all()).exclude(issue_project__status='9')
+    if not user or not user.is_authenticated:
+        return qs.none()
+    if user.is_superuser or getattr(user, 'work_manager', False):
+        return qs
+
+    readable_ip_ids = get_issue_project_ids_with_permission(user, 'docs.read')
+    user_dept_ids = StaffAssignment.objects.filter(
+        staff__user=user, department__isnull=False
+    ).values_list('department_id', flat=True)
+
+    user_company_ids = set(
+        Staff.objects.filter(user=user, company__isnull=False).values_list('company_id', flat=True)
+    ) | set(
+        Member.objects.filter(user=user, project__company__isnull=False).values_list('project__company_id', flat=True)
+    )
+    user_email = (getattr(user, 'email', '') or '').strip()
+    if user_email:
+        user_company_ids |= set(
+            Staff.objects.filter(email=user_email, company__isnull=False).values_list('company_id', flat=True)
+        )
+
+    company_scope_q = Q(issue_project__company__isnull=True) | Q(issue_project__company_id__in=user_company_ids)
+    public_q = Q(issue_project__is_public=True) & company_scope_q
+    workspace_q = Q(issue_project_id__in=readable_ip_ids) | public_q
+
+    visibility_q = (
+        (Q(security_level=Document.SECURITY_COMPANY) & company_scope_q)
+        | (Q(security_level=Document.SECURITY_PROJECT) & Q(issue_project_id__in=readable_ip_ids))
+        | (Q(security_level=Document.SECURITY_TEAM) & Q(creator_id__isnull=False) & Q(creator__staff__assignments__department_id__in=user_dept_ids))
+        | Q(creator=user)
+        | Q(allowed_users=user)
+    )
+
+    return qs.filter(workspace_q).filter(visibility_q).filter(is_blind=False).distinct()
 
 

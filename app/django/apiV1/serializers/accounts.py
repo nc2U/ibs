@@ -269,10 +269,21 @@ class DocScrapeSerializer(serializers.ModelSerializer):
     class Meta:
         model = DocScrape
         fields = ('pk', 'user', 'docs', 'title', 'created')
+        read_only_fields = ('user',)
 
     def create(self, validated_data):
-        docs_id = self.initial_data.get('docs')
-        doc = Document.objects.filter(pk=docs_id).first() if docs_id else None
+        raw_docs_id = self.initial_data.get('docs')
+        try:
+            docs_id = int(raw_docs_id)
+        except (TypeError, ValueError):
+            docs_id = None
+        doc = (
+            Document.objects.select_related('issue_project')
+            .filter(pk=docs_id)
+            .exclude(issue_project__status='9')
+            .first()
+            if docs_id else None
+        )
         if not doc:
             raise serializers.ValidationError({'docs': ['유효하지 않은 문서입니다.']})
         request = self.context.get('request')

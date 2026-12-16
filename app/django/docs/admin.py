@@ -1,7 +1,12 @@
 from django.contrib import admin
 from import_export.admin import ImportExportMixin
 
-from apiV1.permissions._utils import get_company_ids_with_permission
+from apiV1.permissions._utils import (
+    get_company_ids_with_permission,
+    get_issue_project_ids_with_permission,
+    build_accessible_document_queryset,
+)
+from company.models import Company
 from work.models.project import IssueProject
 from .models import (
     Category, LawsuitCase, Document, Link, File, Image,
@@ -11,7 +16,7 @@ from .models import (
 
 
 def _is_admin_user(user):
-    return bool(user and (user.is_superuser or getattr(user, 'work_manager', False)))
+    return bool(user and user.is_superuser)
 
 
 @admin.register(Category)
@@ -53,8 +58,13 @@ class DocumentAdmin(ImportExportMixin, admin.ModelAdmin):
         qs = super().get_queryset(request).select_related('issue_project', 'category')
         if _is_admin_user(request.user):
             return qs
-        accessible_projects = IssueProject.objects.filter(members__user=request.user)
-        return qs.filter(issue_project__in=accessible_projects)
+        return build_accessible_document_queryset(request.user, qs)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'issue_project' and not _is_admin_user(request.user):
+            project_ids = get_issue_project_ids_with_permission(request.user, 'docs.update')
+            kwargs['queryset'] = IssueProject.objects.filter(pk__in=project_ids)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 @admin.register(LawsuitCase)
@@ -67,11 +77,25 @@ class LawsuitCaseAdmin(ImportExportMixin, admin.ModelAdmin):
     search_fields = ('case_number', 'case_name', 'plaintiff', 'defendant')
 
     def get_queryset(self, request):
-        qs = super().get_queryset(request).select_related('issue_project', 'related_case', 'creator')
+        qs = super().get_queryset(request).select_related(
+            'issue_project', 'related_case', 'creator'
+        ).exclude(issue_project__status='9')
         if _is_admin_user(request.user):
             return qs
-        accessible_projects = IssueProject.objects.filter(members__user=request.user)
-        return qs.filter(issue_project__in=accessible_projects)
+        project_ids = get_issue_project_ids_with_permission(request.user, 'docs.read')
+        return qs.filter(issue_project_id__in=project_ids)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if not _is_admin_user(request.user):
+            if db_field.name == 'issue_project':
+                kwargs['queryset'] = IssueProject.objects.filter(
+                    pk__in=get_issue_project_ids_with_permission(request.user, 'docs.update')
+                )
+            elif db_field.name == 'related_case':
+                kwargs['queryset'] = LawsuitCase.objects.filter(
+                    issue_project_id__in=get_issue_project_ids_with_permission(request.user, 'docs.read')
+                )
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
 
 @admin.register(LetterSequence)
@@ -88,6 +112,14 @@ class LetterSequenceAdmin(ImportExportMixin, admin.ModelAdmin):
             return qs
         company_ids = get_company_ids_with_permission(request.user, 'docs.read')
         return qs.filter(company_id__in=company_ids)
+
+    def has_delete_permission(self, request, obj=None):
+        return _is_admin_user(request.user)
+
+    def get_readonly_fields(self, request, obj=None):
+        if not _is_admin_user(request.user):
+            return ('company', 'year', 'last_sequence')
+        return super().get_readonly_fields(request, obj=obj)
 
 
 class OfficialLetterAttachmentInline(admin.TabularInline):
@@ -134,6 +166,39 @@ class OfficialLetterAdmin(ImportExportMixin, admin.ModelAdmin):
         company_ids = get_company_ids_with_permission(request.user, 'docs.read')
         return qs.filter(company_id__in=company_ids)
 
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj=obj):
+            return False
+        if obj is not None:
+            if obj.dispatched_at is not None or obj.approval_status == 'pending':
+                return False
+            if obj.approval_status == 'approved' and not _is_admin_user(request.user):
+                return False
+        return True
+
+    def delete_queryset(self, request, queryset):
+        queryset = queryset.exclude(dispatched_at__isnull=False).exclude(approval_status='pending')
+        if not _is_admin_user(request.user):
+            queryset = queryset.exclude(approval_status='approved')
+        super().delete_queryset(request, queryset)
+
+    def get_readonly_fields(self, request, obj=None):
+        ro = list(super().get_readonly_fields(request, obj=obj))
+        if obj is not None and 'company' not in ro:
+            ro.append('company')
+        if not _is_admin_user(request.user):
+            for field in ('approval_status', 'approval_document', 'dispatched_at'):
+                if field not in ro:
+                    ro.append(field)
+        return tuple(ro)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'company' and not _is_admin_user(request.user):
+            kwargs['queryset'] = Company.objects.filter(
+                pk__in=get_company_ids_with_permission(request.user, 'docs.update')
+            )
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
 
 @admin.register(InboundSequence)
 class InboundSequenceAdmin(ImportExportMixin, admin.ModelAdmin):
@@ -149,6 +214,14 @@ class InboundSequenceAdmin(ImportExportMixin, admin.ModelAdmin):
             return qs
         company_ids = get_company_ids_with_permission(request.user, 'docs.read')
         return qs.filter(company_id__in=company_ids)
+
+    def has_delete_permission(self, request, obj=None):
+        return _is_admin_user(request.user)
+
+    def get_readonly_fields(self, request, obj=None):
+        if not _is_admin_user(request.user):
+            return ('company', 'year', 'last_sequence')
+        return super().get_readonly_fields(request, obj=obj)
 
 
 class InboundLetterAttachmentInline(admin.TabularInline):
@@ -173,3 +246,36 @@ class InboundLetterAdmin(ImportExportMixin, admin.ModelAdmin):
             return qs
         company_ids = get_company_ids_with_permission(request.user, 'docs.read')
         return qs.filter(company_id__in=company_ids)
+
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj=obj):
+            return False
+        if obj is not None:
+            if obj.status == 'closed':
+                return False
+            if obj.approval_document and obj.approval_document.status == 'pending':
+                return False
+            if obj.approval_document and obj.approval_document.status == 'approved' and not _is_admin_user(request.user):
+                return False
+        return True
+
+    def delete_queryset(self, request, queryset):
+        queryset = queryset.exclude(status='closed').exclude(approval_document__status='pending')
+        if not _is_admin_user(request.user):
+            queryset = queryset.exclude(approval_document__status='approved')
+        super().delete_queryset(request, queryset)
+
+    def get_readonly_fields(self, request, obj=None):
+        ro = list(super().get_readonly_fields(request, obj=obj))
+        if obj is not None:
+            for field in ('company', 'approval_document'):
+                if field not in ro:
+                    ro.append(field)
+        return tuple(ro)
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'company' and not _is_admin_user(request.user):
+            kwargs['queryset'] = Company.objects.filter(
+                pk__in=get_company_ids_with_permission(request.user, 'docs.update')
+            )
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
