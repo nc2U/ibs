@@ -5150,7 +5150,7 @@
     "model": "ibs.accountsubd3",
     "pk": 18,
     "fields": {
-      "sort": 2,
+      "sort": 1,
       "d2": 2,
       "code": "134",
       "name": "원재료(매입)",
@@ -5254,7 +5254,7 @@
     "model": "ibs.accountsubd3",
     "pk": 26,
     "fields": {
-      "sort": 2,
+      "sort": 1,
       "d2": 3,
       "code": "155",
       "name": "지분법적용투자주식(입금)",
@@ -5293,7 +5293,7 @@
     "model": "ibs.accountsubd3",
     "pk": 29,
     "fields": {
-      "sort": 2,
+      "sort": 1,
       "d2": 4,
       "code": "163",
       "name": "구축물(입금)",

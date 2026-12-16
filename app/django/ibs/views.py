@@ -1,3 +1,5 @@
+import sys
+
 from django.shortcuts import render, redirect
 from django.views import generic
 
@@ -10,22 +12,26 @@ from project.models import Project
 _INSTALLATION_COMPLETE = False
 
 
-def install_check(request):
-    global _INSTALLATION_COMPLETE
-    if _INSTALLATION_COMPLETE:
-        return render(request, 'base-vue.html')
-
-    # Check if basic installation data exists (more comprehensive check)
+def is_installation_complete():
     has_superuser = User.objects.filter(is_superuser=True).exists()
     has_company = Company.objects.exists()
     has_project = Project.objects.exists()
     is_d3 = ProjectAccountD3.objects.exists()
+    return has_superuser and has_company and (has_project or is_d3)
 
-    # Consider installation complete if we have basic entities even without D3 data
-    installation_complete = has_superuser and has_company and (has_project or is_d3)
+
+def install_check(request):
+    global _INSTALLATION_COMPLETE
+    is_test = 'test' in sys.argv
+    if not is_test and _INSTALLATION_COMPLETE:
+        return render(request, 'base-vue.html')
+
+    # Check if basic installation data exists (more comprehensive check)
+    installation_complete = is_installation_complete()
 
     if installation_complete:
-        _INSTALLATION_COMPLETE = True
+        if not is_test:
+            _INSTALLATION_COMPLETE = True
         return render(request, 'base-vue.html')
     else:
         return redirect('/install/')

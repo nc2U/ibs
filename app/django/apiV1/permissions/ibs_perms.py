@@ -47,8 +47,9 @@ class HqProjectModulePermission(permissions.BasePermission):
 
     @classmethod
     def _is_hq_member_or_staff(cls, user):
-        """사용자가 본사 워크스페이스(type='1', 비잠금)의 멤버이거나 소속 회사 Staff인지 확인"""
-        if getattr(user, 'staff', None) is not None:
+        """사용자가 본사 워크스페이스(type='1', 비잠금)의 멤버이거나 재직 중인 소속 회사 Staff인지 확인"""
+        staff = getattr(user, 'staff', None)
+        if staff is not None and getattr(staff, 'status', None) != '4':
             return True
         from work.models.project import Member
         return Member.objects.filter(user=user, project__type='1').exclude(project__status='9').exists()
@@ -108,16 +109,21 @@ class HqProjectModulePermission(permissions.BasePermission):
         return None
 
     @staticmethod
-    def _find_hq_issue_project(company_ref):
+    def _find_hq_issue_projects(company_ref):
         from work.models.project import IssueProject
         if not company_ref:
-            return None
+            return []
         filter_kwargs = {'type': '1'}
         if isinstance(company_ref, int) or str(company_ref).isdigit():
             filter_kwargs['company_id'] = int(company_ref)
         else:
             filter_kwargs['company__name'] = str(company_ref)
-        return IssueProject.objects.filter(**filter_kwargs).first()
+        return list(IssueProject.objects.filter(**filter_kwargs).order_by('id'))
+
+    @classmethod
+    def _find_hq_issue_project(cls, company_ref):
+        projects = cls._find_hq_issue_projects(company_ref)
+        return projects[0] if projects else None
 
     def has_permission(self, request, view) -> bool:
         # 1. 미인증 요청 차단
@@ -125,13 +131,14 @@ class HqProjectModulePermission(permissions.BasePermission):
             return False
 
         req_company = self._resolve_company_from_request(request, view)
-        target_hq_ip = self._find_hq_issue_project(req_company) if req_company else None
+        hq_projects = self._find_hq_issue_projects(req_company) if req_company else []
+        active_hq_projects = [ip for ip in hq_projects if not is_project_locked(ip)]
 
         # 1-A. 잠금보관(9) 및 닫힘(2) 본사 워크스페이스는 슈퍼유저를 포함하여 선제 차단
-        if target_hq_ip:
-            if is_project_locked(target_hq_ip):
+        if hq_projects:
+            if not active_hq_projects:
                 return False
-            if is_project_closed(target_hq_ip) and request.method not in permissions.SAFE_METHODS:
+            if request.method not in permissions.SAFE_METHODS and all(is_project_closed(ip) for ip in active_hq_projects):
                 return False
 
         # 2. 슈퍼유저 전체 허용 (work_manager는 본사 보안 격리 원칙에 따라 HQ 명시적 권한 필요)
@@ -140,9 +147,11 @@ class HqProjectModulePermission(permissions.BasePermission):
 
         required_perm = getattr(view, 'required_permission', None)
 
-        # 본사 사용자 권한 계산 (특정 회사 요청 시 해당 회사의 type='1' HQ 워크스페이스만 검사)
+        # 본사 사용자 권한 계산 (특정 회사 요청 시 해당 회사의 비잠금 type='1' HQ 워크스페이스 권한 합집합)
         if req_company:
-            user_perms = set(target_hq_ip.get_user_permissions(request.user)) if target_hq_ip else set()
+            user_perms = set()
+            for hq_ip in active_hq_projects:
+                user_perms.update(hq_ip.get_user_permissions(request.user))
         else:
             user_perms = self._get_all_hq_user_permissions(request.user, request)
 
@@ -152,8 +161,8 @@ class HqProjectModulePermission(permissions.BasePermission):
                 return _has_required_perm(required_perm, user_perms)
             return self._is_hq_member_or_staff(request.user) or bool(user_perms)
 
-        # 4. 쓰기 요청 (Write: POST, PUT, PATCH, DELETE) — 본사 기능 권한(Role/Permission) 검증
-        if required_perm and not _has_required_perm(required_perm, user_perms):
+        # 4. 쓰기 요청 (Write: POST, PUT, PATCH, DELETE) — 본사 기능 권한(Role/Permission) Fail-Closed 검증
+        if not required_perm or not _has_required_perm(required_perm, user_perms):
             raise exceptions.PermissionDenied("해당 본사 업무를 수행할 수 있는 권한이 없습니다.")
 
         return True
@@ -173,13 +182,14 @@ class HqProjectModulePermission(permissions.BasePermission):
             if letter is not None:
                 obj_company_id = getattr(letter, 'company_id', None)
 
-        target_hq_ip = self._find_hq_issue_project(obj_company_id) if obj_company_id else None
+        hq_projects = self._find_hq_issue_projects(obj_company_id) if obj_company_id else []
+        active_hq_projects = [ip for ip in hq_projects if not is_project_locked(ip)]
 
         # 1-A. 잠금보관(9) 및 닫힘(2) 본사 워크스페이스는 슈퍼유저 포함 제한
-        if target_hq_ip:
-            if is_project_locked(target_hq_ip):
+        if hq_projects:
+            if not active_hq_projects:
                 return False
-            if is_project_closed(target_hq_ip) and request.method not in permissions.SAFE_METHODS:
+            if request.method not in permissions.SAFE_METHODS and all(is_project_closed(ip) for ip in active_hq_projects):
                 return False
 
         # 2. 슈퍼유저 전체 허용 (work_manager는 본사 보안 격리 원칙에 따라 HQ 명시적 권한 필요)
@@ -189,7 +199,9 @@ class HqProjectModulePermission(permissions.BasePermission):
         required_perm = getattr(view, 'required_permission', None)
 
         if obj_company_id:
-            user_perms = set(target_hq_ip.get_user_permissions(request.user)) if target_hq_ip else set()
+            user_perms = set()
+            for hq_ip in active_hq_projects:
+                user_perms.update(hq_ip.get_user_permissions(request.user))
         else:
             user_perms = self._get_all_hq_user_permissions(request.user, request)
 
@@ -200,8 +212,8 @@ class HqProjectModulePermission(permissions.BasePermission):
                 return _has_required_perm(required_perm, user_perms)
             return self._is_hq_member_or_staff(request.user) or bool(user_perms)
 
-        # 4. 쓰기 요청 (Write) — 본사 기능 권한(Role/Permission) 검증
-        if required_perm and not _has_required_perm(required_perm, user_perms):
+        # 4. 쓰기 요청 (Write) — 본사 기능 권한(Role/Permission) Fail-Closed 검증
+        if not required_perm or not _has_required_perm(required_perm, user_perms):
             raise exceptions.PermissionDenied("해당 객체를 수정·삭제할 본사 권한이 없습니다.")
 
         return True
@@ -309,15 +321,14 @@ class IbsModulePermission(ProjectPermission):
         if not issue_project:
             return False
 
-        # 7. 닫힘(2) 워크스페이스 — 읽기만 허용
-        if is_project_closed(issue_project) and request.method not in permissions.SAFE_METHODS:
-            return False
-
-        # 8. 권한 코드 검사
+        # 7. 권한 코드 검사
         user_perms = set(issue_project.get_user_permissions(request.user))
         return _has_required_perm(required_perm, user_perms)
 
     def has_object_permission(self, request, view, obj):
+        if not request.user or not request.user.is_authenticated:
+            return False
+
         issue_project = None
         project_pk = None
 
@@ -482,11 +493,6 @@ class IbsModulePermission(ProjectPermission):
         required_perm = getattr(view, 'required_permission', None)
 
         if not issue_project:
-            return False
-
-        # 잠금보관 → 전면 차단
-        # 닫힘 → 읽기 전용
-        if is_project_closed(issue_project) and request.method not in permissions.SAFE_METHODS:
             return False
 
         user_perms = set(issue_project.get_user_permissions(request.user))

@@ -95,9 +95,12 @@
       you may end up where you are heading.
     </p>
     <div class="btn-group">
-      <a href="javascript:history.back()" class="btn btn-prev">이전 페이지</a>
+      <button type="button" id="btn-prev" class="btn btn-prev">이전 페이지</button>
       <a href="/" class="btn btn-home">홈으로 이동</a>
     </div>
   </div>
+  <script>
+    document.getElementById('btn-prev')?.addEventListener('click', () => history.back());
+  </script>
 </body>
 </html>

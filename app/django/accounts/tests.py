@@ -9,6 +9,7 @@ from rest_framework.test import APITestCase
 
 from accounts.models import Todo, Profile, PasswordResetToken, FCMDevice, Notification
 from company.models import Company
+from ibs.models import AccountSort, AccountSubD1, ProjectAccountD2, ProjectAccountD3
 from work.models.project import IssueProject
 
 User = get_user_model()
@@ -487,6 +488,40 @@ class InstallViewsRegressionTests(APITestCase):
         })
         self.assertEqual(res.status_code, status.HTTP_302_FOUND)
         self.assertEqual(res.url, '/install/create/company/')
+
+    def test_install_does_not_loop_when_seed_d3_exists_before_superuser_or_company(self):
+        """[H-2] 시드 데이터(ProjectAccountD3)만 먼저 로드되어도 관리자·회사 미생성 시 무한 리다이렉트 루프 없이 설치 단계로 진입해야 함"""
+        sort = AccountSort.objects.create(name='출금')
+        d1 = AccountSubD1.objects.create(code='100', name='비용', description='비용')
+        d2 = ProjectAccountD2.objects.create(d1=d1, code='110', name='공사비', description='공사비')
+        ProjectAccountD3.objects.create(sort=sort, d2=d2, code='111', name='토목공사비')
+
+        res_home = self.client.get('/')
+        self.assertEqual(res_home.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(res_home.url, '/install/')
+
+        res_step = self.client.get('/install/')
+        self.assertEqual(res_step.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(res_step.url, '/install/create/superuser/')
+
+        res_su = self.client.get('/install/create/superuser/')
+        self.assertEqual(res_su.status_code, status.HTTP_200_OK)
+
+    def test_pass_create_project_requires_post_and_preconditions(self):
+        """[H-2] pass_create_project는 GET 요청을 405 차단하고, POST 시에도 관리자·회사 선행 조건을 검사해야 함"""
+        res_get = self.client.get('/install/create/pass_project/')
+        self.assertEqual(res_get.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        # 슈퍼유저 없는 상태 -> /install/create/superuser/ 로 리다이렉트
+        res_no_su = self.client.post('/install/create/pass_project/')
+        self.assertEqual(res_no_su.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(res_no_su.url, '/install/create/superuser/')
+
+        # 슈퍼유저 생성 후 회사 없는 상태 -> /install/create/company/ 로 리다이렉트
+        User.objects.create_superuser(username='passadmin', email='passadmin@test.com', password='password123')
+        res_no_co = self.client.post('/install/create/pass_project/')
+        self.assertEqual(res_no_co.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(res_no_co.url, '/install/create/company/')
 
 
 class PasswordAndAuthSecurityTests(APITestCase):

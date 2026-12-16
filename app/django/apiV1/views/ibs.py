@@ -1,23 +1,31 @@
+import copy
+
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django_filters import DateFilter, BooleanFilter
 from django_filters.rest_framework import FilterSet
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 
+from company.models import Staff
 from ibs.models import (
     CalendarSchedule, AccountSort, AccountSubD1, AccountSubD2,
     AccountSubD3, ProjectAccountD2, ProjectAccountD3, UserWidgetConfig, WiseSaying,
     CompanyPhilosophy, DEFAULT_COMPANY_PHILOSOPHY,
 )
+from work.models.project import Member
 from ..pagination import (
-    PageNumberPaginationOneHundred, PageNumberPaginationTwenty,
-    PageNumberPaginationTwoHundred, PageNumberPaginationThreeHundred
+    PageNumberPaginationOneHundred,
+    PageNumberPaginationFiveHundred,
+    PageNumberPaginationThreeHundred,
 )
 from apiV1.permissions.auth_perms import (
-    permissions, IsProjectStaffOrReadOnly, IsStaffOrReadOnly, IsCreatorOrReadOnly
+    permissions, IsProjectStaffOrReadOnly, IsStaffOrReadOnly, IsCreatorOrReadOnly,
+    IsSuperUserOnly, IsWorkManagerReadOnly,
 )
+from apiV1.permissions.ibs_perms import HqProjectModulePermission
 from ..serializers.ibs import (
     CalendarScheduleSerializer, AccountSortSerializer, AccountSubD1Serializer,
     AccountSubD2Serializer, AccountSubD3Serializer, ProjectAccountD2Serializer,
@@ -47,6 +55,35 @@ class CalendarScheduleViewSet(viewsets.ModelViewSet):
     filterset_class = CalendarScheduleFilterSet
     search_fields = ('title', 'creator__username', 'creator__profile__name', 'start_date', 'start_time', 'end_date', 'end_time')
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        user = self.request.user
+        if not user or not user.is_authenticated:
+            return qs.none()
+        if user.is_superuser or getattr(user, 'work_manager', False):
+            return qs
+
+        company_ids = set(
+            Staff.objects.filter(user=user, company__isnull=False)
+            .exclude(status='4')
+            .values_list('company_id', flat=True)
+        )
+        company_ids.update(
+            Member.objects.filter(user=user, project__company__isnull=False)
+            .exclude(project__status='9')
+            .values_list('project__company_id', flat=True)
+        )
+
+        if not company_ids:
+            return qs.filter(creator=user)
+
+        return qs.filter(
+            Q(creator=user)
+            | Q(creator__is_superuser=True)
+            | Q(creator__staff__company_id__in=company_ids, creator__staff__status__in=('1', '2', '3'))
+            | Q(creator__member__project__company_id__in=company_ids, creator__member__project__status__in=('1', '2'))
+        ).distinct()
+
     def perform_create(self, serializer):
         serializer.save(creator=self.request.user)
 
@@ -68,31 +105,36 @@ class AccountSubD2ViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = AccountSubD2.objects.select_related('d1').all()
     serializer_class = AccountSubD2Serializer
     permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly)
-    pagination_class = PageNumberPaginationTwenty
+    pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('d1__sorts', 'd1')
+
+
+class IsHqLedgerUpdateOrReadOnly(permissions.BasePermission):
+    """본사 세부계정 수정은 슈퍼유저 또는 본사 회계(hq.ledger.update / hq.ledger.manage) 권한 보유자에게만 허용"""
+
+    def has_permission(self, request, view):
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        if not request.user or not request.user.is_authenticated:
+            return False
+        if request.user.is_superuser:
+            return True
+        hq_perms = HqProjectModulePermission._get_all_hq_user_permissions(request.user, request)
+        return 'hq.ledger.manage' in hq_perms or 'hq.ledger.update' in hq_perms
 
 
 class AccountSubD3ViewSet(viewsets.ModelViewSet):
     queryset = AccountSubD3.objects.select_related('sort', 'd2').all()
     serializer_class = AccountSubD3Serializer
-    permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly)
-    pagination_class = PageNumberPaginationTwoHundred
+    permission_classes = (permissions.IsAuthenticated, IsHqLedgerUpdateOrReadOnly)
+    pagination_class = PageNumberPaginationFiveHundred
     filterset_fields = ('sort', 'd2__d1', 'd2', 'is_hide', 'is_special')
     http_method_names = ['get', 'patch', 'head', 'options']
-
-    def perform_update(self, serializer):
-        user = self.request.user
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
-            from apiV1.permissions.ibs_perms import HqProjectModulePermission
-            hq_perms = HqProjectModulePermission._get_all_hq_user_permissions(user, self.request)
-            if 'ledger.com_update' not in hq_perms:
-                raise PermissionDenied('본사 회계 계정을 수정할 권한(ledger.com_update)이 없습니다.')
-        serializer.save()
 
 
 class ProjectAccountD2ViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = ProjectAccountD2.objects.select_related('d1').all()
-    pagination_class = PageNumberPaginationTwenty
+    pagination_class = PageNumberPaginationOneHundred
     serializer_class = ProjectAccountD2Serializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly)
     filterset_fields = ('d1__sorts', 'd1')
@@ -100,7 +142,7 @@ class ProjectAccountD2ViewSet(viewsets.ReadOnlyModelViewSet):
 
 class ProjectAccountD3ViewSet(viewsets.ReadOnlyModelViewSet):
     queryset = ProjectAccountD3.objects.select_related('sort', 'd2').all()
-    pagination_class = PageNumberPaginationOneHundred
+    pagination_class = PageNumberPaginationThreeHundred
     serializer_class = ProjectAccountD3Serializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly)
     filterset_fields = ('sort', 'd2__d1', 'd2')
@@ -119,7 +161,7 @@ class UserWidgetConfigViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def create(self, request, *args, **kwargs):
-        # [M-1] 동시성 요청 시 OneToOne 충돌을 방어하기 위해 select_for_update() 적용
+        # [M-1] 동시성 요청 시 OneToOne 충돌을 방어하기 위해 select_for_update() + 세이브포인트 적용
         instance = UserWidgetConfig.objects.select_for_update().filter(user=request.user).first()
         if instance:
             serializer = self.get_serializer(instance, data=request.data, partial=True)
@@ -127,7 +169,8 @@ class UserWidgetConfigViewSet(viewsets.ModelViewSet):
             serializer.save()
             return Response(serializer.data, status=status.HTTP_200_OK)
         try:
-            return super().create(request, *args, **kwargs)
+            with transaction.atomic():
+                return super().create(request, *args, **kwargs)
         except IntegrityError:
             instance = UserWidgetConfig.objects.select_for_update().get(user=request.user)
             serializer = self.get_serializer(instance, data=request.data, partial=True)
@@ -140,31 +183,36 @@ class WiseSayViewSet(viewsets.ModelViewSet):
     queryset = WiseSaying.objects.all().order_by('id')
     serializer_class = WiseSaySerializer
     pagination_class = PageNumberPaginationThreeHundred
-    permission_classes = (permissions.IsAuthenticated, IsStaffOrReadOnly)
+    permission_classes = (permissions.IsAuthenticated, IsWorkManagerReadOnly)
 
 
-class IsSuperUserOrPublicReadOnly(permissions.BasePermission):
-    def has_permission(self, request, view):
-        if request.method in permissions.SAFE_METHODS:
-            return True
-        return bool(request.user and request.user.is_authenticated and request.user.is_superuser)
+class CompanyPhilosophyPublicThrottle(SimpleRateThrottle):
+    """공개 기업철학 조회 엔드포인트 전용 IP 기반 스로틀 (로그인 anon 버킷과 격리)"""
+    scope = 'company_philosophy_public'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {
+            'scope': self.scope,
+            'ident': self.get_ident(request),
+        }
 
 
 class CompanyPhilosophyViewSet(viewsets.ModelViewSet):
     queryset = CompanyPhilosophy.objects.all()
     serializer_class = CompanyPhilosophySerializer
-    permission_classes = (IsSuperUserOrPublicReadOnly,)
+    permission_classes = (IsSuperUserOnly,)
 
-    def get_authenticators(self):
-        # 로그인 전 화면에서도 만료 토큰/쿠키로 인한 401 차단 없이 공개 조회 허용
-        if getattr(self, 'request', None) and self.request.method in permissions.SAFE_METHODS:
-            return []
-        return super().get_authenticators()
-
-    @action(detail=False, methods=['get'], url_path='current')
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='current',
+        authentication_classes=[],
+        permission_classes=[permissions.AllowAny],
+        throttle_classes=[CompanyPhilosophyPublicThrottle],
+    )
     def current(self, request):
         instance = CompanyPhilosophy.objects.filter(is_active=True).first()
         if instance:
             return Response(self.get_serializer(instance).data)
-        return Response(DEFAULT_COMPANY_PHILOSOPHY)
+        return Response(copy.deepcopy(DEFAULT_COMPANY_PHILOSOPHY))
 

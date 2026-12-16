@@ -31,13 +31,18 @@ class IsWorkManagerReadOnly(permissions.BasePermission):
         return bool(request.user.is_superuser or getattr(request.user, 'work_manager', False))
 
 
+def _has_active_staff(user):
+    staff = getattr(user, 'staff', None)
+    return staff is not None and getattr(staff, 'status', None) != '4'
+
+
 class IsStaffOnly(permissions.BasePermission):
     def has_permission(self, request, view):
         if not request.user or not request.user.is_authenticated:
             return False
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
-        return request.user.member_set.filter(project__type='1').exists()
+        return request.user.member_set.filter(project__type='1').exclude(project__status='9').exists()
 
 
 class IsStaffOrReadOnly(permissions.BasePermission):
@@ -49,8 +54,8 @@ class IsStaffOrReadOnly(permissions.BasePermission):
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
         return (
-            getattr(request.user, 'staff', None) is not None or
-            request.user.member_set.filter(project__type='1').exists()
+            _has_active_staff(request.user) or
+            request.user.member_set.filter(project__type='1').exclude(project__status='9').exists()
         )
 
 
@@ -60,7 +65,7 @@ class IsProjectStaffOnly(permissions.BasePermission):
             return False
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
-        return request.user.member_set.exists()
+        return request.user.member_set.exclude(project__status='9').exists()
 
 
 class IsProjectStaffOrReadOnly(permissions.BasePermission):
@@ -71,7 +76,7 @@ class IsProjectStaffOrReadOnly(permissions.BasePermission):
             return False
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
-        return request.user.member_set.exists()
+        return request.user.member_set.exclude(project__status='9').exists()
 
 
 class IsOwnerOnly(permissions.BasePermission):
@@ -98,7 +103,7 @@ class IsCreatorOrReadOnly(permissions.BasePermission):
             return False
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
-        return request.user.member_set.exists()
+        return request.user.member_set.exclude(project__status='9').exists()
 
     def has_object_permission(self, request, view, obj):
         if request.method in permissions.SAFE_METHODS:

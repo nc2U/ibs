@@ -88,10 +88,14 @@
         </div>
     </form>
 
+    <form id="pass-create-project-form" method="post" action="{% url 'install:pass_create_project' %}" class="d-none">
+        {% csrf_token %}
+    </form>
+
     <script>
       function pass_create_project() {
         if (confirm('사이트에서 필요 시 프로젝트를 생성할 수 있습니다. 프로젝트 생성을 건너뛰시겠습니까?')) {
-          location.replace('{% url 'install:pass_create_project' %}')
+          document.getElementById('pass-create-project-form').submit()
         }
       }
 

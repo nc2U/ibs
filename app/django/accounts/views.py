@@ -1,12 +1,13 @@
 import os
 import subprocess
 
-from django import forms
 from django.core.management import call_command
 from django.shortcuts import render, redirect
+from django.views.decorators.http import require_POST
 
 from company.models import Company
 from ibs.models import ProjectAccountD3
+from ibs.views import is_installation_complete
 from project.models import Project
 from work.models import Role, Tracker
 from work.models.project import IssueProject, Module
@@ -14,13 +15,12 @@ from .models import User
 
 
 def install_check_step(request):
+    if is_installation_complete():
+        return redirect('/')
+
     is_superuser = User.objects.filter(is_superuser=True).exists()
     is_company = Company.objects.exists()
     is_project = Project.objects.exists()
-
-    is_d3 = ProjectAccountD3.objects.exists()
-    if is_d3:
-        return redirect('/')
 
     if not is_superuser:
         return redirect('/install/create/superuser/')
@@ -33,8 +33,7 @@ def install_check_step(request):
 
 
 def create_superuser(request):
-    is_d3 = ProjectAccountD3.objects.exists()
-    if is_d3:
+    if is_installation_complete():
         return redirect('/')
     is_superuser = User.objects.filter(is_superuser=True).exists()
     if is_superuser:
@@ -58,8 +57,7 @@ def create_superuser(request):
 
 
 def create_company(request):
-    is_d3 = ProjectAccountD3.objects.exists()
-    if is_d3:
+    if is_installation_complete():
         return redirect('/')
     is_superuser = User.objects.filter(is_superuser=True).exists()
     if not is_superuser:
@@ -96,12 +94,14 @@ def load_seed_data():
 
 
 def create_project(request):
-    d3 = ProjectAccountD3.objects.exists()
-    if d3 or Project.objects.exists():
+    if is_installation_complete() or Project.objects.exists():
         return redirect('/')
     if not Company.objects.exists():
         return redirect('/install/create/company/')
+    if not User.objects.filter(is_superuser=True).exists():
+        return redirect('/install/create/superuser/')
 
+    d3 = ProjectAccountD3.objects.exists()
     if not d3:
         load_seed_data()
 
@@ -171,7 +171,12 @@ def create_project(request):
         return render(request, 'install/create_project.html', {'companies': companies})
 
 
+@require_POST
 def pass_create_project(request):
+    if not User.objects.filter(is_superuser=True).exists():
+        return redirect('/install/create/superuser/')
+    if not Company.objects.exists():
+        return redirect('/install/create/company/')
     d3 = ProjectAccountD3.objects.exists()
     if not d3:
         load_seed_data()

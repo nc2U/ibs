@@ -120,10 +120,22 @@ class WiseSayViewSetTest(TestCase):
         del_res = self.client.delete(f'/api/v1/wise-say/{self.wise.pk}/')
         self.assertEqual(del_res.status_code, status.HTTP_403_FORBIDDEN)
 
-    def test_staff_user_create_and_delete(self):
-        """스태프 유저는 등록 및 삭제 가능"""
+    def test_staff_user_blocked_and_work_manager_allowed(self):
+        """[M-3] 일반 스태프는 명언 등록/삭제 차단(403), work_manager/superuser는 허용"""
         self.client.force_authenticate(user=self.staff_user)
 
+        denied_post = self.client.post('/api/v1/wise-say/', {
+            'saying_ko': '직원 명언', 'saying_en': 'Staff quote', 'spoked_by': '직원'
+        })
+        self.assertEqual(denied_post.status_code, status.HTTP_403_FORBIDDEN)
+
+        denied_del = self.client.delete(f'/api/v1/wise-say/{self.wise.pk}/')
+        self.assertEqual(denied_del.status_code, status.HTTP_403_FORBIDDEN)
+
+        work_mgr = User.objects.create_user(
+            username='wise_mgr', email='wisemgr@wise.com', password='password123', work_manager=True
+        )
+        self.client.force_authenticate(user=work_mgr)
         post_res = self.client.post('/api/v1/wise-say/', {
             'saying_ko': '새 명언', 'saying_en': 'New quote', 'spoked_by': '작성자'
         })
@@ -233,24 +245,52 @@ class CalendarScheduleViewSetTest(TestCase):
         )
 
     def test_schedule_title_search(self):
-        """일정 제목(title) 검색 기능 검증"""
-        self.client.force_authenticate(user=self.normal_user)
+        """일정 제목(title) 검색 기능 및 creator 이메일 비노출 검증"""
+        self.client.force_authenticate(user=self.project_staff)
 
         res = self.client.get('/api/v1/schedule/?search=공정회의')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         results = res.data['results']
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]['title'], '2026년 주간공정회의')
+        self.assertNotIn('email', results[0]['creator'])
 
     def test_schedule_date_search(self):
         """일정 일자(start_date) 검색 기능 검증"""
-        self.client.force_authenticate(user=self.normal_user)
+        self.client.force_authenticate(user=self.project_staff)
 
         res = self.client.get('/api/v1/schedule/?search=2026-09-25')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         results = res.data['results']
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]['title'], '프로젝트 안전점검')
+
+    def test_schedule_tenant_isolation(self):
+        """[H-6] 소속 회사/워크스페이스가 없는 사용자 및 타사 멤버는 타사 일정을 조회할 수 없음"""
+        # 1. 무소속 normal_user는 어떤 타인 일정도 조회 불가
+        self.client.force_authenticate(user=self.normal_user)
+        res_normal = self.client.get('/api/v1/schedule/')
+        self.assertEqual(res_normal.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_normal.data['results']), 0)
+
+        # 2. 타사(company2) 소속 사용자는 company1 소속 project_staff 일정(schedule2)을 조회 불가
+        other_company = Company.objects.create(name='타사건설')
+        other_user = User.objects.create_user(
+            username='other_co_user', email='otherco@cal.com', password='password123'
+        )
+        other_proj = IssueProject.objects.create(
+            company=other_company, name='타사 프로젝트', slug='other-cal-proj', type='2', creator=self.admin
+        )
+        Member.objects.create(project=other_proj, user=other_user)
+        self.client.force_authenticate(user=other_user)
+        res_other = self.client.get('/api/v1/schedule/')
+        self.assertEqual(res_other.status_code, status.HTTP_200_OK)
+        pks = [item['pk'] for item in res_other.data['results']]
+        self.assertNotIn(self.schedule2.pk, pks)
+        self.assertEqual(
+            self.client.get(f'/api/v1/schedule/{self.schedule2.pk}/').status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
 
     def test_schedule_create_permission(self):
         """일반 유저는 일정 등록 차단, 프로젝트 스태프는 등록 허용 및 creator 자동 설정"""
@@ -271,7 +311,7 @@ class CalendarScheduleViewSetTest(TestCase):
 
     def test_schedule_date_range_filter(self):
         """[M-2] 캘린더 일정 날짜 범위 필터(CalendarScheduleFilterSet) 검증"""
-        self.client.force_authenticate(user=self.normal_user)
+        self.client.force_authenticate(user=self.project_staff)
 
         # 9월 20일 ~ 9월 22일 범위 조회 -> schedule1 (2026-09-20) 포함, schedule2 (2026-09-25) 제외
         res = self.client.get('/api/v1/schedule/?start_date_from=2026-09-20&start_date_to=2026-09-22')
@@ -537,7 +577,9 @@ class IbsAdminQueryOptimizationTest(TestCase):
         self.assertGreaterEqual(cal_searched.count(), 1)
 
     def test_account_sub_d3_master_fields_protected_and_staff_blocked(self):
-        """본사 세부계정(AccountSubD3) PATCH 시 권한 없는 일반 직원 차단 및 마스터 필드(code/name) 변조 방지 검증"""
+        """[C-2] 본사 세부계정(AccountSubD3) PATCH 시 권한 없는 직원/work_manager 차단, hq.ledger.update 허용, 마스터 필드 보호"""
+        from work.models.project import Role, Permission
+
         client = APIClient()
         company = Company.objects.create(name='회계테스트사')
         staff_no_perm = User.objects.create_user(
@@ -547,24 +589,53 @@ class IbsAdminQueryOptimizationTest(TestCase):
             company=company, user=staff_no_perm, name='일반사원',
             id_number='900101-1234567', personal_phone='010-1111-2222', date_join='2024-01-01'
         )
+        work_mgr_no_hq = User.objects.create_user(
+            username='wm_no_hq', email='wm@acc.com', password='password123', work_manager=True
+        )
+        hq_acc_user = User.objects.create_user(
+            username='hq_acc_user', email='hqacc@acc.com', password='password123'
+        )
+        perm = Permission.objects.create(module='ledger', code='hq.ledger.update', name='본사원장수정', is_for_hq=True)
+        role = Role.objects.create(name='본사회계담당_d3', creator=self.admin)
+        role.permissions.add(perm)
+        hq_proj = IssueProject.objects.create(
+            company=company, name='회계테스트본사', slug='acc-hq-ws', type='1', creator=self.admin
+        )
+        m = Member.objects.create(project=hq_proj, user=hq_acc_user)
+        m.roles.add(role)
 
-        # 1. 회계 권한(ledger.com_update) 없는 일반 사원이 PATCH 시도 -> 403 차단
+        # 1. 회계 권한(hq.ledger.update) 없는 일반 사원 및 work_manager PATCH 시도 -> 403 차단
         client.force_authenticate(user=staff_no_perm)
         res_denied = client.patch(f'/api/v1/account-depth3/{self.d3.pk}/', {'is_hide': True}, format='json')
         self.assertEqual(res_denied.status_code, status.HTTP_403_FORBIDDEN)
 
-        # 2. 관리자가 PATCH로 is_hide와 함께 code, name 변조 시도 -> is_hide만 반영되고 code/name은 보호됨
-        client.force_authenticate(user=self.admin)
-        res_admin = client.patch(
+        client.force_authenticate(user=work_mgr_no_hq)
+        res_wm_denied = client.patch(f'/api/v1/account-depth3/{self.d3.pk}/', {'is_hide': True}, format='json')
+        self.assertEqual(res_wm_denied.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. hq.ledger.update 보유 본사 담당자 PATCH -> 성공 및 마스터 필드 보호
+        client.force_authenticate(user=hq_acc_user)
+        res_hq = client.patch(
             f'/api/v1/account-depth3/{self.d3.pk}/',
             {'is_hide': True, 'code': '999', 'name': '변조된계정명'},
             format='json',
         )
-        self.assertEqual(res_admin.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_hq.status_code, status.HTTP_200_OK)
         self.d3.refresh_from_db()
         self.assertTrue(self.d3.is_hide)
         self.assertEqual(self.d3.code, '211')
         self.assertEqual(self.d3.name, '외상매입금')
+
+        # 3. 관리자(superuser) PATCH 확인
+        client.force_authenticate(user=self.admin)
+        res_admin = client.patch(
+            f'/api/v1/account-depth3/{self.d3.pk}/',
+            {'is_hide': False},
+            format='json',
+        )
+        self.assertEqual(res_admin.status_code, status.HTTP_200_OK)
+        self.d3.refresh_from_db()
+        self.assertFalse(self.d3.is_hide)
 
     def test_schedule_kst_midnight_date_extraction_and_clean(self):
         """한국 시간(UTC+9) 오전 01:00 시간제 일정의 start_date가 UTC 전날로 밀리지 않고 당일로 저장되는지 검증"""
@@ -619,7 +690,7 @@ class IbsAdminQueryOptimizationTest(TestCase):
 
         company = Company.objects.create(name='잠금본사테스트')
         user = User.objects.create_user(username='locked_hq_user', email='lhq@test.com', password='password123')
-        perm = Permission.objects.create(module='ledger', code='ledger.com_update', name='본사회계수정')
+        perm = Permission.objects.create(module='ledger', code='hq.ledger.update', name='본사회계수정', is_for_hq=True)
         role = Role.objects.create(name='본사회계담당', creator=self.admin)
         role.permissions.add(perm)
 
@@ -630,7 +701,7 @@ class IbsAdminQueryOptimizationTest(TestCase):
         m.roles.add(role)
 
         perms = HqProjectModulePermission._get_all_hq_user_permissions(user)
-        self.assertNotIn('ledger.com_update', perms)
+        self.assertNotIn('hq.ledger.update', perms)
 
 
 class CompanyPhilosophyApiTest(TestCase):
@@ -702,3 +773,297 @@ class CompanyPhilosophyApiTest(TestCase):
         res_current = self.client.get('/api/v1/company-philosophy/current/')
         self.assertEqual(res_current.status_code, status.HTTP_200_OK)
         self.assertEqual(res_current.data['highlighted_value_no'], '02')
+
+
+class IbsAuditHardeningRegressionTest(TestCase):
+    """IBS 앱 정밀검사 취약점 보완 회귀 테스트"""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.client = APIClient()
+        self.admin = User.objects.create_superuser(
+            username='audit_admin', email='audit_admin@test.com', password='password123'
+        )
+        self.user = User.objects.create_user(
+            username='audit_user', email='audit_user@test.com', password='password123'
+        )
+        self.work_mgr = User.objects.create_user(
+            username='audit_wm', email='audit_wm@test.com', password='password123', work_manager=True
+        )
+        self.company = Company.objects.create(name='감사테스트건설')
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_c1_company_philosophy_list_retrieve_blocked_and_current_throttle_isolated(self):
+        """[C-1] list/retrieve는 슈퍼유저 전용, current()는 25회 연속 호출해도 anon(/token/) 버킷을 고갈시키지 않음"""
+        draft = CompanyPhilosophy.objects.create(purpose_headline='비공개 초안', is_active=False)
+
+        # 비인증 list/retrieve 차단 (비활성 초안 노출 방지)
+        self.assertIn(
+            self.client.get('/api/v1/company-philosophy/').status_code,
+            (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
+        )
+        self.assertIn(
+            self.client.get(f'/api/v1/company-philosophy/{draft.pk}/').status_code,
+            (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
+        )
+
+        # 일반 사용자도 list/retrieve 차단 (403)
+        self.client.force_authenticate(user=self.user)
+        self.assertEqual(self.client.get('/api/v1/company-philosophy/').status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(
+            self.client.get(f'/api/v1/company-philosophy/{draft.pk}/').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 비인증으로 current() 25회 연속 호출 -> 모두 200 OK, 이후 /api/v1/token/ 도 429 차단되지 않아야 함
+        self.client.force_authenticate(user=None)
+        for _ in range(25):
+            res = self.client.get('/api/v1/company-philosophy/current/')
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        token_res = self.client.post('/api/v1/token/', {'email': 'nope@test.com', 'password': 'wrong'})
+        self.assertNotEqual(token_res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_c3_user_widget_config_integrity_error_savepoint_recovery(self):
+        """[C-3] UserWidgetConfigViewSet.create에서 동시성 IntegrityError 발생 시 세이브포인트 복구 후 200 반환"""
+        from unittest.mock import patch
+
+        UserWidgetConfig.objects.create(user=self.user, layouts={'lg': []}, visible_widgets=['old'])
+        self.client.force_authenticate(user=self.user)
+
+        with patch.object(
+            UserWidgetConfig.objects,
+            'select_for_update',
+            side_effect=[UserWidgetConfig.objects.none(), UserWidgetConfig.objects.all()],
+        ):
+            res = self.client.post(
+                '/api/v1/user-widget-config/',
+                {'layouts': {'lg': [{'i': 'w1', 'x': 0, 'y': 0, 'w': 2, 'h': 2}]}, 'visible_widgets': ['new'], 'version': 3},
+                format='json',
+            )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        cfg = UserWidgetConfig.objects.get(user=self.user)
+        self.assertEqual(cfg.visible_widgets, ['new'])
+        self.assertEqual(cfg.version, 3)
+
+    def test_c4_m1_hq_permission_fail_closed_and_multiple_hq_workspaces(self):
+        """[C-4/M-1] HqProjectModulePermission은 required_permission=None 쓰기를 차단하고, 복수 type='1' 워크스페이스 권한을 합산 검사"""
+        from types import SimpleNamespace
+        from rest_framework.exceptions import PermissionDenied
+        from rest_framework.test import APIRequestFactory
+        from apiV1.permissions.ibs_perms import HqProjectModulePermission
+        from work.models.project import Role, Permission
+
+        perm = Permission.objects.create(module='docs', code='docs.create', name='문서생성', is_for_hq=True)
+        role = Role.objects.create(name='본사문서생성', creator=self.admin)
+        role.permissions.add(perm)
+
+        hq1 = IssueProject.objects.create(
+            company=self.company, name='본사1', slug='audit-hq-1', type='1', creator=self.admin
+        )
+        hq2 = IssueProject.objects.create(
+            company=self.company, name='본사2', slug='audit-hq-2', type='1', creator=self.admin
+        )
+        m2 = Member.objects.create(project=hq2, user=self.user)
+        m2.roles.add(role)
+
+        perm_cls = HqProjectModulePermission()
+        rf = APIRequestFactory()
+
+        # 1. required_permission=None 인 쓰기 요청은 Fail-Closed 차단
+        req_post = rf.post('/api/v1/dummy/', {'company': self.company.pk})
+        req_post.user = self.user
+        req_post.data = {'company': self.company.pk}
+        req_post.query_params = {}
+        view_none_perm = SimpleNamespace(required_permission=None, queryset=None)
+        with self.assertRaises(PermissionDenied):
+            perm_cls.has_permission(req_post, view_none_perm)
+
+        # 2. 복수 HQ 워크스페이스 중 두 번째(hq2)에 권한이 있으면 허용
+        view_docs_create = SimpleNamespace(required_permission='docs.create', queryset=None)
+        self.assertTrue(perm_cls.has_permission(req_post, view_docs_create))
+        obj = SimpleNamespace(company_id=self.company.pk)
+        self.assertTrue(perm_cls.has_object_permission(req_post, view_docs_create, obj))
+
+        # 3. 두 HQ 워크스페이스가 모두 잠금보관(status='9')이면 슈퍼유저도 차단
+        hq1.status = '9'
+        hq1.save()
+        hq2.status = '9'
+        hq2.save()
+        req_su = rf.get('/api/v1/dummy/', {'company': self.company.pk})
+        req_su.user = self.admin
+        req_su.query_params = {'company': str(self.company.pk)}
+        self.assertFalse(perm_cls.has_permission(req_su, view_docs_create))
+        self.assertFalse(perm_cls.has_object_permission(req_su, view_docs_create, obj))
+
+    def test_h1_account_pagination_capacities(self):
+        """[H-1] 회계 마스터 ViewSet 페이지 크기가 실 데이터를 수용할 수 있는지 검증"""
+        from apiV1.views.ibs import (
+            AccountSubD2ViewSet, AccountSubD3ViewSet, ProjectAccountD2ViewSet, ProjectAccountD3ViewSet
+        )
+        self.assertGreaterEqual(AccountSubD2ViewSet.pagination_class.page_size, 100)
+        self.assertGreaterEqual(AccountSubD3ViewSet.pagination_class.page_size, 500)
+        self.assertGreaterEqual(ProjectAccountD2ViewSet.pagination_class.page_size, 100)
+        self.assertGreaterEqual(ProjectAccountD3ViewSet.pagination_class.page_size, 300)
+
+    def test_h3_account_master_models_protected_on_delete(self):
+        """[H-3] 회계 마스터 계층 삭제 시 on_delete=PROTECT로 연쇄 삭제 차단"""
+        from django.db.models import ProtectedError
+
+        sort = AccountSort.objects.create(name='수입')
+        d1 = AccountSubD1.objects.create(code='100', name='자산', description='자산')
+        d2 = AccountSubD2.objects.create(d1=d1, code='110', name='당좌자산', description='당좌')
+        AccountSubD3.objects.create(sort=sort, d2=d2, code='111', name='현금', description='현금')
+        pro_d2 = ProjectAccountD2.objects.create(d1=d1, code='210', name='도급비', description='도급비')
+        ProjectAccountD3.objects.create(sort=sort, d2=pro_d2, code='211', name='직접공사비', description='직접')
+
+        with self.assertRaises(ProtectedError):
+            d1.delete()
+        with self.assertRaises(ProtectedError):
+            d2.delete()
+        with self.assertRaises(ProtectedError):
+            pro_d2.delete()
+        with self.assertRaises(ProtectedError):
+            sort.delete()
+
+    def test_h4_calendar_schedule_time_date_sync_and_inversion_validation(self):
+        """[H-4] 시간제 일정 PATCH 시 start_date 동기화 및 start_time > end_date 역전 400 차단"""
+        proj = IssueProject.objects.create(
+            company=self.company, name='일정프로젝트', slug='audit-cal-p', type='2', creator=self.admin
+        )
+        Member.objects.create(project=proj, user=self.user)
+        self.client.force_authenticate(user=self.user)
+
+        # 1. 시작일시와 시작일자 모두 누락 시 400
+        res_empty = self.client.post('/api/v1/schedule/', {'title': '빈일정', 'all_day': True}, format='json')
+        self.assertEqual(res_empty.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. start_time(2026-11-10) > end_date(2026-11-05) 역전 차단
+        res_inv = self.client.post(
+            '/api/v1/schedule/',
+            {
+                'title': '역전일정',
+                'all_day': False,
+                'start_time': '2026-11-10T14:00:00+09:00',
+                'end_date': '2026-11-05',
+            },
+            format='json',
+        )
+        self.assertEqual(res_inv.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('end_date', res_inv.data)
+
+        # 3. 시간제 일정 생성 후 PATCH로 start_time/end_time 날짜 변경 시 start_date/end_date 동기화
+        res_ok = self.client.post(
+            '/api/v1/schedule/',
+            {
+                'title': '미팅',
+                'all_day': False,
+                'start_time': '2026-11-04T14:00:00+09:00',
+                'end_time': '2026-11-04T16:00:00+09:00',
+            },
+            format='json',
+        )
+        self.assertEqual(res_ok.status_code, status.HTTP_201_CREATED)
+        pk = res_ok.data['pk']
+
+        res_patch = self.client.patch(
+            f'/api/v1/schedule/{pk}/',
+            {
+                'start_time': '2026-11-12T09:00:00+09:00',
+                'end_time': '2026-11-12T11:00:00+09:00',
+            },
+            format='json',
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_patch.data['start_date'], '2026-11-12')
+        self.assertEqual(res_patch.data['end_date'], '2026-11-12')
+
+    def test_h5_admin_import_export_superuser_only_and_widget_rls(self):
+        """[H-5] Import/Export 슈퍼유저 제한 및 UserWidgetConfigAdmin work_manager 타인 설정 열람 차단"""
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from ibs.admin import CalendarScheduleAdmin, UserWidgetConfigAdmin
+
+        factory = RequestFactory()
+        req_wm = factory.get('/admin/')
+        req_wm.user = self.work_mgr
+
+        cal_admin = CalendarScheduleAdmin(CalendarSchedule, AdminSite())
+        self.assertFalse(cal_admin.has_import_permission(req_wm))
+        self.assertFalse(cal_admin.has_export_permission(req_wm))
+
+        UserWidgetConfig.objects.create(user=self.admin, layouts={}, visible_widgets=[])
+        UserWidgetConfig.objects.create(user=self.work_mgr, layouts={}, visible_widgets=[])
+        cfg_admin = UserWidgetConfigAdmin(UserWidgetConfig, AdminSite())
+        qs_wm = cfg_admin.get_queryset(req_wm)
+        self.assertEqual(list(qs_wm.values_list('user_id', flat=True)), [self.work_mgr.pk])
+
+    def test_m2_retired_staff_and_locked_workspace_member_blocked(self):
+        """[M-2] 퇴직(status='4') 직원 및 잠금(status='9') 워크스페이스 멤버 쓰기 차단"""
+        from rest_framework.test import APIRequestFactory
+        from apiV1.permissions.auth_perms import IsStaffOrReadOnly, IsCreatorOrReadOnly
+
+        rf = APIRequestFactory()
+        retired_user = User.objects.create_user(username='retired', email='ret@test.com', password='password123')
+        Staff.objects.create(
+            company=self.company, user=retired_user, name='퇴직자',
+            id_number='850101-1234567', personal_phone='010-2222-3333', date_join='2020-01-01', status='4'
+        )
+        req_ret = rf.post('/api/v1/dummy/')
+        req_ret.user = retired_user
+        self.assertFalse(IsStaffOrReadOnly().has_permission(req_ret, None))
+
+        locked_user = User.objects.create_user(username='locked_m', email='lm@test.com', password='password123')
+        locked_proj = IssueProject.objects.create(
+            company=self.company, name='잠금WS', slug='audit-locked-ws', type='2', status='9', creator=self.admin
+        )
+        Member.objects.create(project=locked_proj, user=locked_user)
+        req_locked = rf.post('/api/v1/schedule/')
+        req_locked.user = locked_user
+        self.assertFalse(IsCreatorOrReadOnly().has_permission(req_locked, None))
+
+    def test_m4_m5_company_philosophy_and_widget_config_validation(self):
+        """[M-4/M-5] CompanyPhilosophy 다중 활성 동기화/검증 및 UserWidgetConfig 크기/타입 제한"""
+        # 1. CompanyPhilosophy 잘못된 highlighted_value_no / 비어있는 core_values -> 400
+        self.client.force_authenticate(user=self.admin)
+        phil = CompanyPhilosophy.objects.first() or CompanyPhilosophy.objects.create()
+        res_bad_no = self.client.patch(
+            f'/api/v1/company-philosophy/{phil.pk}/',
+            {'highlighted_value_no': '99'},
+            format='json',
+        )
+        self.assertEqual(res_bad_no.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_empty_cv = self.client.patch(
+            f'/api/v1/company-philosophy/{phil.pk}/',
+            {'core_values': []},
+            format='json',
+        )
+        self.assertEqual(res_empty_cv.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. 새 활성 레코드 저장 시 기존 활성 레코드 자동 비활성화
+        phil2 = CompanyPhilosophy.objects.create(purpose_headline='새 철학', is_active=True)
+        phil.refresh_from_db()
+        self.assertFalse(phil.is_active)
+        self.assertTrue(phil2.is_active)
+        self.assertEqual(CompanyPhilosophy.objects.filter(is_active=True).count(), 1)
+
+        # 3. UserWidgetConfig 64KB 초과 layouts 및 비문자열 visible_widgets 차단
+        self.client.force_authenticate(user=self.user)
+        res_huge = self.client.post(
+            '/api/v1/user-widget-config/',
+            {'layouts': {'lg': [{'blob': 'x' * 70000}]}, 'visible_widgets': ['w1']},
+            format='json',
+        )
+        self.assertEqual(res_huge.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_bad_item = self.client.post(
+            '/api/v1/user-widget-config/',
+            {'layouts': {}, 'visible_widgets': [123]},
+            format='json',
+        )
+        self.assertEqual(res_bad_item.status_code, status.HTTP_400_BAD_REQUEST)

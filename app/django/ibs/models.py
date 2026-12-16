@@ -1,6 +1,8 @@
+import json
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.utils import timezone
 
 
@@ -32,7 +34,7 @@ class AccountSubD1(models.Model):
 
 
 class AccountSubD2(models.Model):
-    d1 = models.ForeignKey(AccountSubD1, on_delete=models.CASCADE, related_name='acc_d2s')
+    d1 = models.ForeignKey(AccountSubD1, on_delete=models.PROTECT, related_name='acc_d2s')
     code = models.CharField(max_length=3)
     name = models.CharField(max_length=20, db_index=True)
     description = models.CharField(max_length=50)
@@ -47,8 +49,8 @@ class AccountSubD2(models.Model):
 
 
 class AccountSubD3(models.Model):
-    sort = models.ForeignKey(AccountSort, on_delete=models.CASCADE)
-    d2 = models.ForeignKey(AccountSubD2, on_delete=models.CASCADE, related_name='acc_d3s')
+    sort = models.ForeignKey(AccountSort, on_delete=models.PROTECT)
+    d2 = models.ForeignKey(AccountSubD2, on_delete=models.PROTECT, related_name='acc_d3s')
     code = models.CharField(max_length=3)
     name = models.CharField(max_length=20, db_index=True)
     is_hide = models.BooleanField(default=False)
@@ -65,7 +67,7 @@ class AccountSubD3(models.Model):
 
 
 class ProjectAccountD2(models.Model):
-    d1 = models.ForeignKey(AccountSubD1, on_delete=models.CASCADE, related_name='pro_d2s')
+    d1 = models.ForeignKey(AccountSubD1, on_delete=models.PROTECT, related_name='pro_d2s')
     code = models.CharField(max_length=3)
     name = models.CharField(max_length=20, db_index=True)
     description = models.CharField(max_length=50, blank=True)
@@ -80,8 +82,8 @@ class ProjectAccountD2(models.Model):
 
 
 class ProjectAccountD3(models.Model):
-    sort = models.ForeignKey(AccountSort, on_delete=models.CASCADE)
-    d2 = models.ForeignKey(ProjectAccountD2, on_delete=models.CASCADE, related_name='pro_d3s')
+    sort = models.ForeignKey(AccountSort, on_delete=models.PROTECT)
+    d2 = models.ForeignKey(ProjectAccountD2, on_delete=models.PROTECT, related_name='pro_d3s')
     code = models.CharField(max_length=3)
     is_payment = models.BooleanField(default=False)
     is_related_contract = models.BooleanField(default=False)
@@ -117,11 +119,11 @@ class UserWidgetConfig(models.Model):
 class CalendarSchedule(models.Model):
     title = models.CharField('일정 제목', max_length=100, db_index=True)
     all_day = models.BooleanField(default=True)
-    start_date = models.DateField('시작 일자', null=True, blank=True)
-    end_date = models.DateField('종료 일자', null=True, blank=True)
+    start_date = models.DateField('시작 일자', null=True, blank=True, db_index=True)
+    end_date = models.DateField('종료 일자', null=True, blank=True, db_index=True)
     start_time = models.DateTimeField('시작 시간', null=True, blank=True)
     end_time = models.DateTimeField('종료 시간', null=True, blank=True)
-    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
+    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name='등록자')
     created = models.DateTimeField('등록일시', auto_now_add=True)
     updated = models.DateTimeField('편집일시', auto_now=True)
 
@@ -146,17 +148,41 @@ class CalendarSchedule(models.Model):
 
     def clean(self):
         super().clean()
-        if self.start_date and self.end_date and self.start_date > self.end_date:
+        effective_start_date = self.start_date
+        effective_end_date = self.end_date
+        if not self.all_day:
+            if self.start_time:
+                effective_start_date = self._extract_local_date(self.start_time) or effective_start_date
+            if self.end_time:
+                effective_end_date = self._extract_local_date(self.end_time) or effective_end_date
+        else:
+            if not effective_start_date and self.start_time:
+                effective_start_date = self._extract_local_date(self.start_time)
+            if not effective_end_date and self.end_time:
+                effective_end_date = self._extract_local_date(self.end_time)
+
+        if not effective_start_date and not self.start_time:
+            raise ValidationError({'start_date': '시작 일자 또는 시작 시간 중 하나는 필수입니다.'})
+        if effective_start_date and effective_end_date and effective_start_date > effective_end_date:
             raise ValidationError({'end_date': '종료 일자는 시작 일자 이후여야 합니다.'})
         if not self.all_day and self.start_time and self.end_time and self.start_time > self.end_time:
             raise ValidationError({'end_time': '종료 시간은 시작 시간 이후여야 합니다.'})
 
     def save(self, *args, **kwargs):
-        if not self.start_date and self.start_time:
-            self.start_date = self._extract_local_date(self.start_time)
-
-        if not self.end_date and self.end_time:
-            self.end_date = self._extract_local_date(self.end_time)
+        if not self.all_day:
+            if self.start_time:
+                extracted_start = self._extract_local_date(self.start_time)
+                if extracted_start is not None:
+                    self.start_date = extracted_start
+            if self.end_time:
+                extracted_end = self._extract_local_date(self.end_time)
+                if extracted_end is not None:
+                    self.end_date = extracted_end
+        else:
+            if not self.start_date and self.start_time:
+                self.start_date = self._extract_local_date(self.start_time)
+            if not self.end_date and self.end_time:
+                self.end_date = self._extract_local_date(self.end_time)
 
         super().save(*args, **kwargs)
 
@@ -272,6 +298,41 @@ DEFAULT_COMPANY_PHILOSOPHY = {
 }
 
 
+def validate_company_philosophy_core_values(value):
+    """기업 철학 핵심 가치관 목록의 구조, 크기 및 필수/선택 필드 타입을 검증합니다."""
+    if not isinstance(value, list):
+        raise ValidationError('핵심 가치관 목록(core_values)은 배열(list) 형식이어야 합니다.')
+    if not value:
+        raise ValidationError('핵심 가치관 목록(core_values)은 최소 1개 이상의 항목이 필요합니다.')
+    if len(value) > 20:
+        raise ValidationError('핵심 가치관 목록(core_values)은 최대 20개까지 등록할 수 있습니다.')
+    try:
+        serialized_size = len(json.dumps(value, ensure_ascii=False).encode('utf-8'))
+    except (TypeError, ValueError):
+        raise ValidationError('핵심 가치관 목록(core_values)을 JSON으로 직렬화할 수 없습니다.')
+    if serialized_size > 65536:
+        raise ValidationError('핵심 가치관 목록(core_values)의 크기는 64KB를 초과할 수 없습니다.')
+
+    seen_nos = set()
+    for idx, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise ValidationError(f'{idx}번째 핵심 가치관 항목은 객체(dict)여야 합니다.')
+        for key in ('no', 'title', 'copy'):
+            field_val = item.get(key)
+            if not isinstance(field_val, str) or not field_val.strip():
+                raise ValidationError(f'{idx}번째 핵심 가치관 항목에 {key}(문자열)가 필요합니다.')
+        no_val = item['no'].strip()
+        if no_val in seen_nos:
+            raise ValidationError(f'핵심 가치관 번호({no_val})가 중복되었습니다.')
+        seen_nos.add(no_val)
+        for opt_key in ('en', 'sub', 'desc'):
+            if opt_key in item and item[opt_key] is not None and not isinstance(item[opt_key], str):
+                raise ValidationError(f'{idx}번째 핵심 가치관 항목의 {opt_key} 필드는 문자열이어야 합니다.')
+        if 'quote' in item and item['quote'] is not None and not isinstance(item['quote'], str):
+            raise ValidationError(f'{idx}번째 핵심 가치관 항목의 quote 필드는 문자열 또는 null이어야 합니다.')
+    return value
+
+
 class CompanyPhilosophy(models.Model):
     purpose_label = models.CharField('목적 영문 라벨', max_length=50, default='PURPOSE')
     purpose_title = models.CharField('목적 제목', max_length=50, default='목적')
@@ -306,6 +367,27 @@ class CompanyPhilosophy(models.Model):
 
     def __str__(self):
         return f'{self.purpose_headline} ({self.mission_label})'
+
+    def clean(self):
+        super().clean()
+        try:
+            validate_company_philosophy_core_values(self.core_values)
+        except ValidationError as exc:
+            raise ValidationError({'core_values': exc.messages})
+        pinned_no = (self.highlighted_value_no or '').strip()
+        if pinned_no:
+            valid_nos = {str(item.get('no', '')).strip() for item in self.core_values}
+            if pinned_no not in valid_nos:
+                raise ValidationError({
+                    'highlighted_value_no': f'강조 가치관 번호({pinned_no})가 core_values 목록에 존재하지 않습니다.'
+                })
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+            if self.is_active:
+                CompanyPhilosophy.objects.filter(is_active=True).exclude(pk=self.pk).update(is_active=False)
 
     class Meta:
         ordering = ['-is_active', '-updated_at', '-id']
