@@ -810,95 +810,226 @@ class DocumentPermission(ProjectPermission):
 
 
 class ForumPermission(ProjectPermission):
-    def has_permission(self, request, view):
-        if not super().has_permission(request, view):
+    @staticmethod
+    def _is_forum_manager(forum, user) -> bool:
+        if not forum or not user or not user.is_authenticated:
             return False
+        if hasattr(forum, '_prefetched_objects_cache') and 'manager' in forum._prefetched_objects_cache:
+            return any(m.pk == user.pk for m in forum.manager.all())
+        return forum.manager.filter(pk=user.pk).exists()
 
+    def _resolve_target_for_list(self, request):
+        from forum.models import Forum, Post
+        qp = getattr(request, 'query_params', {})
+        projects = []
+        for key in ('project__slug', 'project', 'forum__project__slug', 'forum__project'):
+            val = qp.get(key)
+            if val is not None and str(val).strip() != '':
+                proj = self.find_project(val, request)
+                projects.append((val, proj))
+        forum_val = qp.get('forum')
+        if forum_val is not None and str(forum_val).strip() != '':
+            try:
+                forum_pk = int(forum_val)
+            except (TypeError, ValueError):
+                forum_pk = None
+            forum_obj = Forum.objects.select_related('project').filter(pk=forum_pk).first() if forum_pk else None
+            projects.append((forum_val, forum_obj.project if forum_obj else None))
+        post_val = qp.get('post')
+        if post_val is not None and str(post_val).strip() != '':
+            try:
+                post_pk = int(post_val)
+            except (TypeError, ValueError):
+                post_pk = None
+            post_obj = Post.objects.select_related('forum__project').filter(pk=post_pk).first() if post_pk else None
+            projects.append((post_val, post_obj.forum.project if post_obj and post_obj.forum else None))
+        return projects
+
+    def has_permission(self, request, view):
         user = request.user
         if not user or not user.is_authenticated:
             return False
 
-        if user.is_superuser or getattr(user, 'work_manager', False):
+        action = getattr(view, 'action', None)
+        if action == 'create' and getattr(view, 'basename', None) == 'forum-post-trash-can':
             return True
 
-        # 게시물/댓글 생성(create) 시 manager_only 포럼 검증
-        if view.action == 'create':
-            forum_id = request.data.get('forum')
-            if forum_id:
-                from forum.models import Forum
-                forum = Forum.objects.filter(pk=forum_id).first()
-                if forum and getattr(forum, 'manager_only', False):
-                    if not forum.manager.filter(pk=user.pk).exists():
+        from forum.models import Forum, PostCategory, Post, PostFile, PostImage, Comment, Tag
+        model = None
+        qs = getattr(view, 'queryset', None)
+        if qs is not None and hasattr(qs, 'model'):
+            model = qs.model
+
+        # 1. 생성(create): 모델별 권위 있는 대상 외래키만 단독 해석하여 미끼 키 스푸핑 차단
+        if action == 'create':
+            data = request.data if isinstance(request.data, dict) else {}
+            target_forum = None
+            target_post = None
+            target_project = None
+
+            if model is Forum:
+                raw_proj = data.get('project')
+                if not raw_proj:
+                    return False
+                target_project = self.find_project(raw_proj, request)
+            elif model in (PostCategory, Tag, Post):
+                raw_forum = data.get('forum')
+                try:
+                    forum_pk = int(raw_forum)
+                except (TypeError, ValueError):
+                    return False
+                target_forum = Forum.objects.select_related('project').prefetch_related('manager').filter(pk=forum_pk).first()
+                target_project = target_forum.project if target_forum else None
+            elif model in (PostFile, PostImage, Comment):
+                raw_post = data.get('post')
+                try:
+                    post_pk = int(raw_post)
+                except (TypeError, ValueError):
+                    return False
+                target_post = (
+                    Post.objects.filter(deleted__isnull=True)
+                    .select_related('forum__project')
+                    .prefetch_related('forum__manager')
+                    .filter(pk=post_pk)
+                    .first()
+                )
+                target_forum = target_post.forum if target_post else None
+                target_project = target_forum.project if target_forum else None
+            else:
+                return False
+
+            if not target_project or target_project.status in ('2', '9'):
+                return False
+            if user.is_superuser:
+                return True
+
+            user_perms = target_project.get_user_permissions(user)
+            required_perm = getattr(view, 'required_permission', None)
+            if not required_perm or required_perm not in user_perms:
+                return False
+
+            is_mgr = self._is_forum_manager(target_forum, user)
+            if model in (Post, Comment, PostFile, PostImage) and target_forum and target_forum.manager_only and not is_mgr:
+                return False
+
+            if model in (PostFile, PostImage) and target_post:
+                if not target_post.can_view_content(user):
+                    return False
+                if 'forum.update' not in user_perms and not is_mgr and target_post.creator_id != user.pk:
+                    return False
+
+            return True
+
+        # 2. 목록 및 비-상세 SAFE_METHODS 조회
+        if action == 'list' or (request.method in permissions.SAFE_METHODS and not getattr(view, 'detail', False)):
+            resolved = self._resolve_target_for_list(request)
+            for raw_val, proj in resolved:
+                if proj is None:
+                    # 잘못된 정수/존재하지 않는 ID는 DjangoFilterBackend/get_queryset에서 처리하거나 400/빈 목록 반환
+                    if str(raw_val).isdigit():
                         return False
-        return True
+                    continue
+                if proj.status == '9':
+                    return False
+                if user.is_superuser or proj.is_public:
+                    continue
+                if 'forum.read' not in proj.get_user_permissions(user):
+                    return False
+            return True
+
+        # 3. 상세 액션(retrieve/update/partial_update/destroy/hit/copy_and_create 등)은 has_object_permission에서 검증
+        if action in ('retrieve', 'update', 'partial_update', 'destroy', 'hit', 'copy_and_create') or getattr(view, 'detail', False):
+            return True
+
+        return False
 
     def has_object_permission(self, request, view, obj):
-        # 1. 기본 프로젝트 레벨 권한 검증
-        if not super().has_object_permission(request, view, obj):
+        user = request.user
+        if not user or not user.is_authenticated:
             return False
 
-        user = request.user
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return True
-
-        from forum.models import Forum, PostCategory, Tag
-        post_obj = getattr(obj, 'post', None)
-        forum = getattr(obj, 'forum', None) or (getattr(post_obj, 'forum', None) if post_obj is not None and hasattr(post_obj, 'forum') else None)
+        from forum.models import Forum, PostCategory, Tag, PostFile, PostImage, Comment
+        post_obj = obj if hasattr(obj, 'is_secret') and hasattr(obj, 'forum') else getattr(obj, 'post', None)
+        forum = getattr(obj, 'forum', None) or (getattr(post_obj, 'forum', None) if post_obj is not None else None)
         if isinstance(obj, Forum):
             forum = obj
-        is_forum_manager = bool(forum and forum.manager.filter(pk=user.pk).exists())
 
         project = self.extract_project(obj)
         if not project:
             return False
 
-        user_perms = project.get_user_permissions(user)
+        action = getattr(view, 'action', None)
+        # 1. 잠금보관(9) 워크스페이스는 슈퍼유저 포함 접근 전면 차단
+        if project.status == '9':
+            return False
 
-        # 2. 조회(SAFE_METHODS) 요청 시 forum.read 권한 엄격히 대조 (레드마인 모델 준수)
-        # 추천/신고(Like/Blame) 뷰셋들의 PATCH/PUT 액션 또한 'forum.read' 권한으로 판별
-        is_like_blame_view = 'like' in view.__class__.__name__.lower() or 'blame' in view.__class__.__name__.lower()
-        if request.method in permissions.SAFE_METHODS or (is_like_blame_view and view.action in ['update', 'partial_update']):
-            if project.is_public:
-                return True
-            required_perm = getattr(view, 'required_permission', 'forum.read') or 'forum.read'
-            return required_perm in user_perms
+        # 2. 닫힘(2) 워크스페이스는 읽기 및 복사 원본 조회만 허용 (수정/삭제/좋아요/신고/조회수 차단)
+        if project.status == '2' and request.method not in permissions.SAFE_METHODS and action != 'copy_and_create':
+            return False
 
-        # 게시판 메타데이터(Forum/PostCategory/Tag) 수정/삭제는 forum.manage 권한 허용
-        if isinstance(obj, (Forum, PostCategory, Tag)) and 'forum.manage' in user_perms:
+        if user.is_superuser:
             return True
 
-        # manager_only 포럼인 경우 포럼 매니저 또는 관리자만 수정/삭제 가능
-        if forum and getattr(forum, 'manager_only', False):
-            if not is_forum_manager:
+        user_perms = project.get_user_permissions(user)
+        is_forum_manager = self._is_forum_manager(forum, user)
+        is_like_blame_view = 'like' in view.__class__.__name__.lower() or 'blame' in view.__class__.__name__.lower()
+
+        # 3. 조회 및 읽기 기반 액션 (SAFE_METHODS, hit, copy_and_create 원본조회, Like/Blame)
+        if (
+            request.method in permissions.SAFE_METHODS
+            or action in ('hit', 'copy_and_create')
+            or (is_like_blame_view and action in ('update', 'partial_update'))
+        ):
+            if not (project.is_public or 'forum.read' in user_perms):
+                return False
+            if isinstance(obj, (PostFile, PostImage)) and post_obj is not None:
+                if not post_obj.can_view_content(user):
+                    return False
+            if is_like_blame_view:
+                if post_obj is not None and isinstance(obj, Comment):
+                    return obj.can_view_content(user)
+                if hasattr(obj, 'can_view_content'):
+                    return obj.can_view_content(user)
+            return True
+
+        # 4. 게시판 메타데이터(Forum/PostCategory/Tag) 수정/삭제는 forum.manage 권한 허용
+        if isinstance(obj, (Forum, PostCategory, Tag)):
+            return 'forum.manage' in user_perms
+
+        # 5. manager_only 포럼인 경우 포럼 매니저만 수정/삭제 가능
+        if forum and getattr(forum, 'manager_only', False) and not is_forum_manager:
+            return False
+
+        # 6. 비밀/블라인드 게시글 및 첨부/댓글 비인가 수정/삭제 차단
+        if post_obj is not None and not isinstance(obj, Comment):
+            if post_obj.is_blind and not is_forum_manager:
+                return False
+            if post_obj.is_secret and not (is_forum_manager or post_obj.creator_id == user.pk):
                 return False
 
-        creator = (
-            getattr(obj, 'creator', None)
-            or getattr(obj, 'author', None)
-            or (getattr(post_obj, 'creator', None) if post_obj is not None and hasattr(post_obj, 'creator') else None)
+        creator_id = (
+            getattr(obj, 'creator_id', None)
+            or getattr(getattr(obj, 'author', None), 'pk', None)
+            or (getattr(post_obj, 'creator_id', None) if post_obj is not None else None)
         )
 
-        # 3. 수정 권한 제어
-        if view.action in ['update', 'partial_update']:
-            if 'forum.update' in user_perms or is_forum_manager:
+        # 7. 수정 권한 제어
+        if action in ('update', 'partial_update'):
+            if is_forum_manager or 'forum.update' in user_perms:
                 return True
-            if 'forum.own_update' in user_perms:
-                # 본인의 글(Post/Comment/첨부물)인지 확인
-                if creator == user:
-                    return True
+            if 'forum.own_update' in user_perms and creator_id == user.pk:
+                return True
             return False
 
-        # 4. 삭제 권한 제어
-        if view.action == 'destroy':
-            if 'forum.delete' in user_perms or is_forum_manager:
+        # 8. 삭제 권한 제어
+        if action == 'destroy':
+            if is_forum_manager or 'forum.delete' in user_perms:
                 return True
-            if 'forum.own_delete' in user_perms:
-                # 본인의 글(Post/Comment/첨부물)인지 확인
-                if creator == user:
-                    return True
+            if 'forum.own_delete' in user_perms and creator_id == user.pk:
+                return True
             return False
 
-        return True
+        return False
 
 
 class QueryPermission(ProjectPermission):

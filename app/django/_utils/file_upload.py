@@ -7,10 +7,18 @@ Django 6.0과 Python 3.14 환경에서 한글 파일명 인코딩 문제를 해�
 
 import hashlib
 import os
+import re
 import uuid
 
 import magic
 from django.utils import timezone
+
+_SAFE_EXT_RE = re.compile(r'^\.[A-Za-z0-9]{1,15}$')
+
+
+def _sanitize_ext(filename: str) -> str:
+    _, ext = os.path.splitext(filename or '')
+    return ext if _SAFE_EXT_RE.match(ext) else ''
 
 
 def generate_safe_filename(original_filename, base_path='files', include_microseconds=True):
@@ -30,8 +38,7 @@ def generate_safe_filename(original_filename, base_path='files', include_microse
         '20251211_081530_123456_a1b2c3d4.txt'
     """
     try:
-        # 파일 확장자 추출
-        name, ext = os.path.splitext(original_filename)
+        ext = _sanitize_ext(original_filename)
 
         # 원본 파일명의 해시 생성 (고유성 보장)
         filename_hash = hashlib.md5(original_filename.encode('utf-8')).hexdigest()[:8]
@@ -49,7 +56,7 @@ def generate_safe_filename(original_filename, base_path='files', include_microse
 
     except Exception:
         # 최종 백업: UUID 사용
-        name, ext = os.path.splitext(original_filename)
+        ext = _sanitize_ext(original_filename)
         return f"{uuid.uuid4().hex}{ext}"
 
 
@@ -132,6 +139,13 @@ def get_project_upload_path(instance, filename, subfolder=''):
             project_slug = instance.issue.project.slug
         elif hasattr(instance, 'meeting') and hasattr(instance.meeting, 'project'):
             project_slug = instance.meeting.project.slug
+        elif (
+            hasattr(instance, 'post')
+            and getattr(instance, 'post', None)
+            and getattr(instance.post, 'forum', None)
+            and getattr(instance.post.forum, 'project', None)
+        ):
+            project_slug = instance.post.forum.project.slug
         # 기본 slug 생성
         else:
             project_slug = 'default-project'
@@ -241,6 +255,12 @@ def populate_file_meta(instance, file_field='file', name_field='file_name', type
         name_prop = getattr(file_obj, 'name', None)
         filename = name_prop.split('/')[-1] if name_prop else ''
 
+    try:
+        name_max_len = instance._meta.get_field(name_field).max_length
+    except Exception:
+        name_max_len = None
+    if name_max_len and filename:
+        filename = filename[:name_max_len]
     setattr(instance, name_field, filename)
 
     mime = magic.Magic(mime=True)
@@ -250,12 +270,19 @@ def populate_file_meta(instance, file_field='file', name_field='file_name', type
             file_pos = file_obj.tell()  # 현재 파일 커서 위치 백업
             file_type = mime.from_buffer(file_obj.read(2048))  # 2048바이트면 충분
             file_obj.seek(file_pos)  # 원래 위치로 복구
-        elif hasattr(file_obj, 'read'):
+        elif hasattr(file_obj, 'read') and hasattr(file_obj, 'seek'):
             file_type = mime.from_buffer(file_obj.read(2048))
+            file_obj.seek(0)
     except Exception:
         pass
 
     file_size = getattr(file_obj, 'size', 0)
 
+    try:
+        type_max_len = instance._meta.get_field(type_field).max_length
+    except Exception:
+        type_max_len = None
+    if type_max_len and file_type:
+        file_type = file_type[:type_max_len]
     setattr(instance, type_field, file_type)
     setattr(instance, size_field, file_size)

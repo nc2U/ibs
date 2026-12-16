@@ -10,8 +10,9 @@ logger = logging.getLogger(__name__)
 
 MAX_UPLOAD_FILE_SIZE = 50 * 1024 * 1024  # 50MB
 BLOCKED_UPLOAD_EXTENSIONS = frozenset({
-    '.html', '.htm', '.svg', '.xhtml', '.js', '.mjs',
-    '.exe', '.sh', '.bat', '.cmd', '.ps1', '.php', '.jsp', '.asp', '.aspx',
+    '.html', '.htm', '.svg', '.svgz', '.xhtml', '.xml', '.shtml', '.mhtml',
+    '.js', '.mjs', '.vbs', '.hta', '.jar', '.py',
+    '.exe', '.sh', '.bat', '.cmd', '.ps1', '.php', '.phtml', '.jsp', '.asp', '.aspx',
 })
 
 
@@ -64,7 +65,7 @@ class FileService:
             }
             if creator is not None:
                 file_data['creator'] = creator
-            if descriptions:
+            if descriptions and hasattr(file_model, 'description'):
                 file_data['description'] = descriptions[i] if i < len(descriptions) else ''
             file_model.objects.create(**file_data)
 
@@ -115,6 +116,8 @@ class FileService:
                         transaction.on_commit(lambda name=old_file_name: default_storage.delete(name))
                 except file_model.DoesNotExist:
                     pass
+                except ValidationError:
+                    raise
                 except Exception as e:
                     logger.error("파일 처리 중 오류 발생: %s", e)
 
@@ -134,7 +137,7 @@ class FileService:
                         meeting_file.file_name = ''
 
                 edit_file_desc = initial_data.get('edit_file_desc')
-                if edit_file_desc is not None:
+                if edit_file_desc is not None and hasattr(meeting_file, 'description'):
                     meeting_file.description = edit_file_desc
 
                 if creator is not None:
@@ -146,6 +149,8 @@ class FileService:
                     transaction.on_commit(lambda name=old_file_name: default_storage.delete(name))
             except file_model.DoesNotExist:
                 pass
+            except ValidationError:
+                raise
             except Exception as e:
                 logger.error("단일 파일 수정 중 오류 발생: %s", e)
 

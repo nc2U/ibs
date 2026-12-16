@@ -375,6 +375,7 @@ class SearchViewSet(viewsets.ModelViewSet):
 
     @staticmethod
     def _search_posts(user, q, scope, slug, title_only, attach_mode):
+        from apiV1.permissions._utils import build_accessible_post_queryset, get_issue_project_ids_with_permission
         from apiV1.serializers.work.search import PostSearchSerializer
         from forum.models import Post
 
@@ -393,31 +394,27 @@ class SearchViewSet(viewsets.ModelViewSet):
             else:
                 q_expr = Q(title__icontains=q) | Q(content__icontains=q)
 
-        # 소프트 딜리트 필터, 검색 가능 게시판(forum__search_able=True), 프로젝트 활성 상태(status='1')
-        qs = Post.objects.filter(
+        # 소프트 딜리트 필터, 검색 가능 게시판, 활성 프로젝트, 모듈 활성화, forum.read/비밀/블라인드 통합 필터
+        base_qs = Post.objects.filter(
             q_expr,
-            deleted__isnull=True,
-            forum__search_able=True,
-            forum__project__status='1'
+            forum__project__status='1',
         ).select_related('forum__project', 'creator')
-        if attach_mode in ('2', '3'):
-            qs = qs.distinct()
-
-        # 권한 제어: 공개 프로젝트 OR 멤버십 프로젝트의 게시글 허용 (비밀글/블라인드글 보안 가드)
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
-            qs = qs.filter(
-                Q(forum__project__is_public=True) | Q(forum__project__members__user=user)
-            ).filter(
-                Q(is_secret=False) | Q(creator=user)
-            ).filter(is_blind=False).distinct()
-        else:
+        qs = build_accessible_post_queryset(
+            user,
+            base_qs=base_qs,
+            include_secret_blind_placeholders=False,
+            require_module_enabled=True,
+            search_able_only=True,
+        )
+        if user and user.is_superuser:
             qs = qs.filter(is_blind=False)
 
         if scope == 'project' and slug:
             qs = qs.filter(forum__project__slug=slug)
         elif scope == 'my':
-            qs = qs.filter(forum__project__members__user=user).distinct()
-        return PostSearchSerializer(qs[:25], many=True).data
+            readable_ids = get_issue_project_ids_with_permission(user, 'forum.read')
+            qs = qs.filter(forum__project_id__in=readable_ids)
+        return PostSearchSerializer(qs.distinct()[:25], many=True).data
 
 
 class CustomQueryViewSet(viewsets.ModelViewSet):

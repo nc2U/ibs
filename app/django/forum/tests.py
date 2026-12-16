@@ -247,7 +247,8 @@ class ForumAppSecurityTests(TestCase):
         # 글 삭제 (소프트 삭제)
         self.normal_post.delete()
         post_pk = self.normal_post.pk
-        self.assertTrue(Post.objects.filter(pk=post_pk).exists())
+        self.assertFalse(Post.objects.filter(pk=post_pk).exists())
+        self.assertTrue(Post.all_objects.filter(pk=post_pk).exists())
 
         # 관리자 계정으로 휴지통에서 영구 삭제 실행
         self.client.force_authenticate(user=self.admin_user)
@@ -255,7 +256,7 @@ class ForumAppSecurityTests(TestCase):
         self.assertEqual(res_del.status_code, status.HTTP_204_NO_CONTENT)
 
         # 실제 DB에서 완전히 삭제되었는지 검증 (소프트 삭제가 아니라 영구 삭제)
-        self.assertFalse(Post.objects.filter(pk=post_pk).exists())
+        self.assertFalse(Post.all_objects.filter(pk=post_pk).exists())
 
     def test_forum_admin_query_optimization(self):
         """[M-2] ForumAdmin, PostAdmin, CommentAdmin의 list_select_related 적용으로 외래키 추가 쿼리 0건 검증"""
@@ -453,15 +454,23 @@ class ForumAppSecurityTests(TestCase):
         self.assertIsNone(res_ok.data['category'])
 
     def test_activity_log_secret_masked_and_soft_delete_cleanup(self):
-        """[Privacy] 비밀글 생성 시 활동 로그 본문 마스킹 및 소프트 삭제 시 활동 로그 정리 검증"""
-        # 1. 비밀글의 활동로그 확인
-        secret_activity = ActivityLogEntry.objects.filter(sort='6', target_id=self.secret_post.pk).first()
-        self.assertIsNotNone(secret_activity)
-        self.assertEqual(secret_activity.summary, '비밀글입니다.')
-
-        # 2. 게시글 소프트 삭제 실행 시 활동 로그가 삭제되는지 확인
-        self.secret_post.delete()
+        """[Privacy] 비밀/블라인드 글 활동 로그 미생성 및 사후 비밀전환/소프트 삭제 시 활동 로그 정리 검증"""
+        # 1. 비밀글/블라인드 글은 최초 생성 시에도 ActivityLogEntry 미생성 (원본 제목 유출 차단)
         self.assertFalse(ActivityLogEntry.objects.filter(sort='6', target_id=self.secret_post.pk).exists())
+        self.assertFalse(ActivityLogEntry.objects.filter(sort='6', target_id=self.blind_post.pk).exists())
+
+        # 2. 일반 글 생성 시 활동 로그 생성 -> 비밀 전환/소프트 삭제 시 정리 확인
+        self.assertTrue(ActivityLogEntry.objects.filter(sort='6', target_id=self.normal_post.pk).exists())
+        self.normal_post.is_secret = True
+        self.normal_post.save()
+        self.assertFalse(ActivityLogEntry.objects.filter(sort='6', target_id=self.normal_post.pk).exists())
+
+        normal_2 = Post.objects.create(
+            forum=self.general_forum, title='삭제정리글', content='본문', creator=self.member_user
+        )
+        self.assertTrue(ActivityLogEntry.objects.filter(sort='6', target_id=normal_2.pk).exists())
+        normal_2.delete()
+        self.assertFalse(ActivityLogEntry.objects.filter(sort='6', target_id=normal_2.pk).exists())
 
     def test_tag_viewset_forum_project_isolation_and_permission(self):
         """[Quality] 신규 생성된 태그(게시물 미할당)의 프로젝트 멤버 열람 및 권한 일원화 검증"""
@@ -530,20 +539,19 @@ class ForumAppSecurityTests(TestCase):
         res_create = self.client.post('/api/v1/post-trash-can/', {'title': '불법생성'}, format='json')
         self.assertEqual(res_create.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
 
-        # 2. 제3자 멤버가 휴지통 목록 조회 시 비밀글 본문 마스킹 확인 및 복원/영구삭제 403 차단
+        # 2. 제3자 멤버가 휴지통 목록 조회 시 타인 삭제글 비노출 및 복원/영구삭제 403/404 차단
         self.client.force_authenticate(user=another_member)
         res_list = self.client.get('/api/v1/post-trash-can/')
         self.assertEqual(res_list.status_code, status.HTTP_200_OK)
         items = res_list.data.get('results', res_list.data)
         secret_item = next((i for i in items if i['pk'] == self.secret_post.pk), None)
-        self.assertIsNotNone(secret_item)
-        self.assertEqual(secret_item['content'], '비밀글입니다.')
+        self.assertIsNone(secret_item)
 
         res_restore_denied = self.client.patch(f'/api/v1/post-trash-can/{self.secret_post.pk}/', {}, format='json')
-        self.assertEqual(res_restore_denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn(res_restore_denied.status_code, [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND])
 
         res_del_denied = self.client.delete(f'/api/v1/post-trash-can/{self.secret_post.pk}/')
-        self.assertEqual(res_del_denied.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn(res_del_denied.status_code, [status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND])
 
         # 3. 작성자 본인은 복원 가능 -> 200 OK
         self.client.force_authenticate(user=self.member_user)
@@ -663,3 +671,305 @@ class ForumAppSecurityTests(TestCase):
         cmt_bad = Comment(post=post_2, parent=cmt_1, content='교차댓글', creator=self.member_user)
         with self.assertRaises(ValidationError):
             cmt_bad.clean()
+
+
+class ForumDeepAuditRegressionTests(TestCase):
+    """forum 앱 정밀감사(보안/권한/오라클/순환/스토리지/스크랩/Admin/연동) 회귀 테스트"""
+
+    def setUp(self):
+        from accounts.models import PostScrape, Profile
+        self.client = APIClient()
+        self.PostScrape = PostScrape
+        self.Profile = Profile
+
+        self.company = Company.objects.create(name='감사건설')
+        self.superuser = User.objects.create_superuser(
+            username='f_audit_super', email='fsuper@test.com', password='password123'
+        )
+        self.work_mgr = User.objects.create_user(
+            username='f_audit_wm', email='fwm@test.com', password='password123', work_manager=True
+        )
+        self.member_a = User.objects.create_user(
+            username='f_audit_a', email='fa@test.com', password='password123'
+        )
+        self.no_read_user = User.objects.create_user(
+            username='f_audit_noread', email='fnr@test.com', password='password123'
+        )
+        self.outsider = User.objects.create_user(
+            username='f_audit_out', email='fout@test.com', password='password123'
+        )
+
+        self.perm_read = Permission.objects.create(module='forum', code='forum.read', name='읽기')
+        self.perm_create = Permission.objects.create(module='forum', code='forum.create', name='등록')
+        self.perm_update = Permission.objects.create(module='forum', code='forum.update', name='수정')
+        self.perm_own_update = Permission.objects.create(module='forum', code='forum.own_update', name='본인수정')
+        self.perm_delete = Permission.objects.create(module='forum', code='forum.delete', name='삭제')
+        self.perm_own_delete = Permission.objects.create(module='forum', code='forum.own_delete', name='본인삭제')
+        self.perm_manage = Permission.objects.create(module='forum', code='forum.manage', name='관리')
+
+        self.role_full = Role.objects.create(name='포럼풀', creator=self.superuser)
+        self.role_full.permissions.add(
+            self.perm_read, self.perm_create, self.perm_own_update, self.perm_own_delete, self.perm_manage
+        )
+        self.role_no_read = Role.objects.create(name='포럼읽기없음', creator=self.superuser)
+
+        self.ws_pub = IssueProject.objects.create(
+            company=self.company, name='공개WS', slug='f-pub-ws', is_public=True, type='2', creator=self.superuser
+        )
+        self.ws_priv = IssueProject.objects.create(
+            company=self.company, name='비공개WS', slug='f-priv-ws', is_public=False, type='1', creator=self.superuser
+        )
+        self.ws_locked = IssueProject.objects.create(
+            company=self.company, name='잠금WS', slug='f-lock-ws', is_public=False, type='2', status='9', creator=self.superuser
+        )
+        self.ws_parent = IssueProject.objects.create(
+            company=self.company, name='상위WS', slug='f-parent-ws', is_public=False, type='2', creator=self.superuser
+        )
+        self.ws_child = IssueProject.objects.create(
+            company=self.company, name='상속WS', slug='f-child-ws', is_public=False, type='2',
+            parent=self.ws_parent, is_inherit_members=True, creator=self.superuser
+        )
+
+        Member.objects.create(project=self.ws_pub, user=self.member_a).roles.add(self.role_full)
+        Member.objects.create(project=self.ws_priv, user=self.no_read_user).roles.add(self.role_no_read)
+        Member.objects.create(project=self.ws_priv, user=self.outsider).roles.add(self.role_full)
+        Member.objects.create(project=self.ws_parent, user=self.member_a).roles.add(self.role_full)
+
+        self.forum_pub = Forum.objects.create(project=self.ws_pub, name='공개포럼')
+        self.forum_priv = Forum.objects.create(project=self.ws_priv, name='본사비밀포럼')
+        self.forum_locked = Forum.objects.create(project=self.ws_locked, name='잠금포럼')
+        self.forum_child = Forum.objects.create(project=self.ws_child, name='상속포럼')
+
+        self.post_pub = Post.objects.create(
+            forum=self.forum_pub, title='공개글', content='공개본문', creator=self.member_a
+        )
+        self.post_priv = Post.objects.create(
+            forum=self.forum_priv, title='비공개글제목', content='TopSecretTokenXYZ',
+            is_secret=True, creator=self.outsider
+        )
+        self.post_blind = Post.objects.create(
+            forum=self.forum_pub, title='블라인드비밀제목', content='HiddenModContent999',
+            is_blind=True, creator=self.member_a
+        )
+        self.post_locked = Post.objects.create(
+            forum=self.forum_locked, title='잠금글제목', content='LockedBody777', creator=self.outsider
+        )
+
+    def test_decoy_project_key_and_cross_workspace_reparenting_blocked(self):
+        """미끼 project 키 스푸핑 POST 및 PATCH 부모 FK 이동 차단"""
+        self.client.force_authenticate(user=self.member_a)
+        # 1. project=공개WS, forum=비공개WS 미끼 POST 차단
+        res_decoy_post = self.client.post('/api/v1/post/', {
+            'project': self.ws_pub.slug,
+            'forum': self.forum_priv.pk,
+            'title': '침투',
+            'content': '침투',
+        }, format='json')
+        self.assertEqual(res_decoy_post.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. project=공개WS, post=비공개글 댓글 POST 차단
+        res_decoy_cmt = self.client.post('/api/v1/comment/', {
+            'project': self.ws_pub.slug,
+            'post': self.post_priv.pk,
+            'content': '침투댓글',
+        }, format='json')
+        self.assertEqual(res_decoy_cmt.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. PATCH로 내 글의 forum을 비공개WS/잠금WS로 변경 시도 차단
+        res_move = self.client.patch(f'/api/v1/post/{self.post_pub.pk}/', {
+            'forum': self.forum_priv.pk,
+        }, format='json')
+        self.assertIn(res_move.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN))
+
+        # 4. PATCH로 Forum.project 변경 시도 차단
+        res_move_forum = self.client.patch(f'/api/v1/forum/{self.forum_pub.pk}/', {
+            'project': self.ws_priv.pk,
+        }, format='json')
+        self.assertEqual(res_move_forum.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_post_scrape_rls_search_oracle_and_profile_readonly(self):
+        """PostScrape 비인가/비밀/블라인드/삭제 차단, user 스푸핑 차단, Profile M2M 읽기전용 검증"""
+        self.client.force_authenticate(user=self.member_a)
+        # 1. 타 비공개/블라인드/잠금 글 스크랩 차단
+        for bad_post in (self.post_priv, self.post_blind, self.post_locked):
+            res = self.client.post('/api/v1/post-scrape/', {'post': bad_post.pk}, format='json')
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. 정상 글 스크랩 후 PATCH로 user 변조 시도해도 소유권 불변
+        res_ok = self.client.post('/api/v1/post-scrape/', {'post': self.post_pub.pk, 'title': '내스크랩'}, format='json')
+        self.assertEqual(res_ok.status_code, status.HTTP_201_CREATED)
+        scrape_pk = res_ok.data['pk']
+        self.client.patch(f'/api/v1/post-scrape/{scrape_pk}/', {'user': self.outsider.pk}, format='json')
+        scrape_obj = self.PostScrape.objects.get(pk=scrape_pk)
+        self.assertEqual(scrape_obj.user_id, self.member_a.pk)
+
+        # 3. ProfileSerializer like_posts 초기화 우회 불가
+        self.client.patch(f'/api/v1/post-like/{self.post_pub.pk}/', {}, format='json')
+        profile, _ = self.Profile.objects.get_or_create(user=self.member_a)
+        self.assertTrue(profile.like_posts.filter(pk=self.post_pub.pk).exists())
+        self.client.patch(f'/api/v1/profile/{profile.pk}/', {'like_posts': []}, format='json')
+        profile.refresh_from_db()
+        self.assertTrue(profile.like_posts.filter(pk=self.post_pub.pk).exists())
+
+    def test_mass_assignment_and_prev_next_search_oracle_blocked(self):
+        """Post/Comment/File Mass Assignment 차단 및 prev_pk/search 오라클 차단"""
+        self.client.force_authenticate(user=self.member_a)
+        # 1. 본인 블라인드 글을 PATCH is_blind=False 로 해제 불가 + hit/like/deleted 조작 불가
+        res_patch = self.client.patch(f'/api/v1/post/{self.post_blind.pk}/', {
+            'is_blind': False,
+            'is_notice': True,
+            'hit': 9999,
+            'like': 9999,
+            'deleted': '2026-01-01T00:00:00Z',
+        }, format='json')
+        # member_a is neither superuser nor forum_manager -> blocked at permission/validation
+        self.assertIn(res_patch.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_403_FORBIDDEN))
+        self.post_blind.refresh_from_db()
+        self.assertTrue(self.post_blind.is_blind)
+
+        # 2. 일반 글에서 is_notice=True / hit=9999 / is_blind=True 시도 차단
+        res_normal_patch = self.client.patch(f'/api/v1/post/{self.post_pub.pk}/', {
+            'is_notice': True,
+            'hit': 9999,
+            'deleted': '2026-01-01T00:00:00Z',
+        }, format='json')
+        self.assertEqual(res_normal_patch.status_code, status.HTTP_400_BAD_REQUEST)
+        self.post_pub.refresh_from_db()
+        self.assertIsNone(self.post_pub.deleted)
+        self.assertEqual(self.post_pub.hit, 0)
+
+        # 3. prev_pk / search 오라클 및 비정수 forum 파라미터 500 차단
+        res_oracle = self.client.get(
+            f'/api/v1/post/{self.post_pub.pk}/?forum={self.forum_priv.pk}&search=TopSecretTokenXYZ'
+        )
+        self.assertIn(res_oracle.status_code, (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND))
+
+        res_blind_search = self.client.get('/api/v1/post/?search=HiddenModContent999')
+        self.assertEqual(res_blind_search.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_blind_search.data.get('results', [])), 0)
+
+        res_bad_qp = self.client.get(f'/api/v1/post/{self.post_pub.pk}/?category=notanint')
+        self.assertIn(res_bad_qp.status_code, (status.HTTP_200_OK, status.HTTP_400_BAD_REQUEST))
+
+    def test_comment_cycle_dos_blind_leak_and_storage_path_and_password_hash(self):
+        """댓글 순환 참조 RecursionError 방지, 블라인드 글 댓글 격리, 파일 경로·해시 검증"""
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        # 1. Comment 다단계 순환 참조 (A -> B -> A) API & ORM 차단
+        cmt_a = Comment.objects.create(post=self.post_pub, content='A', creator=self.member_a)
+        cmt_b = Comment.objects.create(post=self.post_pub, content='B', parent=cmt_a, creator=self.member_a)
+        self.client.force_authenticate(user=self.member_a)
+        res_cycle = self.client.patch(f'/api/v1/comment/{cmt_a.pk}/', {'parent': cmt_b.pk}, format='json')
+        self.assertEqual(res_cycle.status_code, status.HTTP_400_BAD_REQUEST)
+        cmt_a.parent = cmt_b
+        with self.assertRaises(DjangoValidationError):
+            cmt_a.save()
+
+        # 2. 블라인드 게시글의 댓글 일반 멤버에게 비노출
+        Comment.objects.create(post=self.post_blind, content='블라인드글댓글', creator=self.member_a)
+        res_blind_cmts = self.client.get(f'/api/v1/comment/?post={self.post_blind.pk}')
+        self.assertEqual(res_blind_cmts.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_blind_cmts.data.get('results', [])), 0)
+
+        # 3. PostFile/PostImage 업로드 경로가 project.slug(f-pub-ws) 하위인지 및 위험 확장자 차단 확인
+        res_xss = self.client.post('/api/v1/post-file/', {
+            'post': self.post_pub.pk,
+            'file': SimpleUploadedFile('xss.html', b'<script>alert(1)</script>', content_type='text/html'),
+        }, format='multipart')
+        self.assertEqual(res_xss.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_ok_file = self.client.post('/api/v1/post-file/', {
+            'post': self.post_pub.pk,
+            'file': SimpleUploadedFile('report.txt', b'hello workspace', content_type='text/plain'),
+        }, format='multipart')
+        self.assertEqual(res_ok_file.status_code, status.HTTP_201_CREATED)
+        pf = PostFile.objects.get(pk=res_ok_file.data['pk'])
+        self.assertIn(f'projects/{self.ws_pub.slug}/forum/files/', pf.file.name)
+
+        # 4. Post.password 자동 해시 저장 및 check_password 검증
+        pw_post = Post.objects.create(
+            forum=self.forum_pub, title='비번글', content='비밀', password='my_raw_password', creator=self.member_a
+        )
+        self.assertNotEqual(pw_post.password, 'my_raw_password')
+        self.assertTrue(pw_post.check_password('my_raw_password'))
+        self.assertFalse(pw_post.check_password('wrong_password'))
+
+    def test_inherit_members_work_manager_hq_isolation_search_and_project_delete(self):
+        """상속 멤버십, work_manager HQ 격리, Search/ActivityLog 격리, Post 존재 워크스페이스 잠금보관 검증"""
+        # 1. 상속 멤버(member_a -> ws_child)는 ws_child 포럼 조회 가능
+        self.client.force_authenticate(user=self.member_a)
+        res_child = self.client.get(f'/api/v1/forum/?project__slug={self.ws_child.slug}')
+        self.assertEqual(res_child.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_child.data.get('results', [])), 1)
+
+        # 2. work_manager는 비소속 HQ(ws_priv) 및 forum.read 없는 no_read_user는 비공개 포럼 조회 불가
+        self.client.force_authenticate(user=self.work_mgr)
+        res_wm = self.client.get('/api/v1/post/')
+        self.assertEqual(res_wm.status_code, status.HTTP_200_OK)
+        wm_pks = [item['pk'] for item in res_wm.data.get('results', [])]
+        self.assertNotIn(self.post_priv.pk, wm_pks)
+
+        self.client.force_authenticate(user=self.no_read_user)
+        res_nr = self.client.get('/api/v1/post/')
+        self.assertEqual(res_nr.status_code, status.HTTP_200_OK)
+        nr_pks = [item['pk'] for item in res_nr.data.get('results', [])]
+        self.assertNotIn(self.post_priv.pk, nr_pks)
+
+        # 3. SearchViewSet & ActivityLogEntryViewSet(sort='6') 기밀글 차단
+        res_search = self.client.get('/api/v1/issue-search/?q=TopSecretTokenXYZ')
+        self.assertEqual(res_search.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_search.data.get('posts', []), [])
+
+        # 4. Post만 존재하는 워크스페이스 삭제 시 ProtectedError 500 대신 status='9' 잠금보관 처리
+        ws_only_post = IssueProject.objects.create(
+            company=self.company, name='포스트만있음', slug='f-only-post', type='2', creator=self.superuser
+        )
+        f_only = Forum.objects.create(project=ws_only_post, name='단독포럼')
+        Post.objects.create(forum=f_only, title='보존글', content='본문', creator=self.member_a)
+
+        self.client.force_authenticate(user=self.superuser)
+        res_del_ws = self.client.delete(f'/api/v1/issue-project/{ws_only_post.slug}/')
+        self.assertEqual(res_del_ws.status_code, status.HTTP_200_OK)
+        ws_only_post.refresh_from_db()
+        self.assertEqual(ws_only_post.status, '9')
+
+    def test_admin_scoping_and_comment_inline_parent_isolation(self):
+        """Django Admin 비슈퍼유저 스코핑, CommentInline parent 격리, PostResource 민감필드 제외 검증"""
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from django.urls import resolve
+        from forum.admin import PostAdmin, CommentAdmin, CommentInline, PostResource
+
+        factory = RequestFactory()
+        # 1. PostResource가 password/ip/device 제외
+        self.assertNotIn('password', PostResource.fields)
+        self.assertNotIn('ip', PostResource.fields)
+        self.assertNotIn('device', PostResource.fields)
+
+        # 2. work_manager는 Admin에서도 비소속 HQ 비밀글 조회 불가 & Import/Export 불가
+        req_wm = factory.get('/admin/')
+        req_wm.user = self.work_mgr
+        post_admin = PostAdmin(Post, AdminSite())
+        qs_wm = post_admin.get_queryset(req_wm)
+        self.assertNotIn(self.post_priv, qs_wm)
+        self.assertNotIn(self.post_blind, qs_wm)
+        self.assertFalse(post_admin.has_export_permission(req_wm))
+        self.assertFalse(post_admin.has_import_permission(req_wm))
+
+        # 3. CommentInline parent queryset이 해당 Post의 댓글로만 제한됨
+        req_change = factory.get(f'/admin/forum/post/{self.post_pub.pk}/change/')
+        req_change.user = self.superuser
+        req_change.resolver_match = type('RM', (), {'kwargs': {'object_id': str(self.post_pub.pk)}})()
+        cmt_other_post = Comment.objects.create(post=self.post_priv, content='타글비밀댓글', secret=True, creator=self.outsider)
+        cmt_pub = Comment.objects.create(post=self.post_pub, content='공개글댓글', creator=self.member_a)
+        inline = CommentInline(Post, AdminSite())
+        parent_field = Comment._meta.get_field('parent')
+        formfield = inline.formfield_for_foreignkey(parent_field, req_change)
+        self.assertIn(cmt_pub, formfield.queryset)
+        self.assertNotIn(cmt_other_post, formfield.queryset)
+
+        # 4. CommentAdmin 비슈퍼유저는 타인 비밀댓글/블라인드글 댓글 조회 불가
+        cmt_admin = CommentAdmin(Comment, AdminSite())
+        self.assertNotIn(cmt_other_post, cmt_admin.get_queryset(req_wm))
+

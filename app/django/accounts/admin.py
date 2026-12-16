@@ -97,8 +97,16 @@ class DocScrapeAdmin(ImportExportMixin, admin.ModelAdmin):
 class PostScrapeAdmin(ImportExportMixin, admin.ModelAdmin):
     list_display = ('pk', 'user', 'post', 'title', 'created')
     list_display_links = ('pk', 'user', 'post')
+    list_select_related = ('user', 'post')
+    raw_id_fields = ('user', 'post')
     list_filter = ('created',)
     search_fields = ('title', 'user__username', 'post__title')
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request).select_related('user', 'post')
+        if request.user.is_superuser:
+            return qs
+        return qs.filter(user=request.user)
 
 
 @admin.register(Todo)

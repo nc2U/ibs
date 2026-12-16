@@ -146,6 +146,9 @@ class PostScrape(models.Model):
     class Meta:
         verbose_name = '04. 게시글 스크랩'
         verbose_name_plural = '04. 게시글 스크랩'
+        constraints = [
+            models.UniqueConstraint(fields=['user', 'post'], name='unique_user_post_scrape'),
+        ]
 
 
 class Todo(models.Model):

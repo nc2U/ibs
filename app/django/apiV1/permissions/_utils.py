@@ -415,3 +415,41 @@ def build_accessible_document_queryset(user, base_qs=None):
     return qs.filter(workspace_q).filter(visibility_q).filter(is_blind=False).distinct()
 
 
+def build_accessible_post_queryset(
+    user,
+    base_qs=None,
+    include_secret_blind_placeholders: bool = False,
+    require_module_enabled: bool = False,
+    search_able_only: bool = False,
+):
+    """사용자 권한·공개범위·비밀/블라인드·잠금 상태를 반영한 Post 쿼리셋 반환"""
+    from django.db.models import Q
+    from forum.models import Post
+
+    qs = (
+        base_qs if base_qs is not None else Post.objects.all()
+    ).filter(deleted__isnull=True).exclude(forum__project__status='9')
+
+    if require_module_enabled:
+        qs = qs.filter(Q(forum__project__module__isnull=True) | Q(forum__project__module__forum=True))
+    if search_able_only:
+        qs = qs.filter(forum__search_able=True)
+
+    if not user or not user.is_authenticated:
+        return qs.none()
+    if user.is_superuser:
+        return qs
+
+    readable_ip_ids = get_issue_project_ids_with_permission(user, 'forum.read')
+    workspace_q = Q(forum__project__is_public=True) | Q(forum__project_id__in=readable_ip_ids)
+    qs = qs.filter(workspace_q)
+
+    if not include_secret_blind_placeholders:
+        qs = qs.filter(
+            (Q(is_blind=False) | Q(forum__manager=user))
+            & (Q(is_secret=False) | Q(creator=user) | Q(forum__manager=user))
+        )
+
+    return qs.distinct()
+
+

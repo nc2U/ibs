@@ -190,13 +190,18 @@ class PostScrapeViewSet(viewsets.ModelViewSet):
     serializer_class = PostScrapeSerializer
     permission_classes = (IsAuthenticated, IsOwnerOnly)
     filterset_fields = ('user',)
-    search_fields = ('title', 'post__title', 'post__content')
+    search_fields = ('title', 'post__title')
 
     def get_queryset(self):
         user = self.request.user
         if not user or not user.is_authenticated:
             return PostScrape.objects.none()
-        qs = PostScrape.objects.select_related('post__forum__project').order_by('-id')
+        from apiV1.permissions._utils import build_accessible_post_queryset
+        accessible_post_ids = build_accessible_post_queryset(user).values_list('pk', flat=True)
+        qs = PostScrape.objects.select_related('post__forum__project').filter(
+            post_id__in=accessible_post_ids,
+            post__deleted__isnull=True,
+        ).exclude(post__forum__project__status='9').order_by('-id')
         if user.is_superuser:
             return qs
         return qs.filter(user=user)

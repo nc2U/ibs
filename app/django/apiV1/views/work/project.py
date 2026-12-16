@@ -196,15 +196,17 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
         # 1. 하위 워크스페이스 parent = None 처리
         instance.issueproject_set.update(parent=None)
 
-        # 2. PROTECT 5개 핵심 데이터 존재 여부 검사
+        # 2. PROTECT 6개 핵심 데이터 존재 여부 검사
         from docs.models import Document, LawsuitCase
+        from forum.models import Post
         has_project = hasattr(instance, 'project')
         has_meetings = instance.meetings.exists() if hasattr(instance, 'meetings') else False
         has_issues = instance.issues.exists() if hasattr(instance, 'issues') else False
         has_docs = Document.all_objects.filter(issue_project=instance).exists()
         has_lawsuits = LawsuitCase.objects.filter(issue_project=instance).exists()
+        has_posts = Post.all_objects.filter(forum__project=instance).exists()
 
-        has_protected_data = has_project or has_meetings or has_issues or has_docs or has_lawsuits
+        has_protected_data = has_project or has_meetings or has_issues or has_docs or has_lawsuits or has_posts
 
         # 3-A. PROTECT 데이터가 존재하는 경우: '잠금보관(status=9)' 처리
         if has_protected_data:
@@ -212,7 +214,7 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
             instance.save()
             return Response({
                 'action': 'archived',
-                'message': "워크스페이스 내에 업무/회의/문서 이력 등이 보존되어 있어 삭제되지 않고 '잠금보관' 처리되었습니다."
+                'message': "워크스페이스 내에 업무/회의/문서/게시판 이력 등이 보존되어 있어 삭제되지 않고 '잠금보관' 처리되었습니다."
             }, status=status.HTTP_200_OK)
 
         # 3-B. PROTECT 데이터가 없는 경우: DB 완전 삭제 (Hard Delete)

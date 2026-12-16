@@ -198,7 +198,7 @@ class ProfileSerializer(serializers.ModelSerializer):
                   'auto_watch_created', 'auto_watch_assigned',
                   'meeting_created_notification', 'meeting_confirmed_notification',
                   'like_posts', 'like_comments', 'blame_posts', 'blame_comments')
-        read_only_fields = ('user',)
+        read_only_fields = ('user', 'like_posts', 'like_comments', 'blame_posts', 'blame_comments')
 
     @transaction.atomic
     def create(self, validated_data):
@@ -305,6 +305,14 @@ class PostInScrapeSerializer(serializers.ModelSerializer):
         model = Post
         fields = ('pk', 'forum', 'forum_name', 'project_slug', 'project_name', 'title')
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        if not instance.can_view_content(user, include_deleted=False):
+            data['title'] = '블라인드 처리된 게시물입니다.' if instance.is_blind else '비밀글입니다.'
+        return data
+
 
 class PostScrapeSerializer(serializers.ModelSerializer):
     post = PostInScrapeSerializer(read_only=True)
@@ -312,15 +320,29 @@ class PostScrapeSerializer(serializers.ModelSerializer):
     class Meta:
         model = PostScrape
         fields = ('pk', 'user', 'post', 'title', 'created')
+        read_only_fields = ('user',)
 
     def create(self, validated_data):
-        post_id = self.initial_data.get('post')
-        if not post_id or not Post.objects.filter(pk=post_id).exists():
+        raw_post_id = self.initial_data.get('post')
+        try:
+            post_id = int(raw_post_id)
+        except (TypeError, ValueError):
             raise serializers.ValidationError({'post': ['유효하지 않은 게시글입니다.']})
-        user = validated_data.get('user')
+
+        user = validated_data.get('user') or (self.context.get('request').user if self.context.get('request') else None)
+        from apiV1.permissions._utils import build_accessible_post_queryset
+        if not build_accessible_post_queryset(user).filter(pk=post_id).exists():
+            raise serializers.ValidationError({'post': ['스크랩할 수 없는 게시글입니다.']})
+
         title = validated_data.get('title', '')
-        scrape = PostScrape(post_id=post_id, user=user, title=title)
-        scrape.save()
+        scrape, created = PostScrape.objects.get_or_create(
+            post_id=post_id,
+            user=user,
+            defaults={'title': title},
+        )
+        if not created and title and scrape.title != title:
+            scrape.title = title
+            scrape.save(update_fields=['title'])
         return scrape
 
 

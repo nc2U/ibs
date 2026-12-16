@@ -43,11 +43,11 @@ def file_cleanup_signals(model, file_field_names=None):
     """
 
     @receiver(pre_save, sender=model)
-    def delete_old_files_on_update(sender, instance, **kwargs):
-        if not instance.pk:
+    def delete_old_files_on_update(sender, instance, raw=False, **kwargs):
+        if raw or not instance.pk:
             return
         try:
-            old_instance = sender.objects.get(pk=instance.pk)
+            old_instance = sender._base_manager.using('default').get(pk=instance.pk)
         except sender.DoesNotExist:
             return
 
