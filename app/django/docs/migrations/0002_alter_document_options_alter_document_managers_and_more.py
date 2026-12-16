@@ -143,14 +143,6 @@ class Migration(migrations.Migration):
             constraint=models.UniqueConstraint(fields=('company', 'receipt_number'), name='unique_inbound_letter_number_per_company'),
         ),
         migrations.AddConstraint(
-            model_name='inboundletter',
-            constraint=models.CheckConstraint(condition=models.Q(('reply_due_date__isnull', True), ('reply_due_date__gte', models.F('received_date')), _connector='OR'), name='inboundletter_due_gte_received'),
-        ),
-        migrations.AddConstraint(
-            model_name='lawsuitcase',
-            constraint=models.CheckConstraint(condition=models.Q(('case_end_date__isnull', True), ('case_start_date__isnull', True), ('case_end_date__gte', models.F('case_start_date')), _connector='OR'), name='lawsuitcase_end_gte_start'),
-        ),
-        migrations.AddConstraint(
             model_name='officialletter',
             constraint=models.UniqueConstraint(fields=('company', 'document_number'), name='unique_official_letter_number_per_company'),
         ),

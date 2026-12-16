@@ -8,7 +8,6 @@ from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import UploadedFile
 from django.db import models, transaction
-from django.db.models import F, Q
 from django.utils import timezone
 
 from _utils.file_cleanup import file_cleanup_signals
@@ -360,12 +359,6 @@ class LawsuitCase(models.Model):
         ordering = ['-case_start_date', '-id']
         verbose_name = '03. 소송사건'
         verbose_name_plural = '03. 소송사건'
-        constraints = [
-            models.CheckConstraint(
-                condition=Q(case_end_date__isnull=True) | Q(case_start_date__isnull=True) | Q(case_end_date__gte=F('case_start_date')),
-                name='lawsuitcase_end_gte_start',
-            ),
-        ]
 
 
 # ============================================================
@@ -818,10 +811,6 @@ class InboundLetter(models.Model):
             models.UniqueConstraint(
                 fields=['company', 'receipt_number'],
                 name='unique_inbound_letter_number_per_company',
-            ),
-            models.CheckConstraint(
-                condition=Q(reply_due_date__isnull=True) | Q(reply_due_date__gte=F('received_date')),
-                name='inboundletter_due_gte_received',
             ),
         ]
 
