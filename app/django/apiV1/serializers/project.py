@@ -39,7 +39,7 @@ class ProjectSerializer(serializers.ModelSerializer):
     issue_project_slug = serializers.CharField(source='issue_project.slug', read_only=True)
     kind = serializers.ChoiceField(choices=PROJECT_KIND_CHOICES)
     kind_desc = serializers.CharField(source='get_kind_display', read_only=True)
-    salesbillissue = SalesBillInProjectSerializer(read_only=True)
+    salesbillissue = serializers.SerializerMethodField(read_only=True)
 
     # Write-only fields for unified IssueProject creation
     sub_name = serializers.CharField(write_only=True, required=False, allow_blank=True)
@@ -58,6 +58,22 @@ class ProjectSerializer(serializers.ModelSerializer):
                   'under_floor_area', 'total_floor_area', 'build_area', 'floor_area_ratio', 'build_to_land_ratio',
                   'num_legal_parking', 'num_planed_parking', 'salesbillissue',
                   'sub_name', 'slug', 'desc', 'slack_notifications_enabled', 'company_id')
+
+    def get_salesbillissue(self, obj):
+        issue_proj = getattr(obj, 'issue_project', None)
+        if issue_proj and issue_proj.status == '9':
+            return None
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            return None
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            if not issue_proj or 'notice.read' not in issue_proj.get_user_permissions(user):
+                return None
+        bill = getattr(obj, 'salesbillissue', None)
+        if bill is None:
+            return None
+        return SalesBillInProjectSerializer(bill, context=self.context).data
 
     @staticmethod
     def get_company(obj):

@@ -9,7 +9,7 @@ import socket
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from urllib.request import url2pathname
 
 from django.conf import settings
@@ -18,6 +18,7 @@ from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.utils import timezone
 from django.views.generic import View
+import requests
 from weasyprint import HTML
 from weasyprint.urls import URLFetcher
 
@@ -28,11 +29,11 @@ _base_fetcher = URLFetcher()
 
 
 class PdfExportMixin(LoginRequiredMixin, View):
-    """PDF 내보내기 공통 기능 믹스인 (세션 및 JWT 로그인 인증 지원, SSRF 방어)"""
+    """PDF 내보내기 공통 기능 믹스인 (세션 및 JWT 헤더/쿠키 인증 지원, SSRF 방어)"""
     raise_exception = False
 
     def dispatch(self, request, *args, **kwargs):
-        # 1. 미인증 사용자인 경우 토큰 기반 인증 시도 (Authorization 헤더, 쿠키, 쿼리 파라미터)
+        # 1. 미인증 사용자인 경우 토큰 기반 인증 시도 (Authorization 헤더, 쿠키만 허용; ?token= 쿼리 폐지)
         if not request.user.is_authenticated:
             raw_token = None
             auth_header = request.META.get('HTTP_AUTHORIZATION', '')
@@ -41,9 +42,6 @@ class PdfExportMixin(LoginRequiredMixin, View):
 
             if not raw_token:
                 raw_token = request.COOKIES.get('accessToken') or request.COOKIES.get('token')
-
-            if not raw_token:
-                raw_token = request.GET.get('token')
 
             if raw_token:
                 from rest_framework_simplejwt.authentication import JWTAuthentication
@@ -62,7 +60,6 @@ class PdfExportMixin(LoginRequiredMixin, View):
                 request.META.get('HTTP_AUTHORIZATION') or
                 request.COOKIES.get('accessToken') or
                 request.COOKIES.get('token') or
-                request.GET.get('token') or
                 request.headers.get('x-requested-with') == 'XMLHttpRequest' or
                 'application/json' in request.META.get('HTTP_ACCEPT', '')
             ):
@@ -76,57 +73,65 @@ class PdfExportMixin(LoginRequiredMixin, View):
 
     @staticmethod
     def _is_blocked_ip(ip_obj):
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-            or ip_obj.is_multicast
-        ):
-            return True
         if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-            mapped = ip_obj.ipv4_mapped
-            return (
-                mapped.is_private
-                or mapped.is_loopback
-                or mapped.is_link_local
-                or mapped.is_reserved
-                or mapped.is_unspecified
-                or mapped.is_multicast
-            )
-        return False
+            return not ip_obj.ipv4_mapped.is_global
+        return not ip_obj.is_global
 
     @staticmethod
-    def safe_url_fetcher(url, *args, **kwargs):
-        """SSRF 및 LFI 방어를 위한 WeasyPrint URL Fetcher (내부 사설망, 메타데이터 및 비인가 로컬 파일 차단)"""
+    def _get_allowed_file_roots():
+        roots = []
+        for candidate in (
+            getattr(settings, 'STATIC_ROOT', None),
+            getattr(settings, 'MEDIA_ROOT', None),
+            *(getattr(settings, 'STATICFILES_DIRS', ()) or ()),
+        ):
+            if candidate:
+                try:
+                    roots.append(Path(candidate).resolve())
+                except OSError:
+                    continue
+        return roots
+
+    @classmethod
+    def safe_url_fetcher(cls, url, *args, **kwargs):
+        """SSRF 및 LFI 방어를 위한 WeasyPrint URL Fetcher (내부 사설망, CGNAT, 리다이렉트 및 비인가 파일 차단)"""
+        redirects_left = kwargs.pop('_redirects_left', 3)
         parsed = urlparse(url)
         scheme = parsed.scheme.lower()
 
         if scheme not in ('data', '', 'file', 'http', 'https'):
             raise ValueError(f"Unsupported URL scheme {scheme} for {url} is forbidden.")
 
-        # data: URI 및 상대경로는 인라인 리소스/폰트용으로 허용
-        if scheme in ('data', ''):
+        if scheme == 'data':
             return _base_fetcher(url, *args, **kwargs)
 
-        # file: URI는 BASE_DIR, MEDIA_ROOT, STATIC_ROOT 내부 경로만 허용 (LFI 및 /tmp 접근 차단)
+        if scheme == '':
+            if parsed.netloc:
+                raise ValueError(f"Protocol-relative URL {url} is forbidden.")
+            rel_path = url2pathname(parsed.path)
+            if not rel_path:
+                raise ValueError(f"Empty URL path for {url} is forbidden.")
+            base_static = getattr(settings, 'STATIC_ROOT', None) or settings.BASE_DIR
+            target_path = Path(rel_path) if Path(rel_path).is_absolute() else (Path(base_static) / rel_path)
+            try:
+                resolved = target_path.resolve()
+                if any(part.startswith('.env') for part in resolved.parts):
+                    raise ValueError(f"Access to sensitive file path {url} is forbidden.")
+                if not any(resolved.is_relative_to(root) for root in cls._get_allowed_file_roots()):
+                    raise ValueError(f"Access to file path {url} outside allowed roots is forbidden.")
+            except (ValueError, OSError) as e:
+                if isinstance(e, ValueError) and "forbidden" in str(e):
+                    raise
+                raise ValueError(f"Invalid relative URL: {url}")
+            return _base_fetcher(resolved.as_uri(), *args, **kwargs)
+
         if scheme == 'file':
             file_path = url2pathname(parsed.path)
             try:
                 resolved = Path(file_path).resolve()
                 if any(part.startswith('.env') for part in resolved.parts):
                     raise ValueError(f"Access to sensitive file path {url} is forbidden.")
-
-                allowed_roots = [Path(settings.BASE_DIR).resolve()]
-                media_root = getattr(settings, 'MEDIA_ROOT', None)
-                static_root = getattr(settings, 'STATIC_ROOT', None)
-                if media_root:
-                    allowed_roots.append(Path(media_root).resolve())
-                if static_root:
-                    allowed_roots.append(Path(static_root).resolve())
-
-                if not any(resolved.is_relative_to(root) for root in allowed_roots):
+                if not any(resolved.is_relative_to(root) for root in cls._get_allowed_file_roots()):
                     raise ValueError(f"Access to file path {url} outside allowed roots is forbidden.")
             except (ValueError, OSError) as e:
                 if isinstance(e, ValueError) and "forbidden" in str(e):
@@ -139,7 +144,6 @@ class PdfExportMixin(LoginRequiredMixin, View):
             if not hostname:
                 raise ValueError(f"Invalid URL hostname for {url} is forbidden.")
 
-            # 내부망/메타데이터 호스트명 및 클러스터 내부 도메인 차단
             if hostname in ('localhost', 'metadata.google.internal') or hostname.endswith(
                 ('.cluster.local', '.svc', '.internal', '.local')
             ):
@@ -151,31 +155,57 @@ class PdfExportMixin(LoginRequiredMixin, View):
                 ip_obj = None
 
             if ip_obj is not None:
-                if PdfExportMixin._is_blocked_ip(ip_obj):
+                if cls._is_blocked_ip(ip_obj):
                     raise ValueError(f"Access to internal network URL {url} is forbidden.")
             else:
                 try:
                     addr_infos = socket.getaddrinfo(hostname, None)
                 except socket.gaierror:
-                    addr_infos = []
+                    raise ValueError(f"Unresolvable hostname for {url} is forbidden.")
+                if not addr_infos:
+                    raise ValueError(f"Unresolvable hostname for {url} is forbidden.")
                 for addr_info in addr_infos:
                     raw_ip = addr_info[4][0].split('%')[0]
                     try:
                         resolved_ip = ipaddress.ip_address(raw_ip)
                     except ValueError:
-                        continue
-                    if PdfExportMixin._is_blocked_ip(resolved_ip):
+                        raise ValueError(f"Invalid resolved IP for {url} is forbidden.")
+                    if cls._is_blocked_ip(resolved_ip):
                         raise ValueError(f"Access to internal network URL {url} is forbidden.")
+
+            resp = requests.get(url, timeout=(5, 10), allow_redirects=False)
+            if 300 <= resp.status_code < 400 and resp.headers.get('Location'):
+                if redirects_left <= 0:
+                    raise ValueError(f"Too many redirects for {url} is forbidden.")
+                next_url = urljoin(url, resp.headers['Location'])
+                return cls.safe_url_fetcher(next_url, _redirects_left=redirects_left - 1, **kwargs)
+            resp.raise_for_status()
+            content_type = resp.headers.get('Content-Type', 'application/octet-stream')
+            mime_type = content_type.split(';', 1)[0].strip()
+            return {
+                'string': resp.content,
+                'mime_type': mime_type,
+                'encoding': resp.encoding,
+            }
 
         return _base_fetcher(url, *args, **kwargs)
 
     @classmethod
     def create_pdf_response_from_string(cls, html_string, filename):
         """직접 생성된 HTML 문자열로부터 PDF 응답 생성 (메모리 버퍼 기반 및 SSRF 방어)"""
-        html = HTML(string=html_string, base_url=str(settings.BASE_DIR), url_fetcher=cls.safe_url_fetcher)
+        base_path = getattr(settings, 'STATIC_ROOT', None) or settings.BASE_DIR
+        html = HTML(
+            string=html_string,
+            base_url=Path(base_path).resolve().as_uri(),
+            url_fetcher=cls.safe_url_fetcher,
+        )
         pdf_bytes = html.write_pdf()
 
-        clean_filename = re.sub(r'["\r\n]', '', str(filename)).strip() or 'document'
+        clean_filename = re.sub(r'[\\/:*?"<>|;\x00-\x1f\x7f]', '', str(filename or '')).lstrip('.').strip()
+        if not clean_filename:
+            clean_filename = 'document'
+        if len(clean_filename) > 100:
+            clean_filename = clean_filename[:100].rstrip('.')
         if not clean_filename.lower().endswith('.pdf'):
             clean_filename = f"{clean_filename}.pdf"
 

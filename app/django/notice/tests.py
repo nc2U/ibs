@@ -45,8 +45,10 @@ class NoticeAppSecurityTests(TestCase):
         # 권한 및 역할 생성
         self.perm_read = Permission.objects.create(module='notice', code='notice.read', name='공지 읽기')
         self.perm_create = Permission.objects.create(module='notice', code='notice.create', name='공지 생성')
+        self.perm_update = Permission.objects.create(module='notice', code='notice.update', name='공지 수정')
+        self.perm_delete = Permission.objects.create(module='notice', code='notice.delete', name='공지 삭제')
         self.role_staff = Role.objects.create(name='직원', creator=self.admin_user)
-        self.role_staff.permissions.add(self.perm_read, self.perm_create)
+        self.role_staff.permissions.add(self.perm_read, self.perm_create, self.perm_update, self.perm_delete)
 
         # 워크스페이스 및 프로젝트 A 생성
         self.issue_proj_a = IssueProject.objects.create(
@@ -190,6 +192,14 @@ class NoticeAppSecurityTests(TestCase):
             recipient_count=1
         )
 
+        # 활성 발신번호 사전 등록
+        self.sender_main = RegisteredSenderNumber.objects.create(
+            phone_number='02-1234-5678', label='대표번호'
+        )
+        self.sender_sub = RegisteredSenderNumber.objects.create(
+            phone_number='02-111-2222', label='9자리국번'
+        )
+
     def test_bill_issue_unauthenticated_blocked(self):
         """미인증 사용자 BillIssue 접근 401 차단"""
         res = self.client.get('/api/v1/sales-bill-issue/')
@@ -302,24 +312,28 @@ class NoticeAppSecurityTests(TestCase):
         self.assertTrue('010-1234-5678' in history.recipients or '01012345678' in history.recipients)
 
     def test_registered_sender_and_template_soft_delete(self):
-        """발신번호 및 메시지 템플릿 삭제 시 soft-delete(비활성화) 검증"""
-        self.client.force_authenticate(user=self.user_a)
+        """발신번호(관리자 전용) 및 본인 등록 메시지 템플릿 soft-delete(비활성화) 검증"""
         sender = RegisteredSenderNumber.objects.create(phone_number='02-9999-8888', label='고객센터')
         tmpl = MessageTemplate.objects.create(
             title='테스트 템플릿', message_type='SMS', content='내용', created_by=self.user_a
         )
 
-        # 발신번호 삭제(비활성화)
-        res_del_sender = self.client.delete(f'/api/v1/registered-sender-numbers/{sender.pk}/')
-        self.assertEqual(res_del_sender.status_code, status.HTTP_204_NO_CONTENT)
-        sender.refresh_from_db()
-        self.assertFalse(sender.is_active)
+        # 일반 직원은 전역 발신번호 삭제 불가 (403), 본인 템플릿은 soft-delete 가능
+        self.client.force_authenticate(user=self.user_a)
+        res_del_sender_denied = self.client.delete(f'/api/v1/registered-sender-numbers/{sender.pk}/')
+        self.assertEqual(res_del_sender_denied.status_code, status.HTTP_403_FORBIDDEN)
 
-        # 메시지 템플릿 삭제(비활성화)
         res_del_tmpl = self.client.delete(f'/api/v1/message-templates/{tmpl.pk}/')
         self.assertEqual(res_del_tmpl.status_code, status.HTTP_204_NO_CONTENT)
         tmpl.refresh_from_db()
         self.assertFalse(tmpl.is_active)
+
+        # 관리자는 발신번호 soft-delete 가능
+        self.client.force_authenticate(user=self.admin_user)
+        res_del_sender = self.client.delete(f'/api/v1/registered-sender-numbers/{sender.pk}/')
+        self.assertEqual(res_del_sender.status_code, status.HTTP_204_NO_CONTENT)
+        sender.refresh_from_db()
+        self.assertFalse(sender.is_active)
 
     @patch('notice.tasks.send_mass_email_task.delay')
     def test_email_notice_api_and_scoping(self, mock_email_task):
@@ -348,7 +362,8 @@ class NoticeAppSecurityTests(TestCase):
                 {'contractor_id': 999999, 'name': '외부인', 'email': 'out@test.com'}
             ]
         }
-        res_send = self.client.post('/api/v1/email-notices/send-email/', payload, format='json')
+        with self.captureOnCommitCallbacks(execute=True):
+            res_send = self.client.post('/api/v1/email-notices/send-email/', payload, format='json')
         self.assertEqual(res_send.status_code, status.HTTP_201_CREATED)
         notice_id = res_send.data['notice_id']
         mock_email_task.assert_called_once_with(notice_id)
@@ -632,7 +647,7 @@ class NoticeAppSecurityTests(TestCase):
         mock_send_lms.return_value = {'resultCode': 0, 'message': 'ok', 'requestNo': 'REQ-L1', 'msgType': 'LMS'}
 
         self.client.force_authenticate(user=self.user_a)
-        long_msg = '가' * 35  # 105 bytes (>90B) -> 자동 LMS 전환 검증
+        long_msg = '가' * 46  # 92 EUC-KR bytes (>90B) -> 자동 LMS 전환 검증
         payload = {
             'project': self.project_a.pk,
             'message_type': 'SMS',
@@ -769,3 +784,500 @@ class NoticeAppSecurityTests(TestCase):
         remain = PdfExportBill.get_remain_orders(self.contract_a, orders_info, all_orders, now_due_order=2)
         self.assertEqual(len(remain), 1)
         self.assertEqual(remain[0]['due_date'], date(2026, 3, 2))
+
+
+class NoticeHardeningRegressionTests(NoticeAppSecurityTests):
+    """notice 앱 정밀검사 취약점/결함 전반 회귀 테스트"""
+
+    def test_get_body_project_spoofing_blocked_and_recipients_rls(self):
+        """GET 본문 {"project": A} + 쿼리 ?project=B 스푸핑 PII IDOR 차단 검증"""
+        self.client.force_authenticate(user=self.user_a)
+        res = self.client.generic(
+            'GET',
+            f'/api/v1/email-notices/recipients/?project={self.project_b.pk}',
+            data='{"project": ' + str(self.project_a.pk) + '}',
+            content_type='application/json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
+    @override_settings(IWINV_API_KEY='test-api-key', IWINV_AUTH_KEY='test-auth-key')
+    @patch('notice.utils.IwinvSMSService.get_send_history')
+    @patch('notice.utils.IwinvSMSService.get_balance')
+    def test_send_history_and_balance_rls_isolation(self, mock_balance, mock_history):
+        """send-history 크로스-프로젝트 IDOR 차단 및 balance 권한 제한 검증"""
+        today_str = timezone.localdate().strftime('%Y-%m-%d')
+        MessageSendHistory.objects.filter(pk=self.history_a.pk).update(request_no='REQ-A-1', company_id='COMP-A')
+        MessageSendHistory.objects.filter(pk=self.history_b.pk).update(request_no='REQ-B-1', company_id='COMP-B')
+
+        mock_history.return_value = {'resultCode': 0, 'list': [{'msgType': 'LMS', 'sendStatusCode': '1000'}]}
+        mock_balance.return_value = {'code': 0, 'charge': 50000}
+
+        self.client.force_authenticate(user=self.user_a)
+        # 1. request_no 누락 전역 조회 차단
+        res_global = self.client.get(
+            f'/api/v1/messages/send-history/?company_id=COMP-B&start_date={today_str}&end_date={today_str}'
+        )
+        self.assertEqual(res_global.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 2. 타 프로젝트 B의 request_no 조회 차단
+        res_cross = self.client.get(
+            f'/api/v1/messages/send-history/?company_id=COMP-B&start_date={today_str}&end_date={today_str}&request_no=REQ-B-1'
+        )
+        self.assertEqual(res_cross.status_code, status.HTTP_403_FORBIDDEN)
+
+        # 3. 본인 프로젝트 A의 request_no + 일치하는 company_id 조회 허용 및 1000 상태코드 매핑 확인
+        res_ok = self.client.get(
+            f'/api/v1/messages/send-history/?company_id=COMP-A&start_date={today_str}&end_date={today_str}&request_no=REQ-A-1'
+        )
+        self.assertEqual(res_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_ok.data['list'][0]['sendStatusMessage'], '전송 성공')
+
+        # 4. notice.read 전용 사용자는 잔액 조회 차단
+        user_read = User.objects.create_user(username='reader_only', email='r@test.com', password='pw')
+        role_read = Role.objects.create(name='읽기전용', creator=self.admin_user)
+        role_read.permissions.add(self.perm_read)
+        Member.objects.create(project=self.issue_proj_a, user=user_read).roles.add(role_read)
+        self.client.force_authenticate(user=user_read)
+        self.assertEqual(self.client.get('/api/v1/messages/balance/').status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_global_sender_template_isolation_and_reactivation(self):
+        """전역 발신번호/템플릿 권한 격리, 비ASCII 검증, 정규화 및 소프트삭제 후 재등록 검증"""
+        tmpl_admin = MessageTemplate.objects.create(
+            title='관리자템플릿', message_type='SMS', content='원본', created_by=self.admin_user
+        )
+        self.client.force_authenticate(user=self.user_a)
+
+        # 타인 템플릿 수정/삭제 차단
+        self.assertEqual(
+            self.client.patch(f'/api/v1/message-templates/{tmpl_admin.pk}/', {'content': '변조'}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.delete(f'/api/v1/message-templates/{tmpl_admin.pk}/').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        # 전역 발신번호 생성/수정/삭제 차단
+        self.assertEqual(
+            self.client.post('/api/v1/registered-sender-numbers/', {'phone_number': '1588-1234'}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 관리자: 8자리 대표번호 등록 -> 비활성화 -> 동일 번호 재등록 정상 복원
+        self.client.force_authenticate(user=self.admin_user)
+        res_rep = self.client.post(
+            '/api/v1/registered-sender-numbers/',
+            {'phone_number': '1588-1234', 'label': '대표콜센터', 'is_active': False},
+            format='json',
+        )
+        self.assertEqual(res_rep.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(res_rep.data['is_active'])  # is_active mass assignment 무시
+
+        # 동일 숫자 하이픈 없이 중복 등록 차단 (400)
+        res_dup = self.client.post(
+            '/api/v1/registered-sender-numbers/', {'phone_number': '15881234'}, format='json'
+        )
+        self.assertEqual(res_dup.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 소프트 삭제 후 재등록 허용
+        sender_id = res_rep.data['id']
+        self.assertEqual(
+            self.client.delete(f'/api/v1/registered-sender-numbers/{sender_id}/').status_code,
+            status.HTTP_204_NO_CONTENT,
+        )
+        res_reactivate = self.client.post(
+            '/api/v1/registered-sender-numbers/', {'phone_number': '15881234', 'label': '재활성'}, format='json'
+        )
+        self.assertEqual(res_reactivate.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_reactivate.data['id'], sender_id)
+        self.assertEqual(res_reactivate.data['label'], '재활성')
+
+    @override_settings(IWINV_API_KEY='key', IWINV_AUTH_KEY='auth')
+    def test_iwinv_sms_service_unit_hardening(self):
+        """IwinvSMSService MMS 다중수신자·한글자동LMS·EUC-KR바이트·이미지매직바이트·예약창 검증"""
+        from datetime import timedelta
+        from io import BytesIO
+        from unittest.mock import MagicMock
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from PIL import Image
+        from notice.utils import IwinvSMSService, build_safe_lms_title, get_euckr_byte_length
+
+        service = IwinvSMSService()
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {'resultCode': 0, 'message': 'ok', 'requestNo': 'REQ-1', 'msgType': 'LMS'}
+        service.session.post = MagicMock(return_value=mock_resp)
+
+        # 1. 한글 40자(EUC-KR 80B <= 90B) -> SMS 분기, 50자(100B > 90B) -> 안전 자동 LMS 제목(<=40B)
+        self.assertEqual(get_euckr_byte_length('가' * 40), 80)
+        res_sms = service.send_auto_message(['010-1111-2222'], '가' * 40, '02-1234-5678')
+        self.assertEqual(res_sms['resultCode'], 0)
+        self.assertEqual(service.session.post.call_args.kwargs['json']['text'], '가' * 40)
+
+        res_lms = service.send_auto_message(['010-1111-2222'], '안녕하세요... 계약안내!\n' + ('가' * 50), '02-1234-5678')
+        self.assertEqual(res_lms['resultCode'], 0)
+        sent_title = service.session.post.call_args.kwargs['json']['title']
+        self.assertLessEqual(get_euckr_byte_length(sent_title), 40)
+        self.assertNotIn('\n', sent_title)
+        self.assertNotIn('.', sent_title)
+        self.assertLessEqual(get_euckr_byte_length(build_safe_lms_title('가' * 30)), 40)
+
+        # 2. MMS 다중 수신자 순차 인덱스(0=...&1=...) + 실제 JPEG 검증 + 위조 PNG 차단
+        fake_png = SimpleUploadedFile('fake.jpg', b'\x89PNG\r\n\x1a\nfake', content_type='image/jpeg')
+        res_fake_img = service.send_mms(['010-1111-2222'], '본문', '제목', '02-1234-5678', fake_png)
+        self.assertEqual(res_fake_img['resultCode'], -1)
+        self.assertEqual(res_fake_img.get('errorType'), 'validation')
+
+        buf = BytesIO()
+        Image.new('RGB', (10, 10), color='red').save(buf, format='JPEG')
+        real_jpg = SimpleUploadedFile('evil/../../test.jpg', buf.getvalue(), content_type='text/plain')
+        service.send_mms(['010-1111-2222', '010-3333-4444', '01011112222'], '본문', '제목', '02-1234-5678', real_jpg)
+        mms_data = service.session.post.call_args.kwargs['data']
+        mms_files = service.session.post.call_args.kwargs['files']
+        self.assertEqual(mms_data['to'], '0=01011112222&1=01033334444')
+        self.assertEqual(mms_files['image'][0], 'mms_image.jpg')
+        self.assertEqual(mms_files['image'][2], 'image/jpeg')
+
+        # 3. 90일 초과 과거 조회 거부
+        old_date = (timezone.localdate() - timedelta(days=95)).strftime('%Y-%m-%d')
+        today_str = timezone.localdate().strftime('%Y-%m-%d')
+        res_old = service.get_send_history('COMP', old_date, today_str)
+        self.assertEqual(res_old['resultCode'], -1)
+
+        # 4. 미등록 발신번호 차단 & API 키 미설정 시 UnboundLocalError 없이 503 반환
+        self.client.force_authenticate(user=self.user_a)
+        res_unreg = self.client.post(
+            '/api/v1/messages/send-sms/',
+            {'project': self.project_a.pk, 'message': '테스트', 'sender_number': '02-9999-0000', 'recipients': ['010-1234-5678']},
+            format='json',
+        )
+        self.assertEqual(res_unreg.status_code, status.HTTP_400_BAD_REQUEST)
+
+        with override_settings(IWINV_API_KEY='', IWINV_AUTH_KEY=''):
+            res_503 = self.client.post(
+                '/api/v1/messages/send-sms/',
+                {'project': self.project_a.pk, 'message': '테스트', 'sender_number': '02-1234-5678', 'recipients': ['010-1234-5678']},
+                format='json',
+            )
+            self.assertEqual(res_503.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+            self.assertNotIn('IWINV_', res_503.data['message'])
+
+    @override_settings(DEFAULT_FROM_EMAIL='공식발신 <official@ibs.local>')
+    @patch('notice.tasks.send_mass_email_task.delay')
+    @patch('notice.tasks.get_connection')
+    def test_email_send_and_celery_task_hardening(self, mock_get_conn, mock_delay):
+        """이메일 빈배열 발송 차단, HTML XSS/백슬래시 안전성, From 스푸핑 방지, 중복 발송 차단, prev_contract Clean 검증"""
+        from unittest.mock import MagicMock
+        from celery.exceptions import SoftTimeLimitExceeded
+        from notice.tasks import _render_template, send_mass_email_task
+
+        # 1. 빈 custom_recipients / contractor_ids 전달 시 전체 발송 폴백 차단 (400)
+        self.client.force_authenticate(user=self.user_a)
+        res_empty_custom = self.client.post(
+            '/api/v1/email-notices/send-email/',
+            {'project': self.project_a.pk, 'title': '제목', 'content': '<p>내용</p>', 'custom_recipients': []},
+            format='json',
+        )
+        self.assertEqual(res_empty_custom.status_code, status.HTTP_400_BAD_REQUEST)
+        res_empty_ids = self.client.post(
+            '/api/v1/email-notices/send-email/',
+            {'project': self.project_a.pk, 'title': '제목', 'content': '<p>내용</p>', 'contractor_ids': []},
+            format='json',
+        )
+        self.assertEqual(res_empty_ids.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # 2. 악성 HTML 새니타이징 및 on_commit 콜백 확인
+        with self.captureOnCommitCallbacks(execute=True):
+            res_send = self.client.post(
+                '/api/v1/email-notices/send-email/',
+                {
+                    'project': self.project_a.pk,
+                    'title': '공지 {{계약자명}}',
+                    'content': '<p onclick="alert(1)">안녕 {{계약자명}} {{동호수}}</p><script>evil()</script>',
+                    'sender_email': 'spoof@evil.com',
+                    'sender_name': '스푸핑',
+                    'custom_recipients': [
+                        {'contractor_id': self.contractor_a.pk, 'name': '<b>김\\1백슬래시</b>', 'email': 'kim@test.com', 'unit_info': '101동\\g<0>'},
+                    ],
+                },
+                format='json',
+            )
+        self.assertEqual(res_send.status_code, status.HTTP_201_CREATED)
+        notice_id = res_send.data['notice_id']
+        mock_delay.assert_called_once_with(notice_id)
+        notice = EmailNotice.objects.get(pk=notice_id)
+        self.assertNotIn('<script>', notice.content)
+        self.assertNotIn('onclick', notice.content)
+
+        # 3. _render_template 백슬래시 안전성 및 HTML 이스케이프 검증
+        rendered = _render_template('<p>{{name}} {{unit}}</p>', {'name': '김\\1<b>X</b>', 'unit': '101\\g<0>'}, escape_html=True)
+        self.assertEqual(rendered, '<p>김\\1&lt;b&gt;X&lt;/b&gt; 101\\g&lt;0&gt;</p>')
+
+        # 4. send_mass_email_task: From 고정 + Reply-To + 원자적 중복 발송 차단
+        mock_conn = MagicMock()
+        mock_get_conn.return_value = mock_conn
+        res_task = send_mass_email_task.run(notice_id)
+        self.assertEqual(res_task['success'], 1)
+        self.assertEqual(mock_conn.send_messages.call_count, 1)
+        sent_msg = mock_conn.send_messages.call_args[0][0][0]
+        self.assertIn('official@ibs.local', sent_msg.from_email)
+        self.assertEqual(sent_msg.reply_to, ['spoof@evil.com'])
+
+        # 재실행 시 status='completed' 이므로 스킵
+        res_dup = send_mass_email_task.run(notice_id)
+        self.assertEqual(res_dup['status'], 'skipped')
+
+        # 5. SoftTimeLimitExceeded 발생 시 status='pending' 안전 보존
+        notice2 = EmailNotice.objects.create(
+            project=self.project_a, title='대용량', content='<p>안녕</p>', total_recipients=1, status='pending'
+        )
+        EmailSendLog.objects.create(
+            email_notice=notice2, contractor=self.contractor_a, recipient_name='홍길동', recipient_email='h@test.com'
+        )
+        mock_conn.send_messages.side_effect = SoftTimeLimitExceeded()
+        with self.assertRaises(SoftTimeLimitExceeded):
+            send_mass_email_task.run(notice2.pk)
+        notice2.refresh_from_db()
+        self.assertEqual(notice2.status, 'pending')
+
+        # 6. EmailSendLog.save() 시 prev_contract 기반 타 프로젝트 계약자 검증
+        contract_b = Contract.objects.create(
+            project=self.project_b,
+            order_group=OrderGroup.objects.create(project=self.project_b, order_number=1, sort='1', name='B1차'),
+            unit_type=UnitType.objects.create(project=self.project_b, sort='1', name='59A', color='#000000', num_unit=10),
+            serial_number='B-001',
+            creator=self.admin_user,
+        )
+        released_b = Contractor.objects.create(
+            contract=None, prev_contract=contract_b, name='양도자B', is_active=False, creator=self.admin_user
+        )
+        with self.assertRaises(ValidationError):
+            EmailSendLog.objects.create(
+                email_notice=notice, contractor=released_b, recipient_name='양도자B', recipient_email='b@test.com'
+            )
+
+    def test_locked_and_closed_workspace_and_admin_hardening(self):
+        """잠금('9')·닫힘('2') 워크스페이스 API/Admin 차단 및 Admin 감사로그 불변성·ImportExport제거·N+1 검증"""
+        from notice.admin import (
+            EmailNoticeAdmin, EmailSendLogAdmin, MessageSendHistoryAdmin,
+            RegisteredSenderNumberAdmin, SalesBillIssueAdmin,
+        )
+
+        # 1. 닫힘('2') 프로젝트에서 슈퍼유저의 메시지/이메일 발송 및 Admin 수정 차단
+        self.issue_proj_a.status = '2'
+        self.issue_proj_a.save(update_fields=['status'])
+        self.client.force_authenticate(user=self.admin_user)
+        self.assertEqual(
+            self.client.post(
+                '/api/v1/messages/send-sms/',
+                {'project': self.project_a.pk, 'message': '테스트', 'sender_number': '02-1234-5678', 'recipients': ['010-1234-5678']},
+                format='json',
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.client.post(
+                '/api/v1/email-notices/send-email/',
+                {
+                    'project': self.project_a.pk, 'title': '제목', 'content': '<p>내용</p>',
+                    'custom_recipients': [{'name': '홍길동', 'email': 'hong@test.com'}],
+                },
+                format='json',
+            ).status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 2. 잠금('9') 프로젝트는 슈퍼유저도 조회 차단
+        self.issue_proj_b.status = '9'
+        self.issue_proj_b.save(update_fields=['status'])
+        self.assertEqual(
+            self.client.get(f'/api/v1/sales-bill-issue/{self.bill_b.pk}/').status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.client.get(f'/api/v1/messages/recipient-groups/?project={self.project_b.pk}&group_type=all').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # 3. Admin 불변성, ImportExportMixin 제거, 잠금 제외 및 N+1 검증
+        site = AdminSite()
+        rf = RequestFactory()
+        req_admin = rf.get('/admin/notice/')
+        req_admin.user = self.admin_user
+        req_staff_a = rf.get('/admin/notice/')
+        self.user_a.is_staff = True
+        self.user_a.save(update_fields=['is_staff'])
+        req_staff_a.user = self.user_a
+
+        hist_admin = MessageSendHistoryAdmin(MessageSendHistory, site)
+        self.assertFalse(hasattr(hist_admin, 'import_action'))
+        self.assertFalse(hist_admin.has_add_permission(req_admin))
+        self.assertFalse(hist_admin.has_change_permission(req_admin, self.history_a))
+        self.assertFalse(hist_admin.has_delete_permission(req_staff_a, self.history_a))
+
+        bill_admin = SalesBillIssueAdmin(SalesBillIssue, site)
+        self.assertNotIn(self.bill_b, bill_admin.get_queryset(req_admin))
+        self.assertFalse(bill_admin.has_change_permission(req_admin, self.bill_a))  # status='2' 차단
+        self.assertFalse(bill_admin.has_delete_permission(req_admin, self.bill_b))  # status='9' 차단
+
+        sender_admin = RegisteredSenderNumberAdmin(RegisteredSenderNumber, site)
+        self.assertFalse(sender_admin.has_add_permission(req_staff_a))
+        self.assertFalse(sender_admin.has_delete_permission(req_staff_a, self.sender_main))
+
+        en = EmailNotice.objects.create(project=self.project_a, title='N', content='C', total_recipients=2)
+        EmailSendLog.objects.create(email_notice=en, contractor=self.contractor_a, recipient_name='홍길동', recipient_email='a@t.com')
+        EmailSendLog.objects.create(email_notice=en, contractor=self.contractor_a, recipient_name='홍길동2', recipient_email='b@t.com')
+        log_admin = EmailSendLogAdmin(EmailSendLog, site)
+        self.assertFalse(EmailNoticeAdmin(EmailNotice, site).has_change_permission(req_admin, en))
+        with self.assertNumQueries(1):
+            rows = list(log_admin.get_queryset(req_admin))
+            _ = [str(r.contractor) for r in rows]
+
+    def test_project_serializer_salesbillissue_permission_gate(self):
+        """ProjectSerializer가 notice.read 없는 사용자와 잠금 프로젝트의 salesbillissue를 차단하는지 검증"""
+        user_public_only = User.objects.create_user(username='pub_only', email='pub@test.com', password='pw')
+        perm_pub = Permission.objects.create(module='project', code='project.public', name='프로젝트 조회')
+        role_pub = Role.objects.create(name='프로젝트기본', creator=self.admin_user)
+        role_pub.permissions.add(perm_pub)
+        Member.objects.create(project=self.issue_proj_a, user=user_public_only).roles.add(role_pub)
+        self.role_staff.permissions.add(perm_pub)
+
+        self.client.force_authenticate(user=user_public_only)
+        res_no_notice = self.client.get(f'/api/v1/project/{self.project_a.pk}/')
+        self.assertEqual(res_no_notice.status_code, status.HTTP_200_OK)
+        self.assertIsNone(res_no_notice.data['salesbillissue'])
+
+        self.client.force_authenticate(user=self.user_a)
+        res_with_notice = self.client.get(f'/api/v1/project/{self.project_a.pk}/')
+        self.assertEqual(res_with_notice.status_code, status.HTTP_200_OK)
+        self.assertIsNotNone(res_with_notice.data['salesbillissue'])
+
+    @patch('weasyprint.HTML.write_pdf')
+    def test_pdf_export_bill_financial_accuracy_and_batch_hardening(self, mock_write_pdf):
+        """PdfExportBill PM수수료(pay_sort='9') 정확성, 수기약정액(PaymentPerInstallment), 중복pay_code, 연체원금 및 템플릿 검증"""
+        from datetime import date
+        from decimal import Decimal
+        from _utils.payment_adjustment import calculate_daily_interest
+        from items.models import BuildingUnit, HouseUnit, KeyUnit, UnitFloorType
+        from notice.exports.pdf import PdfExportBill
+        from payment.models import PaymentPerInstallment, SalesPriceByGT
+
+        # 1. 일할 이자 선곱셈 정밀도 검증 (3.8%, 73일, 1,000만원 == 정확히 76,000원)
+        self.assertEqual(calculate_daily_interest(10_000_000, Decimal('3.8'), 73), 76000)
+
+        mock_write_pdf.return_value = b'%PDF-1.4 ok'
+        floor_type = UnitFloorType.objects.create(
+            project=self.project_a, sort='1', start_floor=1, end_floor=10, alias_name='기준층'
+        )
+        bldg = BuildingUnit.objects.create(project=self.project_a, name='101동')
+        key_unit = KeyUnit.objects.create(project=self.project_a, unit_code='A101', unit_type=self.unit_type_a)
+        HouseUnit.objects.create(
+            unit_type=self.unit_type_a, floor_type=floor_type, building_unit=bldg,
+            key_unit=key_unit, name='101호', bldg_line=1, floor_no=5,
+        )
+        self.contract_a.key_unit = key_unit
+        self.contract_a.save(update_fields=['key_unit'])
+        self.contractor_a.contract_date = date(2026, 6, 1)
+        self.contractor_a.save(update_fields=['contract_date'])
+
+        sp = SalesPriceByGT.objects.create(
+            project=self.project_a, order_group=self.order_group_a, unit_type=self.unit_type_a,
+            unit_floor_type=floor_type, price=100_000_000,
+        )
+        # order_1(계약금, pay_sort='1') = 10M, order_tax(pay_sort='7' 제세공과금, PM아님) = 2M, order_pm(pay_sort='9' 업무대행비) = 5M
+        order_tax = InstallmentPaymentOrder.objects.create(
+            project=self.project_a, pay_sort='7', pay_code=2, pay_time=1, pay_name='취득세',
+            pay_due_date='2026-07-01',
+        )
+        order_pm = InstallmentPaymentOrder.objects.create(
+            project=self.project_a, pay_sort='9', pay_code=2, pay_time=2, pay_name='업무대행비',
+            pay_due_date='2026-07-15', is_late_penalty=True, late_penalty_ratio=Decimal('10.0'),
+        )
+        order_mid = InstallmentPaymentOrder.objects.create(
+            project=self.project_a, pay_sort='2', pay_code=3, pay_time=1, pay_name='1차 중도금',
+            pay_due_date='2026-08-01',
+        )
+        PaymentPerInstallment.objects.create(sales_price=sp, pay_order=self.order_1, amount=10_000_000)
+        PaymentPerInstallment.objects.create(sales_price=sp, pay_order=order_tax, amount=2_000_000)
+        PaymentPerInstallment.objects.create(sales_price=sp, pay_order=order_pm, amount=5_000_000)
+        PaymentPerInstallment.objects.create(sales_price=sp, pay_order=order_mid, amount=30_000_000)
+
+        self.bill_a.now_payment_order = order_pm
+        self.bill_a.save(update_fields=['now_payment_order'])
+
+        self.client.force_login(self.user_a)
+        # 2. 비정상 큰 정수 & 중복 seq / nl=0(false 처리) / 동호수 렌더링 검증
+        self.assertEqual(
+            self.client.get(reverse('pdf:bill') + f'?project={self.project_a.pk}&seq=99999999999999999999999').status_code,
+            400,
+        )
+        url = reverse('pdf:bill') + f'?project={self.project_a.pk}&seq={self.contract_a.pk}-{self.contract_a.pk}&date=2026-08-10&nl=false'
+        with patch.object(PdfExportBill, 'create_pdf_response', wraps=PdfExportBill.create_pdf_response) as spy_resp:
+            res = self.client.get(url)
+            self.assertEqual(res.status_code, 200)
+            _, context, _ = spy_resp.call_args[0]
+            self.assertEqual(len(context['data_list']), 1)
+            b_data = context['data_list'][0]
+            # pm_cost_sum은 pay_sort='9' 미납액(+연체료)만 1회 집계 (10배 과다/pay_sort='7' 오인/이중합산 없음)
+            sale_amt, pm_amt = b_data['pay_method']
+            self.assertGreater(pm_amt, 5_000_000)
+            self.assertLess(pm_amt, 6_000_000)
+            self.assertEqual(sale_amt + pm_amt, b_data['this_pay_sum']['amount_total'])
+            self.assertEqual(sale_amt, 12_000_000)
+            # 동일 pay_code=2의 두 회차(취득세/업무대행비) 모두 표시되고 연체 원금이 5,000,000으로 기록됨
+            due_names = [d['order'] for d in b_data['due_orders']]
+            self.assertEqual(due_names, ['1차 계약금', '취득세', '업무대행비'])
+            pm_due = b_data['due_orders'][2]
+            self.assertEqual(pm_due['unpaid_amt'], 5_000_000)
+
+            from django.template.loader import render_to_string
+            rendered_html = render_to_string('pdf/bill_control.html', context)
+            self.assertEqual(rendered_html.count('<html'), 1)
+            self.assertIn('class="bill-page"', rendered_html)
+            self.assertIn('홍길동101동-101호', rendered_html)
+
+    def test_malformed_inputs_and_history_unbound_retrieve(self):
+        """비정상 입력 400 방어, SalesBillIssue project 불변성, MessageSendHistory 미지정 건 단건 조회 검증"""
+        self.client.force_authenticate(user=self.admin_user)
+
+        # 1. 비-dict 본문 [] -> 400
+        self.assertEqual(
+            self.client.post('/api/v1/messages/send-sms/', [], format='json').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        # 2. recipient-groups 비정수/지원안되는 group_type -> 400
+        self.assertEqual(
+            self.client.get('/api/v1/messages/recipient-groups/?project=abc&group_type=all').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.get(f'/api/v1/messages/recipient-groups/?project={self.project_a.pk}&group_type=order_abc').status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        # 3. send-email contractor_id="abc" / unit_info=null -> 400 (500 아님)
+        self.assertEqual(
+            self.client.post(
+                '/api/v1/email-notices/send-email/',
+                {
+                    'project': self.project_a.pk, 'title': 'T', 'content': 'C',
+                    'custom_recipients': [{'contractor_id': 'abc', 'name': 'A', 'email': 'a@test.com', 'unit_info': None}],
+                },
+                format='json',
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        # 4. SalesBillIssue PATCH 시 project 변경 차단 -> 400
+        self.assertEqual(
+            self.client.patch(
+                f'/api/v1/sales-bill-issue/{self.bill_a.pk}/',
+                {'project': self.project_b.pk},
+                format='json',
+            ).status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+        # 5. MessageSendHistory project=None 본인 이력 단건 retrieve 허용
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(
+            self.client.get(f'/api/v1/message-send-history/{self.history_user_b_unbound.pk}/').status_code,
+            status.HTTP_200_OK,
+        )
+

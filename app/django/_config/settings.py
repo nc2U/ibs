@@ -365,6 +365,7 @@ EMAIL_USE_TLS = True  # 587일 경우, EMAIL_USE_SSL = True  # 465일 경우 사
 EMAIL_HOST_USER = config('EMAIL_HOST_USER', default='user@example.com')  # 'your accessId or accessEmail'
 EMAIL_HOST_PASSWORD = config('EMAIL_HOST_PASSWORD', default='placeholder')  # 'your-email-password'
 DEFAULT_FROM_EMAIL = config('DEFAULT_FROM_EMAIL', default='noreply@example.com')  # 'your-email@example.com'
+EMAIL_TIMEOUT = config('EMAIL_TIMEOUT', default=15, cast=int)
 
 CRISPY_TEMPLATE_PACK = "bootstrap4"
 CRISPY_ALLOWED_TEMPLATE_PACKS = "bootstrap4"
@@ -396,6 +397,8 @@ REST_FRAMEWORK = {
         'anon': '20/hour',
         'user': '5000/hour',
         'company_philosophy_public': '600/hour',
+        'notice_sms': '60/hour',
+        'notice_email': '30/hour',
     }
 }
 

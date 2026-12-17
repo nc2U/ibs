@@ -64,7 +64,7 @@ class ProjectFilterSet(FilterSet):
 class ProjectViewSet(viewsets.ModelViewSet):
     # N+1 방지: 관계 필드 eager loading
     queryset = Project.objects.select_related(
-        'issue_project__company', 'salesbillissue'
+        'issue_project__company', 'salesbillissue__creator__profile'
     ).all()
     serializer_class = ProjectSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)

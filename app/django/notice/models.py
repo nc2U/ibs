@@ -1,10 +1,64 @@
+import re
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models import F, Q
+from django.utils import timezone
+
+
+_KOREAN_PHONE_RE = re.compile(r'^0(?:1[016789]|2|[3-6][1-5]|70|50\d)\d{6,8}$')
+_KOREAN_REP_PHONE_RE = re.compile(r'^1[568]\d{6}$')
+
+
+def normalize_korean_phone_digits(phone: str) -> str:
+    """전화번호에서 공백/하이픈을 제거한 ASCII 숫자만 추출 (형식 오류 시 빈 문자열)"""
+    if not isinstance(phone, str):
+        return ''
+    cleaned = re.sub(r'[\s\-().]', '', phone.strip())
+    if not cleaned or not (cleaned.isascii() and cleaned.isdigit()):
+        return ''
+    return cleaned
+
+
+def is_valid_korean_phone(phone: str, allow_representative: bool = False) -> bool:
+    """국내 유/무선(및 옵션 시 8자리 대표번호) 전화번호 유효성 검증"""
+    digits = normalize_korean_phone_digits(phone)
+    if not digits:
+        return False
+    if allow_representative and _KOREAN_REP_PHONE_RE.fullmatch(digits):
+        return True
+    if not _KOREAN_PHONE_RE.fullmatch(digits):
+        return False
+    # 02 국번은 9~10자리, 그 외 0XX 국번은 10~11자리 허용
+    if digits.startswith('02'):
+        return len(digits) in (9, 10)
+    return len(digits) in (10, 11)
+
+
+def format_korean_phone_canonical(phone: str, allow_representative: bool = True) -> str:
+    """국내 전화번호를 표준 하이픈 형식으로 정규화"""
+    digits = normalize_korean_phone_digits(phone)
+    if not digits:
+        return ''
+    if allow_representative and _KOREAN_REP_PHONE_RE.fullmatch(digits):
+        return f'{digits[:4]}-{digits[4:]}'
+    if digits.startswith('02'):
+        if len(digits) == 9:
+            return f'02-{digits[2:5]}-{digits[5:]}'
+        if len(digits) == 10:
+            return f'02-{digits[2:6]}-{digits[6:]}'
+    elif len(digits) == 10:
+        return f'{digits[:3]}-{digits[3:6]}-{digits[6:]}'
+    elif len(digits) == 11:
+        if digits.startswith('050'):
+            return f'{digits[:4]}-{digits[4:7]}-{digits[7:]}'
+        return f'{digits[:3]}-{digits[3:7]}-{digits[7:]}'
+    return digits
 
 
 class SalesBillIssue(models.Model):
-    project = models.OneToOneField('project.Project', on_delete=models.CASCADE, unique=True, verbose_name='프로젝트')
+    project = models.OneToOneField('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
     now_payment_order = models.ForeignKey('payment.InstallmentPaymentOrder', on_delete=models.SET_NULL,
                                           null=True, blank=True, verbose_name='현재 발행회차')
     host_name = models.CharField('시행자명', max_length=20)
@@ -23,7 +77,10 @@ class SalesBillIssue(models.Model):
     address3 = models.CharField('참고항목', max_length=30, blank=True)
     title = models.CharField('고지서 제목', max_length=80, db_index=True)
     content = models.TextField('고지서 내용')
-    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
+    creator = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name='등록자'
+    )
+    created = models.DateTimeField('등록일', auto_now_add=True, null=True, blank=True)
     updated = models.DateTimeField('최종 변경일', auto_now=True)
 
     class Meta:
@@ -32,22 +89,28 @@ class SalesBillIssue(models.Model):
         verbose_name_plural = "01. 프로젝트 고지서 정보"
 
     def __str__(self):
-        return f'{self.project}-고지서 정보'
+        return f'{self.project}-고지서 정보' if self.project_id else '고지서 정보'
 
     def clean(self):
         super().clean()
         if self.now_payment_order_id and self.project_id:
-            if self.now_payment_order.project_id != self.project_id:
+            from payment.models import InstallmentPaymentOrder
+            belongs = InstallmentPaymentOrder.objects.using('default').filter(
+                pk=self.now_payment_order_id, project_id=self.project_id
+            ).exists()
+            if not belongs:
                 raise ValidationError({'now_payment_order': '현재 발행회차의 프로젝트와 고지서의 프로젝트가 일치하지 않습니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None or 'now_payment_order' in update_fields or 'project' in update_fields:
+            self.clean()
         super().save(*args, **kwargs)
 
 
 class RegisteredSenderNumber(models.Model):
     """등록된 발신번호 (iwinv API에서 사전 등록 필요)"""
-    phone_number = models.CharField('발신번호', max_length=20, unique=True, db_index=True,
+    phone_number = models.CharField('발신번호', max_length=20,
                                     help_text='iwinv 관리자 페이지에서 사전 등록된 발신번호')
     label = models.CharField('설명', max_length=50, blank=True,
                              help_text='발신번호에 대한 설명 (예: 본사, 고객센터)')
@@ -59,11 +122,39 @@ class RegisteredSenderNumber(models.Model):
         ordering = ['-created_at']
         verbose_name = "02. 등록된 발신번호"
         verbose_name_plural = "02. 등록된 발신번호"
+        constraints = [
+            models.UniqueConstraint(
+                fields=['phone_number'],
+                condition=Q(is_active=True),
+                name='notice_uniq_active_sender_phone',
+            ),
+        ]
 
     def __str__(self):
         if self.label:
             return f'{self.phone_number} ({self.label})'
         return self.phone_number
+
+    def clean(self):
+        super().clean()
+        if not self.phone_number or not is_valid_korean_phone(self.phone_number, allow_representative=True):
+            raise ValidationError({'phone_number': '올바른 국내 발신번호 형식이 아닙니다.'})
+        canonical = format_korean_phone_canonical(self.phone_number, allow_representative=True)
+        self.phone_number = canonical
+        if self.is_active:
+            target_digits = normalize_korean_phone_digits(canonical)
+            qs = RegisteredSenderNumber.objects.using('default').filter(is_active=True)
+            if self.pk:
+                qs = qs.exclude(pk=self.pk)
+            for existing_num in qs.values_list('phone_number', flat=True):
+                if normalize_korean_phone_digits(existing_num) == target_digits:
+                    raise ValidationError({'phone_number': '이미 등록된 활성 발신번호입니다.'})
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None or 'phone_number' in update_fields or 'is_active' in update_fields:
+            self.clean()
+        super().save(*args, **kwargs)
 
 
 class MessageTemplate(models.Model):
@@ -94,12 +185,34 @@ class MessageTemplate(models.Model):
         ordering = ['-created_at']
         verbose_name = "03. 메시지 템플릿"
         verbose_name_plural = "03. 메시지 템플릿"
+        indexes = [
+            models.Index(fields=['is_active', 'message_type']),
+        ]
 
     def __str__(self):
         return f'{self.title} ({self.message_type})'
 
+    def clean(self):
+        super().clean()
+        if self.message_type == 'KAKAO' and not (self.template_code or '').strip():
+            raise ValidationError({'template_code': '카카오 알림톡 템플릿은 템플릿 코드가 필수입니다.'})
+        if self.variables is not None:
+            if not isinstance(self.variables, list) or len(self.variables) > 50 or not all(
+                isinstance(v, str) and len(v) <= 50 for v in self.variables
+            ):
+                raise ValidationError({'variables': '변수 목록은 50자 이하 문자열 배열(최대 50개)이어야 합니다.'})
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None or any(
+            f in update_fields for f in ('message_type', 'template_code', 'variables')
+        ):
+            self.clean()
+        super().save(*args, **kwargs)
+
 
 class MessageSendHistory(models.Model):
+    """메시지 발송 기록 (성공한 발송만 저장)"""
     # 기본 정보
     company_id = models.CharField('조직 구분 ID', max_length=100, blank=True)
     project = models.ForeignKey('project.Project', on_delete=models.SET_NULL,
@@ -108,7 +221,6 @@ class MessageSendHistory(models.Model):
                                   help_text='iwinv API 요청번호')
 
     # 발송 정보
-    """메시지 발송 기록 (성공한 발송만 저장)"""
     MESSAGE_TYPE_CHOICES = [
         ('SMS', 'SMS'),
         ('LMS', 'LMS'),
@@ -121,8 +233,8 @@ class MessageSendHistory(models.Model):
     message_content = models.TextField('메시지 내용')
 
     # 수신자 정보 (JSONField로 전체 배열 저장)
-    recipients = models.JSONField('수신번호 목록', help_text='발송된 전체 수신번호 배열')
-    recipient_count = models.IntegerField('수신자 수', default=0, db_index=True)
+    recipients = models.JSONField('수신번호 목록', default=list, help_text='발송된 전체 수신번호 배열')
+    recipient_count = models.PositiveIntegerField('수신자 수', default=0, db_index=True)
 
     # 예약 발송 정보
     scheduled_send = models.BooleanField('예약 발송', default=False)
@@ -131,7 +243,7 @@ class MessageSendHistory(models.Model):
     # 발송 시간 및 발송자
     sent_at = models.DateTimeField('발송 일시', db_index=True)
     sent_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
-                                null=True, verbose_name='발송자')
+                                null=True, blank=True, verbose_name='발송자')
 
     # 메타 정보
     created = models.DateTimeField('등록일', auto_now_add=True)
@@ -140,9 +252,21 @@ class MessageSendHistory(models.Model):
         ordering = ['-created']
         verbose_name = "04. 메시지 발송 기록"
         verbose_name_plural = "04. 메시지 발송 기록"
+        indexes = [
+            models.Index(fields=['project', '-created']),
+            models.Index(fields=['project', '-sent_at']),
+            models.Index(fields=['-created']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(scheduled_send=False) | Q(schedule_datetime__isnull=False),
+                name='notice_history_schedule_dt_required',
+            ),
+        ]
 
     def __str__(self):
-        return f'{self.message_type} - {self.sender_number} ({self.recipient_count}명) - {self.sent_at.strftime("%Y-%m-%d %H:%M")}'
+        sent_str = timezone.localtime(self.sent_at).strftime('%Y-%m-%d %H:%M') if self.sent_at else '-'
+        return f'{self.message_type} - {self.sender_number} ({self.recipient_count}명) - {sent_str}'
 
 
 class EmailNotice(models.Model):
@@ -173,6 +297,16 @@ class EmailNotice(models.Model):
         ordering = ['-created']
         verbose_name = "05. 이메일 발송 관리"
         verbose_name_plural = "05. 이메일 발송 관리"
+        indexes = [
+            models.Index(fields=['project', '-created']),
+            models.Index(fields=['-created']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(success_count__lte=F('total_recipients')) & Q(fail_count__lte=F('total_recipients')),
+                name='notice_email_counts_lte_total',
+            ),
+        ]
 
     def __str__(self):
         return f'[{self.get_status_display()}] {self.title} ({self.success_count}/{self.total_recipients}건)'
@@ -201,6 +335,15 @@ class EmailSendLog(models.Model):
         ordering = ['id']
         verbose_name = "06. 이메일 발송 로그"
         verbose_name_plural = "06. 이메일 발송 로그"
+        indexes = [
+            models.Index(fields=['email_notice', 'status']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['email_notice', 'recipient_email'],
+                name='notice_uniq_email_log_recipient',
+            ),
+        ]
 
     def __str__(self):
         return f'{self.recipient_name}({self.recipient_email}) - {self.get_status_display()}'
@@ -208,7 +351,15 @@ class EmailSendLog(models.Model):
     def clean(self):
         super().clean()
         if self.contractor_id and self.email_notice_id:
-            contractor_project_id = getattr(getattr(self.contractor, 'contract', None), 'project_id', None)
+            contractor_project_id = (
+                getattr(getattr(self.contractor, 'contract', None), 'project_id', None)
+                or getattr(getattr(self.contractor, 'prev_contract', None), 'project_id', None)
+            )
             if contractor_project_id and contractor_project_id != self.email_notice.project_id:
                 raise ValidationError({'contractor': '계약자의 프로젝트와 이메일 공지의 프로젝트가 일치하지 않습니다.'})
 
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        if update_fields is None or 'contractor' in update_fields or 'email_notice' in update_fields:
+            self.clean()
+        super().save(*args, **kwargs)

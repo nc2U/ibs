@@ -3,10 +3,15 @@ from work.models.project import IssueProject
 
 def get_project_pk_from_request(request, view):
     """요청으로부터 프로젝트 PK(정수)를 안전하게 추출합니다."""
-    data = getattr(request, 'data', {}) if hasattr(request, 'data') else {}
+    method = getattr(request, 'method', 'GET')
+    # SAFE_METHODS(GET/HEAD/OPTIONS)에서는 요청 본문(request.data)을 무시하여 쿼리-본문 불일치 IDOR 차단
+    if method in ('GET', 'HEAD', 'OPTIONS'):
+        data = {}
+    else:
+        raw_data = getattr(request, 'data', {}) if hasattr(request, 'data') else {}
+        data = raw_data if isinstance(raw_data, dict) else {}
     query_params = getattr(request, 'query_params', {}) if hasattr(request, 'query_params') else {}
     kwargs = getattr(view, 'kwargs', {}) or {}
-    method = getattr(request, 'method', 'GET')
 
     model = None
     qs = getattr(view, 'queryset', None)

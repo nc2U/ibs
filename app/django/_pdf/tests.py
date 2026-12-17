@@ -103,20 +103,52 @@ class PdfExportMixinTests(TestCase):
         result = PdfExportMixin.safe_url_fetcher('data:text/plain;base64,SGVsbG8=')
         self.assertIsNotNone(result)
 
-        # 5. 비인가 시스템 파일 경로 차단 (LFI 방어)
+        # 5. 비인가 시스템 파일 경로 및 소스코드 루트 차단 (LFI 방어)
         with self.assertRaises(ValueError):
             PdfExportMixin.safe_url_fetcher('file:///etc/passwd')
         with self.assertRaises(ValueError):
             PdfExportMixin.safe_url_fetcher('file:///etc/shadow')
+        with self.assertRaises(ValueError):
+            PdfExportMixin.safe_url_fetcher('//169.254.169.254/latest/meta-data/')
+        with self.assertRaises(ValueError):
+            PdfExportMixin.safe_url_fetcher('/etc/passwd')
+        with self.assertRaises(ValueError):
+            PdfExportMixin.safe_url_fetcher('http://100.64.0.1/internal')
 
-        # 6. BASE_DIR 내부 파일 file: URI 허용 (크로스 플랫폼/Windows 호환)
+        # 6. BASE_DIR 일반 소스 파일(manage.py 등)은 차단하고 STATIC/MEDIA 경로 파일만 허용
         from django.conf import settings
         from pathlib import Path
         base_file = Path(settings.BASE_DIR) / 'manage.py'
         if base_file.exists():
-            file_url = base_file.as_uri()
-            result = PdfExportMixin.safe_url_fetcher(file_url)
+            with self.assertRaises(ValueError):
+                PdfExportMixin.safe_url_fetcher(base_file.as_uri())
+
+        static_roots = [
+            *(getattr(settings, 'STATICFILES_DIRS', ()) or ()),
+            getattr(settings, 'STATIC_ROOT', None),
+        ]
+        sample_static = None
+        for root in static_roots:
+            if root and Path(root).exists():
+                for candidate in Path(root).rglob('*'):
+                    if candidate.is_file() and not candidate.name.startswith('.env'):
+                        sample_static = candidate
+                        break
+            if sample_static is not None:
+                break
+        if sample_static is not None:
+            result = PdfExportMixin.safe_url_fetcher(sample_static.as_uri())
             self.assertIsNotNone(result)
+
+    def test_query_token_authentication_is_rejected(self):
+        """URL 쿼리스트링(?token=) JWT 인증 폐지 검증"""
+        from rest_framework_simplejwt.tokens import RefreshToken
+        token = str(RefreshToken.for_user(self.user).access_token)
+        view = PdfExportMixin.as_view()
+        request = self.factory.get(f'/pdf/work/meeting/1/?token={token}')
+        request.user = AnonymousUser()
+        response = view(request)
+        self.assertEqual(response.status_code, 302)
 
     def test_today_proxy_is_dynamic(self):
         """TODAY 심볼 및 get_today()가 현재 날짜를 동적으로 반환하고 해시를 지원하는지 검증"""

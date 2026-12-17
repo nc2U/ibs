@@ -202,13 +202,14 @@ export const useNotice = defineStore('notice', () => {
         const sendResult = records.find(item => item.sendStatusCode !== 'WAIT') || records[0]
 
         // 발송 상태 확인
-        // '0', '06' = 성공
+        // '0', '06', '1000' = 성공 (SMS: '0'/'06', LMS/MMS: '1000')
         // 'WAIT' = 대기 중
         // 그 외 = 실패
         if (
           !sendResult ||
           sendResult.sendStatusCode === '0' ||
-          sendResult.sendStatusCode === '06'
+          sendResult.sendStatusCode === '06' ||
+          sendResult.sendStatusCode === '1000'
         ) {
           message('success', '발송 성공', `SMS가 성공적으로 발송되었습니다. (${recipientCount}건)`)
         } else if (sendResult.sendStatusCode === 'WAIT') {
