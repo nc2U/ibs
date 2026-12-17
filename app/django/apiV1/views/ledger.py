@@ -851,7 +851,14 @@ class CompanyBankTransactionViewSet(viewsets.ModelViewSet):
         try:
             return Response(build_company_monthly_summary(company_id, from_date, to_date))
         except ValueError as e:
-            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            logger.warning(
+                "Invalid input while building company monthly summary. company_id=%s, from_date=%s, to_date=%s, error=%s",
+                company_id, from_date, to_date, str(e)
+            )
+            return Response(
+                {'error': 'Invalid request parameters for monthly summary'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
 
     @action(detail=False, methods=['get'])
     def daily_transactions(self, request):
