@@ -442,9 +442,10 @@ class MessageViewSet(viewsets.ViewSet):
             }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         except ValueError as e:
+            logger.warning("ValueError in send_sms: %s", e, exc_info=True)
             return Response({
                 'resultCode': -1,
-                'message': str(e),
+                'message': '잘못된 요청입니다.',
                 'requestNo': None,
                 'msgType': message_type,
             }, status=status.HTTP_400_BAD_REQUEST)
