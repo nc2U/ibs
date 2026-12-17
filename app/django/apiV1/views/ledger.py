@@ -1998,7 +1998,10 @@ class CompanyLedgerLastDealDateViewSet(mixins.ListModelMixin, viewsets.GenericVi
             if c_id is None:
                 return Response({'error': 'company must be integer'}, status=status.HTTP_400_BAD_REQUEST)
             qs = qs.filter(company_id=c_id)
-        rows = qs.order_by('-deal_date', '-created_at')[:1]
+        rows = list(qs.order_by('-deal_date', '-created_at')[:1])
+        page = self.paginate_queryset(rows)
+        if page is not None:
+            return self.get_paginated_response(self.get_serializer(page, many=True).data)
         return Response(self.get_serializer(rows, many=True).data)
 
 
@@ -2054,7 +2057,10 @@ class ProjectLedgerLastDealDateViewSet(mixins.ListModelMixin, viewsets.GenericVi
             if p_id is None:
                 return Response({'error': 'project must be integer'}, status=status.HTTP_400_BAD_REQUEST)
             qs = qs.filter(project_id=p_id)
-        rows = qs.order_by('-deal_date', '-created_at')[:1]
+        rows = list(qs.order_by('-deal_date', '-created_at')[:1])
+        page = self.paginate_queryset(rows)
+        if page is not None:
+            return self.get_paginated_response(self.get_serializer(page, many=True).data)
         return Response(self.get_serializer(rows, many=True).data)
 
 

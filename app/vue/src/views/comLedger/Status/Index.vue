@@ -75,8 +75,9 @@ const comLedgerLastDealDate = computed(() => ledgerStore.comLedgerLastDealDate) 
 
 const isCalculated = computed(
   () =>
-    !!comLedgerCalculated.value &&
-    comLedgerCalculated.value.calculated >= (comLedgerLastDealDate.value?.deal_date ?? ''),
+    !!comLedgerCalculated.value?.calculated &&
+    !!comLedgerLastDealDate.value?.deal_date &&
+    comLedgerCalculated.value.calculated >= comLedgerLastDealDate.value.deal_date,
 ) // 최종 정산 일자 이후에 거래 기록이 없음 === true
 
 const checkBalance = async () => {

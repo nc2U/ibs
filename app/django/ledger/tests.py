@@ -2799,11 +2799,24 @@ class LedgerAuditHardeningRegressionTests(LedgerTestBase):
 
         self.client.force_authenticate(user=self.admin_user)
 
-        # LastDealDateViewSet 및 잘못된 파라미터 방어
-        self.assertIn(
-            self.client.get('/api/v1/ledger/company-last-deal-date/').status_code,
-            (http_status.HTTP_200_OK,),
+        # LastDealDateViewSet 페이지네이션(results) 및 잘못된 파라미터 방어
+        ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a, deal_date=date(2026, 9, 15),
+            sort=self.sort_deposit, amount=10000, content='최종거래 프로젝트', creator=self.admin_user,
         )
+        CompanyBankTransaction.objects.create(
+            company=self.company, bank_account=self.com_bank_a, deal_date=date(2026, 9, 15),
+            sort=self.sort_deposit, amount=10000, content='최종거래 본사', creator=self.admin_user,
+        )
+        res_com_last = self.client.get(f'/api/v1/ledger/company-last-deal-date/?company={self.company.pk}')
+        self.assertEqual(res_com_last.status_code, http_status.HTTP_200_OK)
+        self.assertIn('results', res_com_last.data)
+        self.assertEqual(res_com_last.data['results'][0]['deal_date'], '2026-09-15')
+
+        res_proj_last = self.client.get(f'/api/v1/ledger/project-last-deal-date/?project={self.project_a.pk}')
+        self.assertEqual(res_proj_last.status_code, http_status.HTTP_200_OK)
+        self.assertIn('results', res_proj_last.data)
+        self.assertEqual(res_proj_last.data['results'][0]['deal_date'], '2026-09-15')
         self.assertEqual(
             self.client.get('/api/v1/ledger/project-account/?parent=abc').status_code,
             http_status.HTTP_400_BAD_REQUEST,

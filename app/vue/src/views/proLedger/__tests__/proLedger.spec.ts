@@ -663,6 +663,56 @@ describe('proLedger module', () => {
       )
       expect(mockedApi.post).not.toHaveBeenCalled()
     })
+
+    it('Status/Index keeps balance unconfirmed when newer transactions exist after calculated date', async () => {
+      seedProjectPerms([PERM.LEDGER_READ, PERM.LEDGER_MANAGE], false, 10)
+      const calcRows = [{ pk: 1, project: 10, calculated: '2026-08-31' }]
+      let lastDealPayload: unknown = {
+        count: 1,
+        results: [{ deal_date: '2026-09-15' }],
+      }
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url === '/project/10/') return Promise.resolve({ data: { pk: 10, name: '테스트 프로젝트' } })
+        if (url === '/ledger/project-transaction/balance_by_account/')
+          return Promise.resolve({ data: [] })
+        if (url === '/ledger/project-calculation/')
+          return Promise.resolve({ data: { count: 1, results: calcRows } })
+        if (url === '/ledger/project-last-deal-date/')
+          return Promise.resolve({ data: lastDealPayload })
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      const wrapper = mount(StatusIndex, {
+        global: {
+          plugins: [vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            Loading: true,
+            ContentHeader: ContentHeaderStub,
+            ContentBody: ContentBodyStub,
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+          },
+        },
+      })
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('당일잔고 정산확인')
+      expect(wrapper.text()).not.toContain('잔고정산 확인완료')
+
+      // Empty last-deal-date must not evaluate calculated('2026-08-31') >= '' as true
+      const store = useProLedger()
+      lastDealPayload = { count: 0, results: [] }
+      await store.fetchProLedgerLastDealDate(10)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('잔고정산 확인완료')
+
+      // Bare array response fallback + exact match on calculated date enables 확인완료
+      lastDealPayload = [{ deal_date: '2026-08-31' }]
+      await store.fetchProLedgerLastDealDate(10)
+      await flushPromises()
+      expect(wrapper.text()).toContain('잔고정산 확인완료')
+    })
   })
 
   describe('Status components', () => {

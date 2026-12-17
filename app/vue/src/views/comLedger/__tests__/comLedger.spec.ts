@@ -31,6 +31,7 @@ import MonthlySummaryTable from '../Status/components/MonthlySummaryTable.vue'
 import DateChoicer from '../Status/components/DateChoicer.vue'
 import TabSelect from '../Status/components/TabSelect.vue'
 import CashListByDate from '../Status/components/CashListByDate.vue'
+import ComStatusIndex from '../Status/Index.vue'
 
 vi.mock('@/api', () => ({
   default: {
@@ -1155,6 +1156,65 @@ describe('comLedger module', () => {
         },
       })
       expect(cashWrapper.text()).toContain('(미분류)')
+    })
+
+    it('Status/Index keeps balance unconfirmed when newer company transactions exist and parses both payload shapes', async () => {
+      seedPermissions([PERM.HQ_LEDGER_READ, PERM.HQ_LEDGER_MANAGE])
+      const comStore = useCompany()
+      comStore.companyList = [{ pk: 1, name: '본사' }] as unknown as typeof comStore.companyList
+      comStore.company = { pk: 1, name: '본사' } as unknown as typeof comStore.company
+
+      let lastDealPayload: unknown = { count: 1, results: [{ deal_date: '2026-09-15' }] }
+      mockedApi.get.mockImplementation((url: string) => {
+        if (url.startsWith('/ledger/company-calculation/')) {
+          return Promise.resolve({
+            data: { count: 1, results: [{ pk: 1, company: 1, calculated: '2026-08-31' }] },
+          })
+        }
+        if (url.startsWith('/ledger/company-last-deal-date/')) {
+          return Promise.resolve({ data: lastDealPayload })
+        }
+        if (url.includes('balance_by_account')) return Promise.resolve({ data: [] })
+        if (url.includes('monthly_summary')) return Promise.resolve({ data: null })
+        return Promise.resolve({ data: { count: 0, results: [] } })
+      })
+
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [{ path: '/com-ledger/status', component: ComStatusIndex }],
+      })
+      await router.push('/com-ledger/status')
+      await router.isReady()
+
+      const wrapper = mount(ComStatusIndex, {
+        global: {
+          plugins: [router, vuetify, CoreuiVue],
+          directives: { tooltip: tooltipDirective },
+          stubs: {
+            Loading: true,
+            ContentHeader: { template: '<div class="content-header-stub" />' },
+            ContentBody: { template: '<div class="content-body-stub"><slot /></div>' },
+            ComLedgerAuthGuard: { template: '<div class="auth-stub"><slot /></div>' },
+            CIcon: CIconStub,
+            DatePicker: DatePickerStub,
+          },
+        },
+      })
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('당일잔고 정산확인')
+      expect(wrapper.text()).not.toContain('잔고정산 확인완료')
+
+      const store = useComLedger()
+      lastDealPayload = { count: 0, results: [] }
+      await store.fetchComLedgerLastDealDate(1)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('잔고정산 확인완료')
+
+      lastDealPayload = [{ deal_date: '2026-08-31' }]
+      await store.fetchComLedgerLastDealDate(1)
+      await flushPromises()
+      expect(wrapper.text()).toContain('잔고정산 확인완료')
     })
   })
 })

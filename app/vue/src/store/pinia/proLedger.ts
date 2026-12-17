@@ -308,12 +308,12 @@ export const useProLedger = defineStore('proLedger', () => {
 
   const proLedgerCalculation = ref<ProCalculated[]>([])
   const proLedgerCalculated = computed(() =>
-    proLedgerCalculation.value.length ? proLedgerCalculation.value[0] : null,
+    proLedgerCalculation.value?.length ? proLedgerCalculation.value[0] : null,
   )
 
   const proLedgerLastDealList = ref<{ deal_date: string }[]>([])
   const proLedgerLastDealDate = computed(() =>
-    proLedgerLastDealList.value.length ? proLedgerLastDealList.value[0] : null,
+    proLedgerLastDealList.value?.length ? proLedgerLastDealList.value[0] : null,
   )
 
   const fetchProLedgerBalanceByAccList = async (payload: {
@@ -377,7 +377,12 @@ export const useProLedger = defineStore('proLedger', () => {
   const fetchProLedgerLastDealDate = async (pro: number) =>
     await api
       .get('/ledger/project-last-deal-date/', { params: { project: pro } })
-      .then(res => (proLedgerLastDealList.value = res.data.results))
+      .then(
+        res =>
+          (proLedgerLastDealList.value = Array.isArray(res.data)
+            ? res.data
+            : (res.data?.results ?? [])),
+      )
       .catch(err => errorHandle(err))
 
   // --- Picker 공유 상태 및 로직 ---

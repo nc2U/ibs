@@ -335,12 +335,12 @@ export const useComLedger = defineStore('comLedger', () => {
 
   const comLedgerCalculation = ref<ComCalculated[]>([])
   const comLedgerCalculated = computed(() =>
-    comLedgerCalculation.value.length ? comLedgerCalculation.value[0] : null,
+    comLedgerCalculation.value?.length ? comLedgerCalculation.value[0] : null,
   )
 
   const comLedgerLastDealList = ref<{ deal_date: string }[]>([])
   const comLedgerLastDealDate = computed(() =>
-    comLedgerLastDealList.value.length ? comLedgerLastDealList.value[0] : null,
+    comLedgerLastDealList.value?.length ? comLedgerLastDealList.value[0] : null,
   )
 
   let balanceByAccSeq = 0
@@ -437,7 +437,12 @@ export const useComLedger = defineStore('comLedger', () => {
   const fetchComLedgerLastDealDate = async (com: number) =>
     await api
       .get(`/ledger/company-last-deal-date/?company=${com}`)
-      .then(res => (comLedgerLastDealList.value = res.data.results))
+      .then(
+        res =>
+          (comLedgerLastDealList.value = Array.isArray(res.data)
+            ? res.data
+            : (res.data?.results ?? [])),
+      )
       .catch(err => errorHandle(err))
 
   // --- Picker 공유 상태 및 로직 ---
