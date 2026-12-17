@@ -4,6 +4,7 @@
 """
 import calendar
 import datetime
+import logging
 import os
 import tempfile
 from collections import defaultdict
@@ -31,6 +32,9 @@ from ledger.services.company_monthly_summary import build_company_monthly_summar
 from ledger.services.company_transaction import get_company_transactions
 from ledger.services.project_transaction import get_project_transactions, prefetch_project_transactions
 from project.models import Project, ProjectOutBudget
+
+
+logger = logging.getLogger(__name__)
 
 
 def _get_today_str():
@@ -1281,8 +1285,17 @@ class ExportCompanyMonthlySummary(ExcelExportMixin):
 
         try:
             data = build_company_monthly_summary(company.pk, from_date, to_date)
-        except ValueError as e:
-            return HttpResponse(str(e), status=400, content_type='text/plain; charset=utf-8')
+        except ValueError:
+            logger.warning(
+                'Failed to build company monthly summary. company_id=%s from_date=%s to_date=%s',
+                company.pk, from_date, to_date,
+                exc_info=True,
+            )
+            return HttpResponse(
+                '요청한 기간의 월별 집계를 생성할 수 없습니다.',
+                status=400,
+                content_type='text/plain; charset=utf-8',
+            )
 
         output, workbook, worksheet = self.create_workbook('월별_자금집계')
         title_format = self.create_title_format(workbook)
