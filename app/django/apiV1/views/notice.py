@@ -537,9 +537,10 @@ class MessageViewSet(viewsets.ViewSet):
             }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
         except ValueError as e:
+            logger.exception("Validation error in send_mms: %s", e)
             return Response({
                 'resultCode': -1,
-                'message': str(e),
+                'message': '잘못된 요청입니다.',
                 'requestNo': None,
                 'msgType': 'MMS',
             }, status=status.HTTP_400_BAD_REQUEST)
