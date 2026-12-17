@@ -682,7 +682,7 @@ describe('payment module regression suite', () => {
 
     const submitted = wrapper.emitted('on-submit')
     expect(submitted).toBeTruthy()
-    const [txId, payload, done] = submitted![0] as [
+    const [txId, payload, done] = submitted![0] as unknown as [
       number,
       { content: string; accounting_entries: Array<Record<string, unknown>> },
       (ok: boolean) => void,
