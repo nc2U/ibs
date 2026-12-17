@@ -633,10 +633,11 @@ class MessageViewSet(viewsets.ViewSet):
                 'fail': fail_count,
             }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
 
-        except ValueError as e:
+        except ValueError:
+            logger.warning("Validation error in send_kakao", exc_info=True)
             return Response({
                 'code': -1,
-                'message': str(e),
+                'message': '잘못된 요청 값입니다.',
                 'success': 0,
                 'fail': fail_count,
             }, status=status.HTTP_400_BAD_REQUEST)
