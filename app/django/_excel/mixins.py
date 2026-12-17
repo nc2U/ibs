@@ -11,11 +11,14 @@ from urllib.parse import quote
 
 import xlsxwriter
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.db.utils import DataError
 from django.http import HttpResponse
 from django.utils import timezone
 from django.views.generic import View
 
 from project.models import Project
+
+_MAX_BIGINT = 9_223_372_036_854_775_807
 
 
 class _TodayProxy(str):
@@ -126,9 +129,11 @@ class ExcelExportMixin(LoginRequiredMixin, View):
 
     @staticmethod
     def sanitize_excel_cell(value):
-        """엑셀 수식 인젝션 방어 (=, +, -, @, 탭, CR로 시작하는 문자열 이스케이프)"""
-        if isinstance(value, str) and value[:1] in ('=', '+', '-', '@', '\t', '\r'):
-            return f"'{value}"
+        """엑셀 수식 인젝션 방어 (=, +, -, @, 탭, CR, LF 및 선행 공백 뒤 수식 기호 이스케이프)"""
+        if isinstance(value, str):
+            stripped = value.lstrip(' \t\r\n')
+            if value[:1] in ('=', '+', '-', '@', '\t', '\r', '\n') or stripped[:1] in ('=', '+', '-', '@'):
+                return f"'{value}"
         return value
 
     @staticmethod
@@ -144,7 +149,9 @@ class ExcelExportMixin(LoginRequiredMixin, View):
         clean_name = clean_name[:100].strip() or default
 
         encoded_filename = quote(f'{clean_name}{ext}')
-        ascii_name = clean_name.encode('ascii', 'ignore').decode('ascii').strip() or 'download'
+        ascii_name = clean_name.encode('ascii', 'ignore').decode('ascii').strip(' .-')
+        if not re.search(r'[A-Za-z0-9]', ascii_name):
+            ascii_name = 'download'
         ascii_name = ascii_name[:100]
         return f'attachment; filename="{ascii_name}{ext}"; filename*=UTF-8\'\'{encoded_filename}'
 
@@ -163,17 +170,17 @@ class ExcelExportMixin(LoginRequiredMixin, View):
         return cleaned[:31] if cleaned else default
 
     @classmethod
-    def create_workbook(cls, sheet_name=None, in_memory=False, default_row=20):
+    def create_workbook(cls, sheet_name=None, in_memory=False, default_row=20, constant_memory=False):
         """워크북과 워크시트 생성 (수식/URL 자동 변환 비활성화로 수식 주입 차단)"""
         output = io.BytesIO()
-        workbook = xlsxwriter.Workbook(
-            output,
-            {
-                'in_memory': in_memory,
-                'strings_to_formulas': False,
-                'strings_to_urls': False,
-            },
-        )
+        options = {
+            'in_memory': in_memory,
+            'strings_to_formulas': False,
+            'strings_to_urls': False,
+        }
+        if constant_memory and not in_memory:
+            options['constant_memory'] = True
+        workbook = xlsxwriter.Workbook(output, options)
         worksheet = workbook.add_worksheet(cls.sanitize_sheet_name(sheet_name))
         worksheet.set_default_row(default_row)
         return output, workbook, worksheet
@@ -240,17 +247,18 @@ class ExcelExportMixin(LoginRequiredMixin, View):
     def write_title(self, worksheet, workbook, row_num, col_count, title):
         """제목 작성"""
         title_format = self.create_title_format(workbook)
+        safe_title = self.sanitize_excel_cell(title)
         worksheet.set_row(row_num, 50)
         if col_count > 0:
-            worksheet.merge_range(row_num, 0, row_num, col_count, title, title_format)
+            worksheet.merge_range(row_num, 0, row_num, col_count, safe_title, title_format)
         else:
-            worksheet.write(row_num, 0, title, title_format)
+            worksheet.write(row_num, 0, safe_title, title_format)
         return row_num + 1
 
     @classmethod
     def write_date_info(cls, worksheet, workbook, row_num, col_count, date_str=None, right_format=None):
         """날짜 정보 작성 (동적 현재 일자 적용)"""
-        date_info = (date_str or cls.get_today_str()) + ' 현재'
+        date_info = cls.sanitize_excel_cell((str(date_str) if date_str else cls.get_today_str()) + ' 현재')
         worksheet.set_row(row_num, 18)
 
         # Use the provided format or create once
@@ -314,7 +322,9 @@ class ExcelExportMixin(LoginRequiredMixin, View):
                     value = self.get_field_value(item, field_name)
 
                     # 값의 타입 및 컬럼 헤더명에 따른 적절한 서식 매칭
-                    if isinstance(value, float) and (value % 1):
+                    if isinstance(value, bool):
+                        cell_format = default_format
+                    elif isinstance(value, float) and (value % 1):
                         cell_format = decimal_format
                     elif isinstance(value, (int, float)):
                         cell_format = number_format
@@ -325,7 +335,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
                     else:
                         cell_format = default_format
 
-                    worksheet.write(row_num, col_num, value, cell_format)
+                    worksheet.write(row_num, col_num, self.sanitize_excel_cell(value), cell_format)
             row_num += 1
 
         return row_num
@@ -360,17 +370,19 @@ class ExcelExportMixin(LoginRequiredMixin, View):
             if value is None:
                 return ''
 
-            # 1. 숫자 타입 보존 (Decimal, int, float) -> 엑셀에서 수식/합계 정상 작동
+            # 1. 숫자 타입 보존 (Decimal, int, float; bool 제외) -> 엑셀에서 수식/합계 정상 작동
+            if isinstance(value, bool):
+                return value
             if isinstance(value, Decimal):
                 return float(value) if value % 1 else int(value)
             if isinstance(value, (int, float)):
                 return value
 
-            # 2. 날짜/시간 포맷팅
-            if isinstance(value, datetime.date):
-                return value.strftime('%Y-%m-%d')
-            elif isinstance(value, datetime.datetime):
+            # 2. 날짜/시간 포맷팅 (datetime은 date의 서브클래스이므로 먼저 검사)
+            if isinstance(value, datetime.datetime):
                 return value.strftime('%Y-%m-%d %H:%M')
+            elif isinstance(value, datetime.date):
+                return value.strftime('%Y-%m-%d')
 
             # 3. 기타 값은 문자열 반환
             return str(value)
@@ -381,10 +393,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
     def create_response(output, workbook, filename):
         """HTTP 응답 생성 (중복 close 방지 및 파일명 인젝션 방어)"""
         if not getattr(workbook, 'fileclosed', 0):
-            try:
-                workbook.close()
-            except Exception:
-                pass
+            workbook.close()
 
         output.seek(0)
         response = HttpResponse(
@@ -400,14 +409,20 @@ class ProjectFilterMixin:
 
     @staticmethod
     def get_project(request):
-        """요청에서 프로젝트 추출"""
+        """요청에서 프로젝트 추출 (64비트 정수 범위 및 오버플로우 방어)"""
         project_id = request.GET.get('project')
-        if project_id:
-            try:
-                return Project.objects.filter(pk=project_id).first()
-            except (ValueError, TypeError):
-                return None
-        return None
+        if not project_id or isinstance(project_id, bool):
+            return None
+        try:
+            proj_int = int(project_id)
+        except (ValueError, TypeError):
+            return None
+        if not (1 <= proj_int <= _MAX_BIGINT):
+            return None
+        try:
+            return Project.objects.select_related('issue_project').filter(pk=proj_int).first()
+        except (ValueError, TypeError, DataError, OverflowError):
+            return None
 
     @staticmethod
     def get_selected_columns(request):
@@ -564,7 +579,7 @@ class AdvancedExcelMixin:
             summary_format = formats['header']
 
         for col_num, value in enumerate(data):
-            worksheet.write(row_num, col_num, value, summary_format)
+            worksheet.write(row_num, col_num, ExcelExportMixin.sanitize_excel_cell(value), summary_format)
 
         return row_num + 1
 

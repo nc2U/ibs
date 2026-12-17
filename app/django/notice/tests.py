@@ -1185,15 +1185,15 @@ class NoticeHardeningRegressionTests(NoticeAppSecurityTests):
         )
         # order_1(계약금, pay_sort='1') = 10M, order_tax(pay_sort='7' 제세공과금, PM아님) = 2M, order_pm(pay_sort='9' 업무대행비) = 5M
         order_tax = InstallmentPaymentOrder.objects.create(
-            project=self.project_a, pay_sort='7', pay_code=2, pay_time=1, pay_name='취득세',
+            project=self.project_a, pay_sort='7', pay_code=2, pay_time=2, pay_name='취득세',
             pay_due_date='2026-07-01',
         )
         order_pm = InstallmentPaymentOrder.objects.create(
-            project=self.project_a, pay_sort='9', pay_code=2, pay_time=2, pay_name='업무대행비',
+            project=self.project_a, pay_sort='9', pay_code=2, pay_time=3, pay_name='업무대행비',
             pay_due_date='2026-07-15', is_late_penalty=True, late_penalty_ratio=Decimal('10.0'),
         )
         order_mid = InstallmentPaymentOrder.objects.create(
-            project=self.project_a, pay_sort='2', pay_code=3, pay_time=1, pay_name='1차 중도금',
+            project=self.project_a, pay_sort='2', pay_code=3, pay_time=4, pay_name='1차 중도금',
             pay_due_date='2026-08-01',
         )
         PaymentPerInstallment.objects.create(sales_price=sp, pay_order=self.order_1, amount=10_000_000)

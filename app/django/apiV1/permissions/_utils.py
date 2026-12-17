@@ -1,6 +1,21 @@
 from work.models.project import IssueProject
 
 
+_MAX_BIGINT = 9_223_372_036_854_775_807
+
+
+def _parse_bounded_int(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= parsed <= _MAX_BIGINT):
+        return None
+    return parsed
+
+
 def get_project_pk_from_request(request, view):
     """요청으로부터 프로젝트 PK(정수)를 안전하게 추출합니다."""
     method = getattr(request, 'method', 'GET')
@@ -33,6 +48,7 @@ def get_project_pk_from_request(request, view):
     if pk is None:
         pk = (
             query_params.get('building_unit__project')
+            or query_params.get('sales_price__project')
             or query_params.get('agency__project')
             or query_params.get('team__agency__project')
             or query_params.get('contract__project')
@@ -43,10 +59,9 @@ def get_project_pk_from_request(request, view):
         pk = kwargs.get('pk')
 
     if pk is not None:
-        try:
-            return int(pk)
-        except (TypeError, ValueError):
-            pass
+        parsed_pk = _parse_bounded_int(pk)
+        if parsed_pk is not None:
+            return parsed_pk
 
     # building_unit 기반 프로젝트 ID 역추적 (items.HouseUnit 등)
     bldg_pk = (
@@ -207,14 +222,35 @@ def get_project_pk_from_request(request, view):
         except Exception:
             pass
 
+    # payment.SalesPriceByGT 기반 프로젝트 ID 역추적 (PaymentPerInstallment 등)
+    sp_price_pk = _parse_bounded_int(
+        (data.get('sales_price') if isinstance(data, dict) else None)
+        or query_params.get('sales_price')
+    )
+    if sp_price_pk is not None:
+        try:
+            from payment.models import SalesPriceByGT
+            return SalesPriceByGT.objects.filter(pk=sp_price_pk).values_list('project_id', flat=True).first()
+        except Exception:
+            pass
+
+    # payment.InstallmentPaymentOrder 기반 프로젝트 ID 역추적 (PaymentPerInstallment 등)
+    pay_order_pk = _parse_bounded_int(
+        (data.get('pay_order') if isinstance(data, dict) else None)
+        or query_params.get('pay_order')
+    )
+    if pay_order_pk is not None:
+        try:
+            from payment.models import InstallmentPaymentOrder
+            return InstallmentPaymentOrder.objects.filter(pk=pay_order_pk).values_list('project_id', flat=True).first()
+        except Exception:
+            pass
+
     # 직접 project 필드가 없는 모델의 안전한 목록 조회(GET/HEAD/OPTIONS, detail pk 없음) 시에만 ?project= 폴백
     if not has_direct_project_field and method in ('GET', 'HEAD', 'OPTIONS') and 'pk' not in kwargs:
-        q_proj = query_params.get('project')
-        if q_proj is not None:
-            try:
-                return int(q_proj)
-            except (TypeError, ValueError):
-                pass
+        parsed_q_proj = _parse_bounded_int(query_params.get('project'))
+        if parsed_q_proj is not None:
+            return parsed_q_proj
 
     return None
 

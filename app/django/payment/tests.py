@@ -1,5 +1,6 @@
 import uuid
 from datetime import date
+from decimal import Decimal
 from unittest.mock import patch
 from django.contrib.admin.sites import AdminSite
 from django.contrib.auth import get_user_model
@@ -1233,5 +1234,575 @@ class PaymentAuditFixRegressionTests(PaymentTestCaseBase):
         ):
             res = self.client.get(url_by_cont, params)
             self.assertEqual(res.status_code, 200)
+
+
+class PaymentHardeningRegressionTests(PaymentTestCaseBase):
+    """payment 앱 및 관련 API/유틸/Admin/Excel/PDF 하드닝 회귀 테스트"""
+
+    @staticmethod
+    def _extract_xlsx_text(content: bytes) -> str:
+        import io
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        chunks = []
+        with zipfile.ZipFile(io.BytesIO(content)) as zf:
+            for name in sorted(zf.namelist()):
+                if name.endswith('.xml'):
+                    root = ET.fromstring(zf.read(name))
+                    for elem in root.iter():
+                        if elem.text:
+                            chunks.append(elem.text)
+        return '\n'.join(chunks)
+
+    def _create_member_with_perms(self, username, issue_proj, codes):
+        user = User.objects.create_user(
+            username=username,
+            email=f'{username}@test.com',
+            password='password123',
+        )
+        role = Role.objects.create(name=f'role-{username}', creator=self.user)
+        for code in codes:
+            module = code.split('.')[0]
+            perm, _ = Permission.objects.get_or_create(
+                module=module,
+                code=code,
+                defaults={'name': code},
+            )
+            role.permissions.add(perm)
+        member = Member.objects.create(project=issue_proj, user=user)
+        member.roles.add(role)
+        return user
+
+    # ------------------------------------------------------------------
+    # 1. API Permissions (Option A) & Locked/Closed Isolation
+    # ------------------------------------------------------------------
+    def test_payment_per_installment_permissions_and_lock(self):
+        ppi = PaymentPerInstallment.objects.create(
+            sales_price=self.sales_price,
+            pay_order=self.pay_order_down,
+            amount=30000000,
+        )
+        list_url = '/api/v1/payment-installment/'
+        detail_url = f'{list_url}{ppi.pk}/'
+
+        # Anonymous blocked
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.client.get(list_url).status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # User with project.read can GET, cannot PATCH/POST
+        user_proj_read = self._create_member_with_perms('proj_reader', self.issue_project, ['project.read'])
+        self.client.force_authenticate(user=user_proj_read)
+        self.assertEqual(self.client.get(list_url).status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            self.client.patch(detail_url, {'amount': 31000000}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # User with project.update can PATCH
+        user_proj_upd = self._create_member_with_perms(
+            'proj_updater', self.issue_project, ['project.read', 'project.update']
+        )
+        self.client.force_authenticate(user=user_proj_upd)
+        self.assertEqual(
+            self.client.patch(detail_url, {'amount': 31000000}, format='json').status_code,
+            status.HTTP_200_OK,
+        )
+
+        # Cross-project user cannot see or modify project A's PPI
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(self.client.get(detail_url).status_code, status.HTTP_404_NOT_FOUND)
+
+        # Locked/closed project blocks writes even for superuser; status='9' excluded from read
+        self.issue_project.status = '2'
+        self.issue_project.save(update_fields=['status'])
+        self.client.force_authenticate(user=self.user)
+        self.assertEqual(
+            self.client.patch(detail_url, {'amount': 32000000}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        self.issue_project.status = '9'
+        self.issue_project.save(update_fields=['status'])
+        self.assertEqual(self.client.get(list_url).data['count'], 0)
+        self.assertEqual(self.client.get(detail_url).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_status_by_unit_type_allows_contract_or_payment_read(self):
+        url_legacy = f'/api/v1/payment-status-by-unit-type/?project={self.project.pk}'
+        url_ledger = f'/api/v1/ledger/payment-status-by-unit-type/?project={self.project.pk}'
+
+        contract_reader = self._create_member_with_perms('cont_reader', self.issue_project, ['contract.read'])
+        self.client.force_authenticate(user=contract_reader)
+        self.assertEqual(self.client.get(url_legacy).status_code, status.HTTP_200_OK)
+        self.assertEqual(self.client.get(url_ledger).status_code, status.HTTP_200_OK)
+
+        unrelated_user = self._create_member_with_perms('no_perm', self.issue_project, ['forum.read'])
+        self.client.force_authenticate(user=unrelated_user)
+        self.assertEqual(self.client.get(url_legacy).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get(url_ledger).status_code, status.HTTP_403_FORBIDDEN)
+
+        # Cross-project access denied
+        self.client.force_authenticate(user=self.user_b)
+        self.assertEqual(self.client.get(url_legacy).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_locked_project_excluded_from_payment_viewsets_and_oversized_ids(self):
+        self.issue_project_b.status = '9'
+        self.issue_project_b.save(update_fields=['status'])
+        InstallmentPaymentOrder.objects.create(
+            project=self.project_b,
+            pay_code=1,
+            pay_time=1,
+            pay_name='잠금차수',
+        )
+        DownPayment.objects.create(
+            project=self.project_b,
+            order_group=OrderGroup.objects.create(project=self.project_b, order_number=1, sort='2', name='B차수'),
+            unit_type=UnitType.objects.create(project=self.project_b, name='B59', sort='1', num_unit=5),
+            payment_amount=10000000,
+        )
+        OverDueRule.objects.create(project=self.project_b, term_start=1, term_end=30, rate_year='5.00')
+
+        self.client.force_authenticate(user=self.user)
+        for endpoint in (
+            '/api/v1/price/',
+            '/api/v1/pay-order/',
+            '/api/v1/payment-installment/',
+            '/api/v1/down-payment/',
+            '/api/v1/over-due-rule/',
+            '/api/v1/ledger/payment/',
+            '/api/v1/ledger/all-payment/',
+        ):
+            res_list = self.client.get(endpoint)
+            self.assertEqual(res_list.status_code, status.HTTP_200_OK, endpoint)
+            results = res_list.data.get('results', res_list.data)
+            self.assertTrue(
+                all(item.get('project') != self.project_b.pk for item in results if isinstance(item, dict)),
+                endpoint,
+            )
+            res_locked_q = self.client.get(f'{endpoint}?project={self.project_b.pk}')
+            self.assertEqual(res_locked_q.status_code, status.HTTP_403_FORBIDDEN, endpoint)
+
+        # Locked project rejected on summary endpoints and oversized integer returns 400/404, not 500
+        self.assertEqual(
+            self.client.get(f'/api/v1/ledger/overall-summary/?project={self.project_b.pk}').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        oversized = '99999999999999999999999999'
+        self.assertIn(
+            self.client.get(f'/api/v1/price/?project={oversized}').status_code,
+            (status.HTTP_400_BAD_REQUEST, status.HTTP_404_NOT_FOUND),
+        )
+        self.assertIn(
+            self.client.get(f'/api/v1/ledger/overall-summary/?project={oversized}').status_code,
+            (status.HTTP_400_BAD_REQUEST, status.HTTP_404_NOT_FOUND),
+        )
+
+    def test_config_viewsets_option_a_perms_immutability_and_overduerule_filter(self):
+        rule = OverDueRule.objects.create(
+            project=self.project, term_start=1, term_end=30, rate_year='5.00'
+        )
+        proj_updater = self._create_member_with_perms(
+            'cfg_updater', self.issue_project, ['project.read', 'project.update']
+        )
+        self.client.force_authenticate(user=proj_updater)
+
+        # Cross-project target blocked (403); even superuser cannot mutate project (400)
+        res = self.client.patch(
+            f'/api/v1/over-due-rule/{rule.pk}/',
+            {'project': self.project_b.pk, 'rate_year': '6.00'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+        self.client.force_authenticate(user=self.user)
+        res_immut = self.client.patch(
+            f'/api/v1/over-due-rule/{rule.pk}/',
+            {'project': self.project_b.pk, 'rate_year': '6.00'},
+            format='json',
+        )
+        self.assertEqual(res_immut.status_code, status.HTTP_400_BAD_REQUEST)
+        self.client.force_authenticate(user=proj_updater)
+
+        # Valid update succeeds + OverDueRuleViewSet filterset works
+        ok_res = self.client.patch(
+            f'/api/v1/over-due-rule/{rule.pk}/',
+            {'rate_year': '6.50'},
+            format='json',
+        )
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+        filt_res = self.client.get(f'/api/v1/over-due-rule/?project={self.project.pk}&term_start=1')
+        self.assertEqual(filt_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(filt_res.data['count'], 1)
+
+        # Out-of-range ratio rejected
+        bad_order = self.client.post(
+            '/api/v1/pay-order/',
+            {
+                'project': self.project.pk,
+                'pay_code': 20,
+                'pay_time': 20,
+                'pay_name': '오류비율',
+                'pay_ratio': '150.00',
+            },
+            format='json',
+        )
+        self.assertEqual(bad_order.status_code, status.HTTP_400_BAD_REQUEST)
+
+    # ------------------------------------------------------------------
+    # 2. ContractPaymentSerializer, Models, BigInt, Signals & M2M
+    # ------------------------------------------------------------------
+    def test_contract_payment_serializer_hardening_and_inactive_contract(self):
+        from apiV1.serializers.payment import ContractPaymentSerializer
+
+        payment = ContractPayment.objects.get(accounting_entry=self.accounting_entry)
+        payment.installment_order = self.pay_order_down
+        payment.creator = self.user
+        payment.save(update_fields=['installment_order', 'creator'])
+
+        # Mass assignment ignored for read-only fields
+        serializer = ContractPaymentSerializer(
+            instance=payment,
+            data={
+                'project': self.project_b.pk,
+                'is_payment_mismatch': True,
+                'creator': self.user_b.pk,
+                'installment_order': self.pay_order_remain.pk,
+            },
+            partial=True,
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        updated = serializer.save()
+        self.assertEqual(updated.project_id, self.project.pk)
+        self.assertFalse(updated.is_payment_mismatch)
+        self.assertEqual(updated.creator_id, self.user.pk)
+
+        # Inactive contract rejected via API serializer validation
+        self.contract.is_active = False
+        self.contract.save(update_fields=['is_active'])
+        self.client.force_authenticate(user=self.user)
+        bad_res = self.client.patch(
+            f'/api/v1/ledger/payment/{payment.pk}/',
+            {'contract': self.contract.pk, 'installment_order': self.pay_order_down.pk},
+            format='json',
+        )
+        self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_bigint_sales_price_m2m_cross_project_and_cache_bump(self):
+        from django.core.cache import cache
+        from _utils.contract_price import get_payment_summary_cache_version
+
+        floor_type_big = UnitFloorType.objects.create(
+            project=self.project,
+            start_floor=6,
+            end_floor=10,
+            extra_cond='',
+            alias_name='6-10층',
+        )
+        big_price = SalesPriceByGT.objects.create(
+            project=self.project,
+            order_group=self.order_group,
+            unit_type=self.unit_type,
+            unit_floor_type=floor_type_big,
+            price=3_500_000_000,
+        )
+        big_price.refresh_from_db()
+        self.assertEqual(big_price.price, 3_500_000_000)
+
+        # Cross-project M2M excluded_order_groups rejected
+        from django.db import transaction
+
+        og_b = OrderGroup.objects.create(project=self.project_b, order_number=1, sort='2', name='B그룹')
+        with self.assertRaises(ValidationError):
+            with transaction.atomic():
+                self.pay_order_down.excluded_order_groups.add(og_b)
+
+        # Cache version bumps on model save (via transaction.on_commit) and ContractPrice invalidated
+        cache.clear()
+        v1 = get_payment_summary_cache_version(self.project.pk)
+        with self.captureOnCommitCallbacks(execute=True):
+            self.down_payment.payment_amount = 35000000
+            self.down_payment.save()
+        v2 = get_payment_summary_cache_version(self.project.pk)
+        self.assertGreater(v2, v1)
+        self.contract_price.refresh_from_db()
+        self.assertFalse(self.contract_price.is_cache_valid)
+
+    # ------------------------------------------------------------------
+    # 3. Pricing Utils & Ledger Sync
+    # ------------------------------------------------------------------
+    def test_pricing_utils_except_price_calculation_method_falsy_zero_and_due_date(self):
+        from _utils.contract_price import (
+            calculate_remain_payment,
+            get_due_date_per_order,
+            get_payment_amount,
+        )
+
+        # is_except_price=True must NOT reduce remain payment
+        InstallmentPaymentOrder.objects.create(
+            project=self.project,
+            type_sort='1',
+            pay_sort='9',
+            pay_code=2,
+            pay_time=2,
+            pay_name='업무대행비',
+            pay_amt=15000000,
+            is_except_price=True,
+            days_since_prev=15,
+            pay_due_date=date(2026, 2, 1),
+        )
+        # Same pay_code=2 sharing days_since_prev=15 must deduplicate in get_due_date_per_order
+        InstallmentPaymentOrder.objects.create(
+            project=self.project,
+            type_sort='1',
+            pay_sort='6',
+            pay_code=2,
+            pay_time=99,
+            pay_name='기타분담금',
+            pay_amt=5000000,
+            is_except_price=True,
+            days_since_prev=15,
+        )
+        remain = calculate_remain_payment(self.contract, self.pay_order_remain)
+        # 300,000,000 - 30,000,000(downpayment) = 270,000,000 (not 250/255,000,000)
+        self.assertEqual(remain, 270000000)
+
+        # calculation_method='ratio' uses pay_ratio(10% -> 30M) even if DownPayment=45M;
+        # falsy pay_amt=0 returns 0 cleanly
+        self.down_payment.payment_amount = 45000000
+        self.down_payment.save()
+        self.pay_order_down.calculation_method = 'ratio'
+        self.pay_order_down.save()
+        self.assertEqual(get_payment_amount(self.contract, self.pay_order_down), 30000000)
+
+        zero_order = InstallmentPaymentOrder.objects.create(
+            project=self.project,
+            type_sort='1',
+            pay_sort='6',
+            pay_code=3,
+            pay_time=3,
+            pay_name='면제회차',
+            pay_amt=0,
+            days_since_prev=10,
+        )
+        self.assertEqual(get_payment_amount(self.contract, zero_order), 0)
+
+        # get_due_date_per_order deduplicates pay_code=2 (15 days) + zero_order (10 days) -> 2026-01-26
+        self.assertEqual(get_due_date_per_order(self.contract, zero_order), date(2026, 1, 26))
+
+    def test_bank_transaction_sort_change_and_project_move_sync(self):
+        payment = ContractPayment.objects.get(accounting_entry=self.accounting_entry)
+        payment.installment_order = self.pay_order_down
+        payment.save(update_fields=['installment_order'])
+        sort_withdraw = AccountSort.objects.create(name='출금')
+        self.bank_transaction.sort = sort_withdraw
+        self.bank_transaction.save()
+        payment.refresh_from_db()
+        self.assertTrue(payment.is_payment_mismatch)
+
+        # Move back to deposit -> recovers mismatch
+        self.bank_transaction.sort = self.account_sort_deposit
+        self.bank_transaction.save()
+        payment.refresh_from_db()
+        self.assertFalse(payment.is_payment_mismatch)
+
+        # Moving bank transaction to project_b clears contract from entry/payment
+        bank_acc_b = ProjectBankAccount.objects.create(
+            project=self.project_b,
+            bankcode=self.bank_code,
+            alias_name='B Account',
+            number='999-000',
+            holder='B',
+        )
+        self.bank_transaction.project = self.project_b
+        self.bank_transaction.bank_account = bank_acc_b
+        self.bank_transaction.save()
+        self.accounting_entry.refresh_from_db()
+        payment.refresh_from_db()
+        self.assertEqual(self.accounting_entry.project_id, self.project_b.pk)
+        self.assertIsNone(self.accounting_entry.contract_id)
+        self.assertIsNone(payment.contract_id)
+
+    # ------------------------------------------------------------------
+    # 4. Admin Hardening
+    # ------------------------------------------------------------------
+    def test_admin_rls_lock_import_and_resync_action(self):
+        site = AdminSite()
+        order_admin = InstallmentPaymentOrderAdmin(InstallmentPaymentOrder, site)
+        cp_admin = ContractPaymentAdmin(ContractPayment, site)
+        rf = RequestFactory()
+
+        # Staff user_a can see project A orders, not import, and cannot change locked project
+        req = rf.get('/admin/')
+        req.user = self.user_a
+        self.assertFalse(order_admin.has_import_permission(req))
+        self.assertFalse(order_admin.has_export_permission(req))
+        self.assertTrue(order_admin.get_queryset(req).filter(pk=self.pay_order_down.pk).exists())
+
+        self.issue_project.status = '9'
+        self.issue_project.save(update_fields=['status'])
+        req_su = rf.get('/admin/')
+        req_su.user = self.user
+        self.assertFalse(order_admin.get_queryset(req_su).filter(pk=self.pay_order_down.pk).exists())
+        self.assertFalse(order_admin.has_change_permission(req_su, obj=self.pay_order_down))
+
+        # ContractPaymentAdmin disables add/delete and resync action restores mismatch
+        self.issue_project.status = '1'
+        self.issue_project.save(update_fields=['status'])
+        self.assertFalse(cp_admin.has_add_permission(req_su))
+        self.assertFalse(cp_admin.has_delete_permission(req_su))
+
+        cp = ContractPayment.objects.get(accounting_entry=self.accounting_entry)
+        cp.installment_order = self.pay_order_down
+        cp.is_payment_mismatch = True
+        cp.save(update_fields=['installment_order', 'is_payment_mismatch'])
+        from django.contrib.messages.storage.fallback import FallbackStorage
+
+        setattr(req_su, 'session', 'session')
+        setattr(req_su, '_messages', FallbackStorage(req_su))
+        cp_admin.resync_from_ledger(req_su, ContractPayment.objects.filter(pk=cp.pk))
+        cp.refresh_from_db()
+        self.assertFalse(cp.is_payment_mismatch)
+
+    # ------------------------------------------------------------------
+    # 5. Overall Summary Multi-type_sort Shared pay_time
+    # ------------------------------------------------------------------
+    def test_overall_summary_preserves_distinct_type_sort_rows(self):
+        # Create second unit_type with type_sort='2' sharing pay_time=1
+        ut_commercial = UnitType.objects.create(
+            project=self.project, name='근린상가', sort='2', color='#00FF00', average_price=200000000, num_unit=2
+        )
+        ft_c = UnitFloorType.objects.create(
+            project=self.project, start_floor=1, end_floor=1, extra_cond='', alias_name='1층상가'
+        )
+        SalesPriceByGT.objects.create(
+            project=self.project, order_group=self.order_group, unit_type=ut_commercial, unit_floor_type=ft_c, price=200000000
+        )
+        InstallmentPaymentOrder.objects.create(
+            project=self.project,
+            type_sort='2',
+            pay_sort='1',
+            pay_code=1,
+            pay_time=1,
+            pay_name='상가 계약금',
+            pay_ratio=10.0,
+            pay_due_date=date(2026, 1, 15),
+        )
+        self.client.force_authenticate(user=self.user)
+        res = self.client.get(f'/api/v1/ledger/overall-summary/?project={self.project.pk}&date=2026-02-01')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        pay_orders = res.data['pay_orders']
+        type_sorts = {o['type_sort'] for o in pay_orders if o['pay_time'] == 1}
+        self.assertEqual(type_sorts, {'1', '2'})
+
+    # ------------------------------------------------------------------
+    # 6. Excel Exports
+    # ------------------------------------------------------------------
+    def test_excel_exports_security_sanitization_and_filters(self):
+        cp = ContractPayment.objects.get(accounting_entry=self.accounting_entry)
+        cp.installment_order = self.pay_order_down
+        cp.save(update_fields=['installment_order'])
+        self.accounting_entry.trader = '=CMD("calc")'
+        self.accounting_entry.save(update_fields=['trader'])
+
+        self.client.force_login(self.user)
+        pay_url = reverse('excel:ledger-payment')
+
+        # Formula injection sanitized in workbook XML
+        res = self.client.get(pay_url, {'project': self.project.pk, 'sd': '2026-01-01', 'ed': '2026-12-31'})
+        self.assertEqual(res.status_code, 200)
+        xlsx_text = self._extract_xlsx_text(res.content)
+        self.assertIn("'=CMD(\"calc\")", xlsx_text)
+
+        # ?ni=false and 동/호수 search work
+        self.assertEqual(self.client.get(pay_url, {'project': self.project.pk, 'ni': 'false', 'q': '101동'}).status_code, 200)
+
+        # Invalid date / ID -> 400
+        self.assertEqual(self.client.get(pay_url, {'project': self.project.pk, 'sd': 'not-a-date'}).status_code, 400)
+        self.assertEqual(self.client.get(pay_url, {'project': 'abc'}).status_code, 400)
+
+        # Paid status & overall summary succeed
+        self.assertEqual(
+            self.client.get(reverse('excel:ledger-paid-status'), {'project': self.project.pk, 'date': '2026-02-01'}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(reverse('excel:ledger-overall-summary'), {'project': self.project.pk, 'date': '2026-02-01'}).status_code,
+            200,
+        )
+
+        # Locked project -> 403
+        self.issue_project.status = '9'
+        self.issue_project.save(update_fields=['status'])
+        self.assertEqual(self.client.get(pay_url, {'project': self.project.pk}).status_code, 403)
+
+    # ------------------------------------------------------------------
+    # 7. PDF Exports & Late Fee Math
+    # ------------------------------------------------------------------
+    def test_pdf_get_late_fee_nulls_first_and_discount_vs_penalty(self):
+        from _pdf.utils import get_late_fee
+
+        OverDueRule.objects.create(project=self.project, term_start=-365, term_end=-1, rate_year='5.00')
+        OverDueRule.objects.create(project=self.project, term_start=1, term_end=None, rate_year='10.00')
+
+        # Negative days (prepayment discount) -> negative fee
+        self.assertLess(get_late_fee(self.project, 10000000, -10), 0)
+        # Positive days -> open-ended rule with term_end=None matches despite PostgreSQL NULLS FIRST
+        self.assertGreater(get_late_fee(self.project, 10000000, 10), 0)
+
+    def test_pdf_exports_edge_cases_and_oversized_contract_id(self):
+        cp = ContractPayment.objects.get(accounting_entry=self.accounting_entry)
+        cp.installment_order = self.pay_order_down
+        cp.save(update_fields=['installment_order'])
+        # Unlinked order payment (installment_order=None) + daily late fee
+        tx_unlinked = ProjectBankTransaction.objects.create(
+            project=self.project,
+            bank_account=self.project_bank_account,
+            deal_date=date(2026, 2, 1),
+            sort=self.account_sort_deposit,
+            amount=5000000,
+            content='미지정 납부',
+            creator=self.user,
+        )
+        ae_unlinked = ProjectAccountingEntry.objects.create(
+            project=self.project,
+            transaction_id=tx_unlinked.transaction_id,
+            account=self.project_account_payment,
+            amount=5000000,
+            trader='홍길동',
+            contract=self.contract,
+        )
+        ContractPayment.objects.filter(accounting_entry=ae_unlinked).update(installment_order=None)
+        self.pay_order_down.is_prep_discount = True
+        self.pay_order_down.prep_discount_ratio = Decimal('5.00')
+        self.pay_order_down.is_late_penalty = True
+        self.pay_order_down.late_penalty_ratio = Decimal('10.00')
+        self.pay_order_down.save()
+
+        self.client.force_login(self.user)
+        with patch('_pdf.mixins.HTML.write_pdf', return_value=b'%PDF-1.4 dummy'):
+            res_calc = self.client.get(
+                reverse('pdf:ledger-payment'),
+                {'project': self.project.pk, 'contract': self.contract.pk, 'is_calc': '1', 'pub_date': '2026-03-01'},
+            )
+            self.assertEqual(res_calc.status_code, 200)
+
+            res_no_calc = self.client.get(
+                reverse('pdf:ledger-payment'),
+                {'project': self.project.pk, 'contract': self.contract.pk, 'is_calc': 'false', 'pub_date': '2026-03-01'},
+            )
+            self.assertEqual(res_no_calc.status_code, 200)
+
+            res_daily = self.client.get(
+                reverse('pdf:ledger-daily-late-fee'),
+                {'contract': self.contract.pk, 'pub_date': '2026-03-01'},
+            )
+            self.assertEqual(res_daily.status_code, 200)
+
+        # Oversized contract ID returns 404 instead of 500 DataError
+        res_big = self.client.get(
+            reverse('pdf:ledger-payment'),
+            {'project': self.project.pk, 'contract': '10000000000000000000000000'},
+        )
+        self.assertEqual(res_big.status_code, 404)
+
 
 

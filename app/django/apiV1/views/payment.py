@@ -4,39 +4,84 @@ from collections import defaultdict
 from datetime import datetime
 from functools import reduce
 
-from django.db import connection
-from django.db.models import Q, Sum
-from django_filters import CharFilter, BooleanFilter, DateFilter
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, connection
+from django.db.models import Count, Q, Sum
+from django.db.utils import DataError
+from django.utils import timezone
+from django_filters import BooleanFilter, CharFilter, DateFilter
 from django_filters.rest_framework import DjangoFilterBackend, FilterSet
 from rest_framework import viewsets
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter, SearchFilter
 from rest_framework.response import Response
+from rest_framework.serializers import as_serializer_error
 
-from _utils.contract_price import get_contract_payment_plan
-from apiV1.permissions._utils import get_project_ids_with_permission
-from apiV1.permissions.auth_perms import permissions, IsProjectStaffOrReadOnly
+from _utils.contract_price import (
+    build_project_pricing_context,
+    get_contract_payment_plan,
+    get_contract_price,
+)
+from apiV1.permissions._utils import (
+    get_project_ids_with_permission,
+    is_project_closed,
+    is_project_locked,
+)
+from apiV1.permissions.auth_perms import IsProjectStaffOrReadOnly, permissions
 from apiV1.permissions.ibs_perms import IbsModulePermission
-from contract.models import ContractPrice, OrderGroup, Contract
-from items.models import KeyUnit
-from items.models import UnitType, HouseUnit
-from ledger.models import ProjectBankTransaction, ProjectAccountingEntry
-from payment.models import InstallmentPaymentOrder, SalesPriceByGT, PaymentPerInstallment, DownPayment, OverDueRule, \
-    ContractPayment
-from project.models import Project
-from project.models import ProjectIncBudget
-from work.models import IssueProject
-from ..pagination import PageNumberPaginationTwenty, PageNumberPaginationFifty, \
-    PageNumberPaginationTen, PageNumberPaginationOneHundred
-from ..serializers.payment import InstallmentOrderSerializer, SalesPriceSerializer, \
-    PaymentPerInstallmentSerializer, DownPaymentSerializer, OverDueRuleSerializer, \
-    PaymentSummaryComponentSerializer, PaymentStatusByUnitTypeSerializer, OverallSummarySerializer, \
-    ContractPaymentSerializer, ContractPaymentListSerializer
+from contract.models import Contract, ContractPrice, OrderGroup
+from items.models import HouseUnit, KeyUnit, UnitType
+from ledger.models import ProjectAccountingEntry, ProjectBankTransaction
+from payment.models import (
+    ContractPayment,
+    DownPayment,
+    InstallmentPaymentOrder,
+    OverDueRule,
+    PaymentPerInstallment,
+    SalesPriceByGT,
+)
+from project.models import Project, ProjectIncBudget
+from ..pagination import (
+    PageNumberPaginationFifty,
+    PageNumberPaginationOneHundred,
+    PageNumberPaginationTen,
+    PageNumberPaginationTwenty,
+)
+from ..serializers.payment import (
+    ContractPaymentListSerializer,
+    ContractPaymentSerializer,
+    DownPaymentSerializer,
+    InstallmentOrderSerializer,
+    OverallSummarySerializer,
+    OverDueRuleSerializer,
+    PaymentPerInstallmentSerializer,
+    PaymentStatusByUnitTypeSerializer,
+    PaymentSummaryComponentSerializer,
+    SalesPriceSerializer,
+)
 
 logger = logging.getLogger(__name__)
 
+_MAX_BIGINT = 9_223_372_036_854_775_807
+
+_CONFIG_READ_PERMS = ('payment.read', 'project.read', 'contract.read')
+_STATUS_BY_UNIT_READ_PERMS = ('payment.read', 'contract.read')
+
 
 def get_today_str():
-    return datetime.today().strftime('%Y-%m-%d')
+    return timezone.localdate().strftime('%Y-%m-%d')
+
+
+def _parse_int_id(raw_val):
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    try:
+        parsed = int(raw_val)
+    except (ValueError, TypeError):
+        return None
+    if not (1 <= parsed <= _MAX_BIGINT):
+        return None
+    return parsed
 
 
 def _normalize_date_str(date_val, default_today: bool = False):
@@ -52,19 +97,128 @@ def _normalize_date_str(date_val, default_today: bool = False):
     return get_today_str() if default_today else None
 
 
-def get_accessible_project_ids(user, required_perm: str = 'payment.read'):
-    """[RLS] 사용자가 특정 권한(기본: payment.read)을 보유한 프로젝트 ID 목록 반환"""
+def get_accessible_project_ids(user, required_perm: str | tuple[str, ...] = 'payment.read'):
+    """[RLS] 사용자가 특정 권한(단일/복수 허용)을 보유한 프로젝트 ID 목록 반환"""
+    if isinstance(required_perm, (tuple, list, set, frozenset)):
+        allowed = set()
+        for perm_code in required_perm:
+            allowed.update(get_project_ids_with_permission(user, perm_code))
+        return list(allowed)
     return get_project_ids_with_permission(user, required_perm)
 
 
-def _check_project_write_access(user, project_obj_or_id, perm: str):
-    """생성/수정 시 대상 프로젝트에 대한 권한(RLS)을 검증합니다."""
-    if not project_obj_or_id or user.is_superuser or getattr(user, 'work_manager', False):
+def _check_project_write_access(user, project_obj_or_id, perm: str | tuple[str, ...]):
+    """생성/수정/삭제 시 잠금('9')·닫힘('2') 상태 및 프로젝트 권한(RLS)을 검증합니다."""
+    if not project_obj_or_id:
         return
-    project_id = project_obj_or_id.pk if hasattr(project_obj_or_id, 'pk') else int(project_obj_or_id)
+    if hasattr(project_obj_or_id, 'pk'):
+        proj = project_obj_or_id
+        project_id = proj.pk
+        issue_project = getattr(proj, 'issue_project', None)
+    else:
+        project_id = _parse_int_id(project_obj_or_id)
+        if project_id is None:
+            raise ValidationError({'project': '유효하지 않은 프로젝트 ID입니다.'})
+        proj = Project.objects.select_related('issue_project').filter(pk=project_id).first()
+        issue_project = getattr(proj, 'issue_project', None) if proj else None
+
+    if is_project_locked(issue_project) or is_project_closed(issue_project):
+        raise PermissionDenied('잠금 또는 닫힘 상태의 프로젝트 데이터는 변경할 수 없습니다.')
+    if user.is_superuser or getattr(user, 'work_manager', False):
+        return
     if project_id not in get_accessible_project_ids(user, perm):
-        from rest_framework.exceptions import PermissionDenied
         raise PermissionDenied('해당 프로젝트에 대한 작업 권한이 없습니다.')
+
+
+def _resolve_and_authorize_agg_project(request, required_perm: str | tuple[str, ...] = 'payment.read'):
+    """집계 ViewSet 공통 프로젝트 파라미터 검증, 잠금 차단 및 RLS 검증"""
+    raw_project = request.query_params.get('project')
+    if not raw_project:
+        return None, Response({'error': 'project parameter is required'}, status=400)
+    project_id = _parse_int_id(raw_project)
+    if project_id is None:
+        return None, Response({'error': 'invalid project parameter'}, status=400)
+
+    proj = Project.objects.select_related('issue_project').filter(pk=project_id).first()
+    issue_project = getattr(proj, 'issue_project', None) if proj else None
+    if is_project_locked(issue_project):
+        return None, Response({'error': '잠금 보관된 프로젝트에는 접근할 수 없습니다.'}, status=403)
+
+    user = request.user
+    if not (user.is_superuser or getattr(user, 'work_manager', False)):
+        if project_id not in get_accessible_project_ids(user, required_perm):
+            return None, Response({'error': '해당 프로젝트에 대한 열람 권한이 없습니다.'}, status=403)
+
+    return project_id, None
+
+
+class _PaymentModelViewSetHardeningMixin:
+    """7개 수납 ModelViewSet 공통: 잠금('9') 제외, 다중 권한 RLS, 닫힘/잠금 쓰기 차단, ValidationError/IntegrityError 400 변환"""
+
+    project_lookup = 'project'
+    read_perms: str | tuple[str, ...] = _CONFIG_READ_PERMS
+    create_perms: str | tuple[str, ...] = ('payment.create', 'project.update')
+    update_perms: str | tuple[str, ...] = ('payment.update', 'project.update')
+    delete_perms: str | tuple[str, ...] = ('payment.delete', 'project.update')
+
+    @property
+    def required_permission(self):
+        return {
+            'list': self.read_perms,
+            'retrieve': self.read_perms,
+            'create': self.create_perms,
+            'update': self.update_perms,
+            'partial_update': self.update_perms,
+            'destroy': self.delete_perms,
+        }.get(self.action, self.read_perms)
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = super().get_queryset().exclude(**{f'{self.project_lookup}__issue_project__status': '9'})
+        if user.is_superuser or getattr(user, 'work_manager', False):
+            return qs
+        return qs.filter(**{f'{self.project_lookup}_id__in': get_accessible_project_ids(user, self.read_perms)})
+
+    def _get_instance_project(self, instance):
+        if hasattr(instance, 'project'):
+            return instance.project
+        if hasattr(instance, 'sales_price') and instance.sales_price:
+            return instance.sales_price.project
+        return None
+
+    def _execute_save(self, serializer):
+        try:
+            serializer.save()
+        except DjangoValidationError as exc:
+            raise ValidationError(as_serializer_error(exc))
+        except IntegrityError:
+            raise ValidationError({'detail': '이미 등록되어 있거나 유효하지 않은 데이터입니다.'})
+
+    def perform_create(self, serializer):
+        target_proj = serializer.validated_data.get('project')
+        if target_proj is None and 'sales_price' in serializer.validated_data:
+            target_proj = serializer.validated_data['sales_price'].project
+        _check_project_write_access(self.request.user, target_proj, self.create_perms)
+        self._execute_save(serializer)
+
+    def perform_update(self, serializer):
+        target_proj = serializer.validated_data.get('project')
+        if target_proj is None and 'sales_price' in serializer.validated_data:
+            target_proj = serializer.validated_data['sales_price'].project
+        if target_proj is None:
+            target_proj = self._get_instance_project(serializer.instance)
+        _check_project_write_access(self.request.user, target_proj, self.update_perms)
+        self._execute_save(serializer)
+
+    def perform_destroy(self, instance):
+        target_proj = self._get_instance_project(instance)
+        _check_project_write_access(self.request.user, target_proj, self.delete_perms)
+        try:
+            instance.delete()
+        except DjangoValidationError as exc:
+            raise ValidationError(as_serializer_error(exc))
+        except IntegrityError:
+            raise ValidationError({'detail': '참조 중인 데이터가 있어 삭제할 수 없습니다.'})
 
 
 # Payment --------------------------------------------------------------------------
@@ -84,234 +238,73 @@ class InstallmentOrderFilterSet(FilterSet):
         예: '?pay_sort__in=1,4,5,6,7'
         """
         if value:
-            # 쉼표로 구분된 값들을 리스트로 변환
             pay_sorts = [sort.strip() for sort in value.split(',') if sort.strip()]
             if pay_sorts:
                 return queryset.filter(pay_sort__in=pay_sorts)
         return queryset
 
 
-class InstallmentOrderViewSet(viewsets.ModelViewSet):
-    queryset = InstallmentPaymentOrder.objects.select_related('project').all()
+class InstallmentOrderViewSet(_PaymentModelViewSetHardeningMixin, viewsets.ModelViewSet):
+    queryset = (
+        InstallmentPaymentOrder.objects
+        .select_related('project__issue_project')
+        .prefetch_related('excluded_order_groups')
+        .all()
+    )
     serializer_class = InstallmentOrderSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     pagination_class = PageNumberPaginationOneHundred
     filterset_class = InstallmentOrderFilterSet
     search_fields = ('pay_name', 'alias_name')
 
-    @property
-    def required_permission(self):
-        return 'payment.read' if self.action in ('list', 'retrieve') else 'payment.create' if self.action == 'create' else 'payment.update' if self.action in (
-            'update', 'partial_update') else 'payment.delete' if self.action == 'destroy' else 'payment.read'
 
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return qs
-        return qs.filter(project_id__in=get_accessible_project_ids(user))
-
-    def perform_create(self, serializer):
-        _check_project_write_access(self.request.user, serializer.validated_data.get('project'), 'payment.create')
-        serializer.save()
-
-    def perform_update(self, serializer):
-        target_proj = serializer.validated_data.get('project', serializer.instance.project)
-        _check_project_write_access(self.request.user, target_proj, 'payment.update')
-        serializer.save()
-
-
-class SalesPriceViewSet(viewsets.ModelViewSet):
-    queryset = SalesPriceByGT.objects.select_related('project', 'order_group', 'unit_type', 'unit_floor_type').all()
+class SalesPriceViewSet(_PaymentModelViewSetHardeningMixin, viewsets.ModelViewSet):
+    queryset = SalesPriceByGT.objects.select_related(
+        'project__issue_project', 'order_group', 'unit_type', 'unit_floor_type'
+    ).all()
     serializer_class = SalesPriceSerializer
     pagination_class = PageNumberPaginationFifty
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     filterset_fields = ('project', 'order_group', 'unit_type')
 
-    @property
-    def required_permission(self):
-        return 'payment.read' if self.action in ('list', 'retrieve') else 'payment.create' if self.action == 'create' else 'payment.update' if self.action in (
-            'update', 'partial_update') else 'payment.delete' if self.action == 'destroy' else 'payment.read'
 
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return qs
-        return qs.filter(project_id__in=get_accessible_project_ids(user))
-
-    def perform_create(self, serializer):
-        _check_project_write_access(self.request.user, serializer.validated_data.get('project'), 'payment.create')
-        serializer.save()
-
-    def perform_update(self, serializer):
-        target_proj = serializer.validated_data.get('project', serializer.instance.project)
-        _check_project_write_access(self.request.user, target_proj, 'payment.update')
-        serializer.save()
-
-
-class PaymentPerInstallmentViewSet(viewsets.ModelViewSet):
+class PaymentPerInstallmentViewSet(_PaymentModelViewSetHardeningMixin, viewsets.ModelViewSet):
+    project_lookup = 'sales_price__project'
     queryset = PaymentPerInstallment.objects.select_related(
-        'sales_price__project',
+        'sales_price__project__issue_project',
         'sales_price__order_group',
         'sales_price__unit_type',
         'sales_price__unit_floor_type',
-        'pay_order'
+        'pay_order',
     ).all()
     serializer_class = PaymentPerInstallmentSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     pagination_class = PageNumberPaginationTwenty
-    filterset_fields = ('sales_price', 'sales_price__project', 'sales_price__order_group',
-                        'sales_price__unit_type', 'pay_order')
-
-    @property
-    def required_permission(self):
-        return 'payment.read' if self.action in ('list', 'retrieve') else 'payment.create' if self.action == 'create' else 'payment.update' if self.action in (
-            'update', 'partial_update') else 'payment.delete' if self.action == 'destroy' else 'payment.read'
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return qs
-        return qs.filter(sales_price__project_id__in=get_accessible_project_ids(user))
-
-    def perform_create(self, serializer):
-        sales_price = serializer.validated_data.get('sales_price')
-        _check_project_write_access(self.request.user, getattr(sales_price, 'project_id', None), 'payment.create')
-        serializer.save()
-
-    def perform_update(self, serializer):
-        sales_price = serializer.validated_data.get('sales_price', serializer.instance.sales_price)
-        _check_project_write_access(self.request.user, getattr(sales_price, 'project_id', None), 'payment.update')
-        serializer.save()
+    filterset_fields = (
+        'sales_price', 'sales_price__project', 'sales_price__order_group',
+        'sales_price__unit_type', 'pay_order',
+    )
 
 
-class DownPaymentViewSet(viewsets.ModelViewSet):
-    queryset = DownPayment.objects.select_related('project', 'order_group', 'unit_type').all()
+class DownPaymentViewSet(_PaymentModelViewSetHardeningMixin, viewsets.ModelViewSet):
+    queryset = DownPayment.objects.select_related(
+        'project__issue_project', 'order_group', 'unit_type'
+    ).all()
     serializer_class = DownPaymentSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     pagination_class = PageNumberPaginationTwenty
     filterset_fields = ('project', 'order_group', 'unit_type')
 
-    @property
-    def required_permission(self):
-        return 'payment.read' if self.action in ('list', 'retrieve') else 'payment.create' if self.action == 'create' else 'payment.update' if self.action in (
-            'update', 'partial_update') else 'payment.delete' if self.action == 'destroy' else 'payment.read'
 
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return qs
-        return qs.filter(project_id__in=get_accessible_project_ids(user))
-
-    def perform_create(self, serializer):
-        _check_project_write_access(self.request.user, serializer.validated_data.get('project'), 'payment.create')
-        serializer.save()
-
-    def perform_update(self, serializer):
-        target_proj = serializer.validated_data.get('project', serializer.instance.project)
-        _check_project_write_access(self.request.user, target_proj, 'payment.update')
-        serializer.save()
-
-
-class OverDueRuleViewSet(viewsets.ModelViewSet):
-    queryset = OverDueRule.objects.select_related('project').all()
+class OverDueRuleViewSet(_PaymentModelViewSetHardeningMixin, viewsets.ModelViewSet):
+    queryset = OverDueRule.objects.select_related('project__issue_project').all()
     serializer_class = OverDueRuleSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
-
-    @property
-    def required_permission(self):
-        return 'payment.read' if self.action in ('list', 'retrieve') else 'payment.create' if self.action == 'create' else 'payment.update' if self.action in (
-            'update', 'partial_update') else 'payment.delete' if self.action == 'destroy' else 'payment.read'
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return qs
-        return qs.filter(project_id__in=get_accessible_project_ids(user))
-
-    def perform_create(self, serializer):
-        _check_project_write_access(self.request.user, serializer.validated_data.get('project'), 'payment.create')
-        serializer.save()
-
-    def perform_update(self, serializer):
-        target_proj = serializer.validated_data.get('project', serializer.instance.project)
-        _check_project_write_access(self.request.user, target_proj, 'payment.update')
-        serializer.save()
+    pagination_class = PageNumberPaginationFifty
+    filterset_fields = ('project',)
 
 
 # Helper Functions for Unit Type Payment status calculations -----------------------
-
-def get_sales_amount_by_unit_type(project_id, order_group_id, unit_type_id, project=None, default_og=None):
-    """ContractPrice 테이블의 유효한 모든 가격정보 합계 (계약 있는 것 + 계약 없는 것)"""
-    try:
-        with connection.cursor() as cursor:
-            if project is None:
-                project = Project.objects.get(pk=project_id)
-            if default_og is None:
-                default_og = OrderGroup.get_default_for_project(project)
-
-            contract_query = """
-                             SELECT COALESCE(SUM(CAST(value AS BIGINT)), 0) as contract_amount
-                             FROM contract_contractprice cp
-                                      CROSS JOIN jsonb_each_text(cp.payment_amounts)
-                                      INNER JOIN contract_contract c ON cp.contract_id = c.id
-                             WHERE c.project_id = %s
-                               AND c.order_group_id = %s
-                               AND c.unit_type_id = %s
-                               AND c.is_active = true
-                               AND cp.is_cache_valid = true
-                             """
-
-            cursor.execute(contract_query, [project_id, order_group_id, unit_type_id])
-            contract_result = cursor.fetchone()
-            contract_amount = contract_result[0] if contract_result else 0
-
-            # 미계약 가격 합계
-            non_contract_amount = 0
-            if default_og and order_group_id == default_og.pk:
-                non_contract_query = """
-                                     SELECT COALESCE(SUM(CAST(value AS BIGINT)), 0) as non_contract_amount
-                                     FROM contract_contractprice cp
-                                              CROSS JOIN jsonb_each_text(cp.payment_amounts)
-                                              INNER JOIN items_houseunit hu ON cp.house_unit_id = hu.id
-                                     WHERE cp.contract_id IS NULL
-                                       AND hu.unit_type_id = %s
-                                       AND cp.is_cache_valid = true
-                                     """
-
-                cursor.execute(non_contract_query, [unit_type_id])
-                non_contract_result = cursor.fetchone()
-                non_contract_amount = non_contract_result[0] if non_contract_result else 0
-
-            total_amount = contract_amount + non_contract_amount
-
-            # 근린생활시설 특별 처리
-            if total_amount == 0:
-                try:
-                    unit_type = UnitType.objects.get(pk=unit_type_id)
-                    if unit_type.sort == '5':
-                        has_house_units = HouseUnit.objects.filter(unit_type_id=unit_type_id).exists()
-                        has_sales_price = SalesPriceByGT.objects.filter(
-                            project_id=project_id,
-                            order_group_id=order_group_id,
-                            unit_type_id=unit_type_id
-                        ).exists()
-
-                        if has_house_units and not has_sales_price:
-                            total_amount = get_commercial_fallback_amount(project_id, order_group_id, unit_type_id)
-                except UnitType.DoesNotExist:
-                    pass
-
-            return total_amount
-
-    except Exception as e:
-        logger.error(f"Error in get_sales_amount_by_unit_type: {e}")
-        return 0
-
 
 def get_commercial_fallback_amount(project_id, order_group_id, unit_type_id):
     """근린생활시설 전용 fallback 로직"""
@@ -320,7 +313,7 @@ def get_commercial_fallback_amount(project_id, order_group_id, unit_type_id):
             budget = ProjectIncBudget.objects.get(
                 project_id=project_id,
                 order_group_id=order_group_id,
-                unit_type_id=unit_type_id
+                unit_type_id=unit_type_id,
             )
             if budget.budget and budget.budget > 0:
                 return budget.budget
@@ -335,227 +328,280 @@ def get_commercial_fallback_amount(project_id, order_group_id, unit_type_id):
             pass
 
         return 0
-
     except Exception as e:
         logger.error(f"Error in get_commercial_fallback_amount: {e}")
         return 0
 
 
+def get_sales_amount_by_unit_type(project_id, order_group_id, unit_type_id, project=None, default_og=None):
+    """하위 호환용 단일 (order_group, unit_type) 매출액 조회"""
+    rows = calculate_payment_status_by_unit_type_core(project_id, use_ledger_join=False)
+    for item in rows:
+        if item['order_group_id'] == order_group_id and item['unit_type_id'] == unit_type_id:
+            return item['total_sales_amount']
+    return 0
+
+
 def get_contract_data_by_unit_type(project_id, order_group_id, unit_type_id):
-    """계약 현황 데이터 계산"""
-    try:
-        with connection.cursor() as cursor:
-            query = """
-                    SELECT COUNT(*)                   as contract_units,
-                           COALESCE(SUM(cp.price), 0) as contract_amount
-                    FROM contract_contract c
-                             INNER JOIN contract_contractprice cp ON cp.contract_id = c.id
-                    WHERE c.project_id = %s
-                      AND c.order_group_id = %s
-                      AND c.unit_type_id = %s
-                      AND c.is_active = true
-                      AND cp.is_cache_valid = true
-                    """
-
-            cursor.execute(query, [project_id, order_group_id, unit_type_id])
-            result = cursor.fetchone()
-            return {
-                'contract_units': result[0] if result else 0,
-                'contract_amount': result[1] if result else 0
-            }
-
-    except Exception as e:
-        logger.error(f"Error in get_contract_data_by_unit_type: {e}")
-        return {'contract_units': 0, 'contract_amount': 0}
+    """하위 호환용 단일 (order_group, unit_type) 계약 현황 조회"""
+    rows = calculate_payment_status_by_unit_type_core(project_id, use_ledger_join=False)
+    for item in rows:
+        if item['order_group_id'] == order_group_id and item['unit_type_id'] == unit_type_id:
+            return {'contract_units': item['contract_units'], 'contract_amount': item['contract_amount']}
+    return {'contract_units': 0, 'contract_amount': 0}
 
 
 def get_paid_amount_by_unit_type(project_id, order_group_id, unit_type_id, date, use_ledger_join=False):
-    """order_group과 unit_type별 실수납금액 계산"""
-    try:
-        normalized_date = _normalize_date_str(date, default_today=False)
-        with connection.cursor() as cursor:
-            date_filter = ""
-            params = [project_id, order_group_id, unit_type_id]
-
-            if normalized_date:
-                if use_ledger_join:
-                    date_filter = "AND pbt.deal_date <= %s"
-                else:
-                    date_filter = "AND cp.deal_date <= %s"
-                params.append(normalized_date)
-
-            if use_ledger_join:
-                query = f"""
-                        SELECT COALESCE(SUM(pae.amount), 0) as paid_amount
-                        FROM payment_contractpayment cp
-                                 INNER JOIN ledger_projectaccountingentry pae ON cp.accounting_entry_id = pae.id
-                                 INNER JOIN ledger_projectbanktransaction pbt ON pae.transaction_id = pbt.transaction_id
-                                 INNER JOIN contract_contract c ON cp.contract_id = c.id
-                                 INNER JOIN ledger_projectaccount pa ON pae.account_id = pa.id
-                        WHERE cp.project_id = %s
-                          AND c.order_group_id = %s
-                          AND c.unit_type_id = %s
-                          AND c.is_active = true
-                          AND pa.is_payment = true
-                          AND cp.is_payment_mismatch = false
-                          {date_filter}
-                        """
-            else:
-                query = f"""
-                        SELECT COALESCE(SUM(pae.amount), 0) as paid_amount
-                        FROM payment_contractpayment cp
-                        INNER JOIN ledger_projectaccountingentry pae ON cp.accounting_entry_id = pae.id
-                        INNER JOIN ledger_projectaccount pa ON pae.account_id = pa.id
-                        INNER JOIN contract_contract c ON cp.contract_id = c.id
-                        WHERE cp.project_id = %s
-                          AND c.order_group_id = %s
-                          AND c.unit_type_id = %s
-                          AND c.is_active = true
-                          AND pae.amount IS NOT NULL
-                          AND pa.is_payment = true
-                          AND cp.is_payment_mismatch = false
-                          {date_filter}
-                        """
-
-            cursor.execute(query, params)
-            result = cursor.fetchone()
-            return result[0] if result else 0
-
-    except Exception as e:
-        logger.error(f"Error in get_paid_amount_by_unit_type: {e}")
-        return 0
+    """하위 호환용 단일 (order_group, unit_type) 실수납액 조회"""
+    rows = calculate_payment_status_by_unit_type_core(project_id, date=date, use_ledger_join=use_ledger_join)
+    for item in rows:
+        if item['order_group_id'] == order_group_id and item['unit_type_id'] == unit_type_id:
+            return item['paid_amount']
+    return 0
 
 
 def get_non_contract_amount_by_unit_type(project_id, order_group_id, unit_type_id, project=None, default_og=None):
-    """order_group과 unit_type별 미계약 금액 계산
-
-    Args:
-        project_id: 프로젝트 ID
-        order_group_id: 분양 구분 ID
-        unit_type_id: 유니트 타입 ID
-        project: [M-4] 루프 밖에서 미리 로딩된 Project 객체 (None이면 내부 조회)
-        default_og: [M-4] 루프 밖에서 미리 로딩된 기본 분양 구분 (None이면 내부 조회)
-    """
-    try:
-        # [M-4] 루프 진입 전 전달된 경우 DB 재조회 생략
-        if project is None:
-            project = Project.objects.get(pk=project_id)
-        if default_og is None:
-            default_og = OrderGroup.get_default_for_project(project)
-        if not default_og:
-            return 0
-
-        if order_group_id == default_og.pk:
-            with connection.cursor() as cursor:
-                query = """
-                        SELECT COALESCE(SUM(CAST(value AS BIGINT)), 0) as non_contract_amount
-                        FROM contract_contractprice cp, jsonb_each_text(cp.payment_amounts)
-                        WHERE cp.contract_id IS NULL
-                          AND cp.house_unit_id IN (SELECT hu.id
-                                                   FROM items_houseunit hu
-                                                   WHERE hu.unit_type_id = %s)
-                          AND cp.is_cache_valid = true
-                        """
-
-                cursor.execute(query, [unit_type_id])
-                result = cursor.fetchone()
-                return result[0] if result else 0
-        else:
-            return 0
-
-    except Exception as e:
-        logger.error(f"Error in get_non_contract_amount_by_unit_type: {e}")
-        return 0
-
+    """하위 호환용 단일 (order_group, unit_type) 미계약 금액 조회"""
+    rows = calculate_payment_status_by_unit_type_core(project_id, use_ledger_join=False)
+    for item in rows:
+        if item['order_group_id'] == order_group_id and item['unit_type_id'] == unit_type_id:
+            return item['non_contract_amount']
+    return 0
 
 
 def get_non_contract_units_by_unit_type(project_id, order_group_id, unit_type_id, project=None, default_og=None):
-    """order_group과 unit_type별 미계약 세대수 계산
-
-    Args:
-        project_id: 프로젝트 ID
-        order_group_id: 분양 구분 ID
-        unit_type_id: 유니트 타입 ID
-        project: [M-4] 루프 밖에서 미리 로딩된 Project 객체 (None이면 내부 조회)
-        default_og: [M-4] 루프 밖에서 미리 로딩된 기본 분양 구분 (None이면 내부 조회)
-    """
-    try:
-        # [M-4] 루프 진입 전 전달된 경우 DB 재조회 생략
-        if project is None:
-            project = Project.objects.get(pk=project_id)
-        if default_og is None:
-            default_og = OrderGroup.get_default_for_project(project)
-        if not default_og:
-            return 0
-
-        if order_group_id == default_og.pk:
-            with connection.cursor() as cursor:
-                query = """
-                        SELECT COUNT(*) as non_contract_units
-                        FROM contract_contractprice cp
-                                 INNER JOIN items_houseunit hu ON cp.house_unit_id = hu.id
-                        WHERE cp.contract_id IS NULL
-                          AND hu.unit_type_id = %s
-                          AND cp.is_cache_valid = true
-                        """
-
-                cursor.execute(query, [unit_type_id])
-                result = cursor.fetchone()
-                return result[0] if result else 0
-        else:
-            return 0
-
-    except Exception as e:
-        logger.error(f"Error in get_non_contract_units_by_unit_type: {e}")
-        return 0
-
+    """하위 호환용 단일 (order_group, unit_type) 미계약 세대수 조회"""
+    rows = calculate_payment_status_by_unit_type_core(project_id, use_ledger_join=False)
+    for item in rows:
+        if item['order_group_id'] == order_group_id and item['unit_type_id'] == unit_type_id:
+            return item['non_contract_units']
+    return 0
 
 
 def calculate_payment_status_by_unit_type_core(project_id, date=None, use_ledger_join=False):
-    """PaymentStatus 요약 현황 계산 코어 로직
-
-    [H-3] N+1 쿼리 방지: 루프 외부에서 Project, default_og, UnitType, HouseUnit 유무를 사전 로딩.
-    기존 최대 N×8 쿼리 → 루프 외부 사전 로딩 + 루프 내 raw SQL 4개로 대폭 감소.
     """
-    # [H-3/M-4] 루프 밖에서 Project와 default_og를 한 번만 조회
+    PaymentStatus 요약 현황 계산 코어 로직 (O(1) 배치 집계 + 공급가 불포함 제외 + 캐시 무효 폴백).
+    """
     try:
         project = Project.objects.get(pk=project_id)
     except Project.DoesNotExist:
         logger.error(f"calculate_payment_status_by_unit_type_core: Project {project_id} not found")
         return []
     default_og = OrderGroup.get_default_for_project(project)
+    default_og_id = default_og.pk if default_og else None
+    normalized_date = _normalize_date_str(date, default_today=False)
+
+    # 공급가 불포함(is_except_price=True) (type_sort, pay_time) 쌍 수집
+    except_pairs = {
+        (t_sort, str(pt))
+        for t_sort, pt in InstallmentPaymentOrder.objects.filter(
+            project_id=project_id, is_except_price=True
+        ).values_list('type_sort', 'pay_time')
+    }
 
     with connection.cursor() as cursor:
-        query = """
-                SELECT pib.order_group_id as order_group_id,
-                       og.name            as order_group_name,
-                       pib.unit_type_id   as unit_type_id,
-                       ut.name            as unit_type_name,
-                       ut.color           as unit_type_color,
-                       pib.quantity       as planned_units,
-                       pib.budget         as total_budget,
-                       pib.average_price  as average_price,
-                       ut.sort            as unit_type_sort
-                FROM project_projectincbudget pib
-                         INNER JOIN items_unittype ut ON pib.unit_type_id = ut.id
-                         INNER JOIN contract_ordergroup og ON pib.order_group_id = og.id
-                WHERE pib.project_id = %s
-                ORDER BY order_group_id, unit_type_id
-                """
-
-        cursor.execute(query, [project_id])
+        cursor.execute(
+            """
+            SELECT pib.order_group_id,
+                   og.name,
+                   pib.unit_type_id,
+                   ut.name,
+                   ut.color,
+                   pib.quantity,
+                   pib.budget,
+                   pib.average_price,
+                   ut.sort
+            FROM project_projectincbudget pib
+                     INNER JOIN items_unittype ut ON pib.unit_type_id = ut.id
+                     INNER JOIN contract_ordergroup og ON pib.order_group_id = og.id
+            WHERE pib.project_id = %s
+            ORDER BY pib.order_group_id, pib.unit_type_id
+            """,
+            [project_id],
+        )
         rows = cursor.fetchall()
 
-    # [H-3] 근린생활시설(sort='5') UnitType ID 목록 및 HouseUnit 유무를 루프 전 일괄 조회
+        if not rows:
+            return []
+
+        # 1. 유효 캐시 기반 계약별 payment_amounts 배치 집계
+        cursor.execute(
+            """
+            SELECT c.order_group_id,
+                   c.unit_type_id,
+                   ut.sort,
+                   j.key,
+                   COALESCE(SUM(CAST(j.value AS BIGINT)), 0)
+            FROM contract_contractprice cp
+                     CROSS JOIN jsonb_each_text(cp.payment_amounts) AS j(key, value)
+                     INNER JOIN contract_contract c ON cp.contract_id = c.id
+                     INNER JOIN items_unittype ut ON c.unit_type_id = ut.id
+            WHERE c.project_id = %s
+              AND c.is_active = true
+              AND cp.is_cache_valid = true
+            GROUP BY c.order_group_id, c.unit_type_id, ut.sort, j.key
+            """,
+            [project_id],
+        )
+        contract_sales_map = defaultdict(int)
+        for og_id, ut_id, ut_sort, key, amt in cursor.fetchall():
+            if (ut_sort, str(key)) not in except_pairs:
+                contract_sales_map[(og_id, ut_id)] += amt or 0
+
+        # 2. 유효 캐시 기반 계약 세대수·공급가격 합계 배치 집계
+        cursor.execute(
+            """
+            SELECT c.order_group_id,
+                   c.unit_type_id,
+                   COUNT(*),
+                   COALESCE(SUM(cp.price), 0)
+            FROM contract_contract c
+                     INNER JOIN contract_contractprice cp ON cp.contract_id = c.id
+            WHERE c.project_id = %s
+              AND c.is_active = true
+              AND cp.is_cache_valid = true
+            GROUP BY c.order_group_id, c.unit_type_id
+            """,
+            [project_id],
+        )
+        contract_units_map = defaultdict(int)
+        contract_amount_map = defaultdict(int)
+        for og_id, ut_id, cnt, amt in cursor.fetchall():
+            contract_units_map[(og_id, ut_id)] += cnt or 0
+            contract_amount_map[(og_id, ut_id)] += amt or 0
+
+        # 3. 실수납액 배치 집계 (use_ledger_join 여부 일관 반영)
+        paid_params = [project_id]
+        date_filter = ''
+        if normalized_date:
+            date_filter = 'AND pbt.deal_date <= %s' if use_ledger_join else 'AND cp.deal_date <= %s'
+            paid_params.append(normalized_date)
+
+        join_pbt = (
+            'INNER JOIN ledger_projectbanktransaction pbt ON pae.transaction_id = pbt.transaction_id'
+            if use_ledger_join
+            else ''
+        )
+        cursor.execute(
+            f"""
+            SELECT c.order_group_id,
+                   c.unit_type_id,
+                   COALESCE(SUM(pae.amount), 0)
+            FROM payment_contractpayment cp
+                     INNER JOIN ledger_projectaccountingentry pae ON cp.accounting_entry_id = pae.id
+                     {join_pbt}
+                     INNER JOIN contract_contract c ON cp.contract_id = c.id
+                     INNER JOIN ledger_projectaccount pa ON pae.account_id = pa.id
+            WHERE cp.project_id = %s
+              AND c.is_active = true
+              AND pae.amount IS NOT NULL
+              AND pa.is_payment = true
+              AND cp.is_payment_mismatch = false
+              {date_filter}
+            GROUP BY c.order_group_id, c.unit_type_id
+            """,
+            paid_params,
+        )
+        paid_map = {(og_id, ut_id): (amt or 0) for og_id, ut_id, amt in cursor.fetchall()}
+
+        # 4. 미계약 세대수 & 금액 배치 집계 (default_og 기준)
+        non_contract_amt_by_ut = defaultdict(int)
+        non_contract_units_by_ut = defaultdict(int)
+        if default_og_id is not None:
+            cursor.execute(
+                """
+                SELECT hu.unit_type_id,
+                       ut.sort,
+                       j.key,
+                       COALESCE(SUM(CAST(j.value AS BIGINT)), 0)
+                FROM contract_contractprice cp
+                         CROSS JOIN jsonb_each_text(cp.payment_amounts) AS j(key, value)
+                         INNER JOIN items_houseunit hu ON cp.house_unit_id = hu.id
+                         INNER JOIN items_unittype ut ON hu.unit_type_id = ut.id
+                WHERE cp.contract_id IS NULL
+                  AND ut.project_id = %s
+                  AND cp.is_cache_valid = true
+                GROUP BY hu.unit_type_id, ut.sort, j.key
+                """,
+                [project_id],
+            )
+            for ut_id, ut_sort, key, amt in cursor.fetchall():
+                if (ut_sort, str(key)) not in except_pairs:
+                    non_contract_amt_by_ut[ut_id] += amt or 0
+
+            cursor.execute(
+                """
+                SELECT hu.unit_type_id, COUNT(*)
+                FROM contract_contractprice cp
+                         INNER JOIN items_houseunit hu ON cp.house_unit_id = hu.id
+                         INNER JOIN items_unittype ut ON hu.unit_type_id = ut.id
+                WHERE cp.contract_id IS NULL
+                  AND ut.project_id = %s
+                  AND cp.is_cache_valid = true
+                GROUP BY hu.unit_type_id
+                """,
+                [project_id],
+            )
+            for ut_id, cnt in cursor.fetchall():
+                non_contract_units_by_ut[ut_id] += cnt or 0
+
+    # 5. 캐시 무효화/미생성 계약에 대한 동적 폴백 합산 (유효 캐시 누락으로 인한 0 붕괴 방지)
+    invalid_contracts = list(
+        Contract.objects.filter(project_id=project_id, is_active=True)
+        .filter(Q(contractprice__isnull=True) | Q(contractprice__is_cache_valid=False))
+        .select_related('contractprice', 'order_group', 'unit_type', 'key_unit__houseunit__floor_type')
+    )
+    pricing_ctx = None
+    if invalid_contracts:
+        pricing_ctx = build_project_pricing_context(project)
+        for contract in invalid_contracts:
+            key = (contract.order_group_id, contract.unit_type_id)
+            contract_units_map[key] += 1
+            contract._project_pricing_ctx = pricing_ctx
+            c_price = get_contract_price(contract)[0] or 0
+            contract_amount_map[key] += c_price
+            plan = get_contract_payment_plan(contract)
+            if plan:
+                contract_sales_map[key] += sum(
+                    item['amount']
+                    for item in plan
+                    if item.get('installment_order') and not item['installment_order'].is_except_price
+                )
+            else:
+                contract_sales_map[key] += c_price
+
+    # 미계약 세대 중 캐시 무효(is_cache_valid=False) 폴백
+    if default_og_id is not None:
+        invalid_non_cont_cps = list(
+            ContractPrice.objects.filter(
+                contract__isnull=True,
+                house_unit__unit_type__project_id=project_id,
+                is_cache_valid=False,
+            ).select_related('house_unit__unit_type')
+        )
+        for cp in invalid_non_cont_cps:
+            ut = cp.house_unit.unit_type if cp.house_unit else None
+            if not ut:
+                continue
+            non_contract_units_by_ut[ut.pk] += 1
+            if cp.payment_amounts and isinstance(cp.payment_amounts, dict):
+                for k, v in cp.payment_amounts.items():
+                    if (ut.sort, str(k)) not in except_pairs:
+                        try:
+                            non_contract_amt_by_ut[ut.pk] += int(v)
+                        except (TypeError, ValueError):
+                            pass
+            elif cp.price:
+                non_contract_amt_by_ut[ut.pk] += cp.price
+
+    # 근린생활시설(sort='5') 존재 여부 일괄 로드
     commercial_unit_type_ids = {row[2] for row in rows if row[8] == '5'}
     if commercial_unit_type_ids:
-        # 근린생활시설 중 HouseUnit이 존재하는 unit_type_id 집합
         house_unit_exists_ids = set(
             HouseUnit.objects.filter(unit_type_id__in=commercial_unit_type_ids)
             .values_list('unit_type_id', flat=True)
             .distinct()
         )
-        # 근린생활시설 중 SalesPriceByGT가 존재하는 (project_id, order_group_id, unit_type_id) 집합
         sales_price_exists_set = set(
             SalesPriceByGT.objects.filter(
                 project_id=project_id,
@@ -571,50 +617,35 @@ def calculate_payment_status_by_unit_type_core(project_id, date=None, use_ledger
         order_group_id = row[0]
         unit_type_id = row[2]
         planned_units = row[5]
-        total_budget = row[6]
         unit_type_sort = row[8]
+        key = (order_group_id, unit_type_id)
 
-        # 매출액 계산
-        total_sales_amount = get_sales_amount_by_unit_type(
-            project_id, order_group_id, unit_type_id, project=project, default_og=default_og
+        contract_sales = contract_sales_map.get(key, 0)
+        non_contract_amount = non_contract_amt_by_ut.get(unit_type_id, 0) if order_group_id == default_og_id else 0
+        non_contract_units = non_contract_units_by_ut.get(unit_type_id, 0) if order_group_id == default_og_id else 0
+        total_sales_amount = contract_sales + non_contract_amount
+
+        is_commercial_fallback = (
+            unit_type_sort == '5'
+            and unit_type_id in house_unit_exists_ids
+            and (order_group_id, unit_type_id) not in sales_price_exists_set
         )
+        fallback_val = 0
+        if (total_sales_amount == 0 or (contract_amount_map.get(key, 0) + non_contract_amount) == 0) and is_commercial_fallback:
+            fallback_val = row[6] if (row[6] and row[6] > 0) else (row[7] or 0)
+            if fallback_val == 0:
+                fallback_val = get_commercial_fallback_amount(project_id, order_group_id, unit_type_id)
 
-        # [H-3] 근린생활시설 특별 처리 — 루프 전 캐시된 데이터 사용
-        if total_budget == 0 and total_sales_amount > 0 and unit_type_sort == '5':
-            has_house_units = unit_type_id in house_unit_exists_ids
-            has_sales_price = (order_group_id, unit_type_id) in sales_price_exists_set
-            if has_house_units and not has_sales_price:
-                total_budget = total_sales_amount
+        if total_sales_amount == 0 and fallback_val > 0:
+            total_sales_amount = fallback_val
 
-        # 계약 현황 계산
-        contract_data = get_contract_data_by_unit_type(project_id, order_group_id, unit_type_id)
-
-        # 실수납금액 계산
-        paid_amount = get_paid_amount_by_unit_type(project_id, order_group_id, unit_type_id, date, use_ledger_join)
-
-        contract_units = contract_data['contract_units']
-        contract_amount = contract_data['contract_amount']
+        contract_units = contract_units_map.get(key, 0)
+        contract_amount = contract_amount_map.get(key, 0)
+        paid_amount = paid_map.get(key, 0)
         unpaid_amount = contract_amount - paid_amount
-
-        # [H-3/M-4] 미계약 금액 — project/default_og 인수 전달로 내부 DB 재조회 생략
-        non_contract_amount = get_non_contract_amount_by_unit_type(
-            project_id, order_group_id, unit_type_id, project=project, default_og=default_og
-        )
-
-        # [H-3/M-4] 미계약 세대수 — project/default_og 인수 전달로 내부 DB 재조회 생략
-        non_contract_units = get_non_contract_units_by_unit_type(
-            project_id, order_group_id, unit_type_id, project=project, default_og=default_og
-        )
-
-        # 합계 = 계약금액 + 미계약금액
         total_amount = contract_amount + non_contract_amount
-
-        # [H-3] 근린생활시설 특별 처리 — 루프 전 캐시된 데이터 사용
-        if total_amount == 0 and unit_type_sort == '5':
-            has_house_units = unit_type_id in house_unit_exists_ids
-            has_sales_price = (order_group_id, unit_type_id) in sales_price_exists_set
-            if has_house_units and not has_sales_price:
-                total_amount = get_commercial_fallback_amount(project_id, order_group_id, unit_type_id)
+        if total_amount == 0 and fallback_val > 0:
+            total_amount = fallback_val
 
         results.append({
             'order_group_id': order_group_id,
@@ -630,10 +661,9 @@ def calculate_payment_status_by_unit_type_core(project_id, date=None, use_ledger
             'paid_amount': paid_amount,
             'unpaid_amount': unpaid_amount,
             'non_contract_amount': non_contract_amount,
-            'total_budget': total_amount
+            'total_budget': total_amount,
         })
     return results
-
 
 
 def is_due_period(order, date_str):
@@ -641,16 +671,56 @@ def is_due_period(order, date_str):
     normalized = _normalize_date_str(date_str, default_today=True)
     current_date = datetime.strptime(normalized, '%Y-%m-%d').date()
 
-    if order.pay_sort == '1':  # 계약금
-        # 계약금은 pay_due_date가 None이면 항상 기간도래
+    if order.pay_sort == '1':
         if order.pay_due_date is None:
             return True
         return order.pay_due_date <= current_date
-    else:  # 기타 항목 (중도금, 잔금 등)
-        # 기타 항목은 pay_due_date가 None이면 항상 기간미도래
-        if order.pay_due_date is None:
-            return False
-        return order.pay_due_date <= current_date
+    if order.pay_due_date is None:
+        return False
+    return order.pay_due_date <= current_date
+
+
+def _build_payment_summary_components(payment_status_data):
+    """unit_type_id 기준으로 PaymentStatus 행들을 집계하여 PaymentSummary 응답 리스트 생성"""
+    unit_type_aggregates = defaultdict(lambda: {
+        'unit_type_id': 0,
+        'unit_type_name': '',
+        'unit_type_color': '',
+        'total_budget': 0,
+        'total_contract_amount': 0,
+        'total_paid_amount': 0,
+        'unpaid_amount': 0,
+        'non_contract_amount': 0,
+    })
+
+    for item in payment_status_data:
+        unit_type_id = item['unit_type_id']
+        agg = unit_type_aggregates[unit_type_id]
+        agg['unit_type_id'] = unit_type_id
+        agg['unit_type_name'] = item['unit_type_name']
+        agg['unit_type_color'] = item['unit_type_color']
+        agg['total_budget'] += item['total_budget']
+        agg['total_contract_amount'] += item['contract_amount']
+        agg['total_paid_amount'] += item['paid_amount']
+        agg['unpaid_amount'] += item['unpaid_amount']
+        agg['non_contract_amount'] += item['non_contract_amount']
+
+    results = []
+    for agg in unit_type_aggregates.values():
+        unsold_amount = max(0, agg['total_budget'] - agg['total_contract_amount'])
+        results.append({
+            'unit_type_id': agg['unit_type_id'],
+            'unit_type_name': agg['unit_type_name'],
+            'unit_type_color': agg['unit_type_color'],
+            'total_budget': agg['total_budget'],
+            'total_contract_amount': agg['total_contract_amount'],
+            'total_paid_amount': agg['total_paid_amount'],
+            'unpaid_amount': agg['unpaid_amount'],
+            'unsold_amount': unsold_amount,
+        })
+
+    results.sort(key=lambda x: x['unit_type_id'])
+    return results
 
 
 class PaymentSummaryViewSet(viewsets.ViewSet):
@@ -663,70 +733,21 @@ class PaymentSummaryViewSet(viewsets.ViewSet):
 
     @staticmethod
     def list(request):
-        project_id = request.query_params.get('project')
+        project_id, err_resp = _resolve_and_authorize_agg_project(request, 'payment.read')
+        if err_resp is not None:
+            return err_resp
         date = request.query_params.get('date')
 
-        if not project_id:
-            return Response({'error': 'project parameter is required'}, status=400)
-
         try:
-            # 코어 계산 로직 호출 (use_ledger_join=False)
-            payment_status_data = calculate_payment_status_by_unit_type_core(project_id, date, use_ledger_join=False)
-
-            # unit_type별로 그룹화해서 합계 계산
-            unit_type_aggregates = defaultdict(lambda: {
-                'unit_type_id': 0,
-                'unit_type_name': '',
-                'unit_type_color': '',
-                'total_budget': 0,
-                'total_contract_amount': 0,
-                'total_paid_amount': 0,
-                'unpaid_amount': 0,
-                'non_contract_amount': 0
-            })
-
-            for item in payment_status_data:
-                unit_type_name = item['unit_type_name']
-                unit_type_id = item['unit_type_id']
-                unit_type_color = item['unit_type_color']
-
-                agg = unit_type_aggregates[unit_type_name]
-                agg['unit_type_id'] = unit_type_id
-                agg['unit_type_name'] = unit_type_name
-                agg['unit_type_color'] = unit_type_color
-                agg['total_budget'] += item['total_budget']
-                agg['total_contract_amount'] += item['contract_amount']
-                agg['total_paid_amount'] += item['paid_amount']
-                agg['unpaid_amount'] += item['unpaid_amount']
-                agg['non_contract_amount'] += item['non_contract_amount']
-
-            # 결과 생성
-            results = []
-            for unit_type_name, agg in unit_type_aggregates.items():
-                unsold_amount = max(0, agg['total_budget'] - agg['total_contract_amount'])
-
-                results.append({
-                    'unit_type_id': agg['unit_type_id'],
-                    'unit_type_name': agg['unit_type_name'],
-                    'unit_type_color': agg['unit_type_color'],
-                    'total_budget': agg['total_budget'],  # 총 매출예산(A)
-                    'total_contract_amount': agg['total_contract_amount'],  # 총 분양금액(B)
-                    'total_paid_amount': agg['total_paid_amount'],  # 총 수납금액(C)
-                    'unpaid_amount': agg['unpaid_amount'],  # 미수납금액(B-C)
-                    'unsold_amount': unsold_amount  # 미분양금액(A-B)
-                })
-
-            # unit_type_id로 정렬
-            results.sort(key=lambda x: x['unit_type_id'])
-
+            payment_status_data = calculate_payment_status_by_unit_type_core(
+                project_id, date, use_ledger_join=False
+            )
+            results = _build_payment_summary_components(payment_status_data)
             serializer = PaymentSummaryComponentSerializer(results, many=True)
             return Response(serializer.data)
-
         except Exception as e:
             logger.error(f"Error in PaymentSummaryViewSet.list: {e}")
-            return Response({
-                'error': 'An internal server error has occurred.'
-            }, status=500)
+            return Response({'error': 'An internal server error has occurred.'}, status=500)
 
 
 class PaymentStatusByUnitTypeViewSet(viewsets.ViewSet):
@@ -735,30 +756,26 @@ class PaymentStatusByUnitTypeViewSet(viewsets.ViewSet):
 
     @property
     def required_permission(self):
-        return 'payment.read'
+        return _STATUS_BY_UNIT_READ_PERMS
 
     @staticmethod
     def list(request):
-        project_id = request.query_params.get('project')
+        project_id, err_resp = _resolve_and_authorize_agg_project(request, _STATUS_BY_UNIT_READ_PERMS)
+        if err_resp is not None:
+            return err_resp
         date = request.query_params.get('date')
-
-        if not project_id:
-            return Response({'error': 'project parameter is required'}, status=400)
 
         try:
             results = calculate_payment_status_by_unit_type_core(project_id, date, use_ledger_join=False)
             serializer = PaymentStatusByUnitTypeSerializer(results, many=True)
             return Response(serializer.data)
-
         except Exception as e:
             logger.error(f"Error in PaymentStatusByUnitTypeViewSet.list: {e}")
-            return Response({
-                'error': 'An internal server error has occurred.'
-            }, status=500)
+            return Response({'error': 'An internal server error has occurred.'}, status=500)
 
 
-# will be deprecated - use ProjectCashBook
-class OverallSummaryViewSet(viewsets.ViewSet):
+class _BaseOverallSummaryViewSet(viewsets.ViewSet):
+    """InstallmentPaymentOrder별 총괄 집계 공통 베이스 ((type_sort, pay_time) 기반)"""
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
 
     @property
@@ -766,675 +783,416 @@ class OverallSummaryViewSet(viewsets.ViewSet):
         return 'payment.read'
 
     def list(self, request):
-        project_id = request.query_params.get('project')
+        project_id, err_resp = _resolve_and_authorize_agg_project(request, 'payment.read')
+        if err_resp is not None:
+            return err_resp
         date = _normalize_date_str(request.query_params.get('date'), default_today=True)
 
-        if not project_id:
-            return Response({'error': 'project parameter is required'}, status=400)
+        pay_orders = list(
+            InstallmentPaymentOrder.objects.filter(project_id=project_id).order_by('pay_code', 'pay_time')
+        )
 
-        # 프로젝트 및 납부 회차 데이터 조회
-        pay_orders = InstallmentPaymentOrder.objects.filter(project_id=project_id).order_by('pay_code', 'pay_time')
-
-        # 핵심 최적화: PostgreSQL JSON 집계를 사용한 효율적인 납부 금액 캐시
         payment_amounts_cache = self._get_payment_amounts_cache(project_id, pay_orders)
-
-        # 미계약 세대 납부 금액 캐시
         non_contract_amounts_cache = self._get_non_contract_amounts_cache(project_id, pay_orders)
-
-        # 수납 데이터를 배치로 조회하여 캐시
         collection_cache = self._get_all_collection_data(project_id, date, pay_orders)
-
-        # 기간미도래 미수금 캐시 (성능 최적화)
-        not_due_unpaid_cache = self._get_not_due_unpaid_cache(project_id, date, pay_orders, payment_amounts_cache,
-                                                              collection_cache)
+        not_due_unpaid_cache = self._get_not_due_unpaid_cache(
+            project_id, date, pay_orders, payment_amounts_cache, collection_cache
+        )
 
         result_pay_orders = []
-
         for order in pay_orders:
-            # 캐시된 계약 금액 사용 (pay_time 기준)
-            contract_amount = payment_amounts_cache.get(order.pay_time, 0)
+            key = (order.type_sort, order.pay_time)
+            contract_amount = payment_amounts_cache.get(key, 0)
+            non_contract_amount = non_contract_amounts_cache.get(key, 0)
 
-            # 캐시된 미계약 금액 사용 (pay_time 기준)
-            non_contract_amount = non_contract_amounts_cache.get(order.pay_time, 0)
-
-            # 캐시된 수납 데이터 사용
             collection_data = collection_cache.get(order.pk, {
                 'collected_amount': 0,
                 'discount_amount': 0,
                 'overdue_fee': 0,
                 'actual_collected': 0,
-                'collection_rate': 0
+                'collection_rate': 0,
             })
 
-            # collection_rate 계산 (회차별 계약금액 대비 실수납액)
             collection_rate = (
-                    collection_data['actual_collected'] / contract_amount * 100) if contract_amount > 0 else 0
+                collection_data['actual_collected'] / contract_amount * 100
+            ) if contract_amount > 0 else 0
             collection_data['collection_rate'] = round(collection_rate, 2)
 
-            # 기간도래 관련 집계 (기존 방식 사용)
             due_period_data = self._get_due_period_data_optimized(order, contract_amount, collection_data, date)
-
-            # 기간미도래 미수금 (캐시된 데이터 사용)
+            due_unpaid = due_period_data['unpaid_amount']
             not_due_unpaid = not_due_unpaid_cache.get(order.pk, 0)
-
-            # 총 미수금 = 해당 회차의 기간도래 미수금 + 해당 회차의 기간미도래 미수금
-            due_unpaid = due_period_data['unpaid_amount']  # 해당 회차의 기간도래 미수금
-            not_due_unpaid = not_due_unpaid_cache.get(order.pk, 0)  # 해당 회차의 기간미도래 미수금
 
             total_unpaid = due_unpaid + not_due_unpaid
             total_unpaid_rate = (total_unpaid / contract_amount * 100) if contract_amount > 0 else 0
 
-            # 회차별 계약률 계산 (계약금액 / 총금액)
             order_total_amount = contract_amount + non_contract_amount
             order_contract_rate = (contract_amount / order_total_amount * 100) if order_total_amount > 0 else 0
 
             result_pay_orders.append({
                 'pk': order.pk,
+                'type_sort': order.type_sort,
                 'pay_name': order.pay_name,
                 'pay_due_date': order.pay_due_date,
                 'pay_sort': order.pay_sort,
                 'pay_code': order.pay_code,
                 'pay_time': order.pay_time,
-                'contract_amount': contract_amount,  # 계약세대 당 회차 납부약정 총액
-                'non_contract_amount': non_contract_amount,  # 미계약 세대 당 회차 납부금액 총계
-                'contract_rate': round(order_contract_rate, 2),  # 회차별 계약률
+                'contract_amount': contract_amount,
+                'non_contract_amount': non_contract_amount,
+                'contract_rate': round(order_contract_rate, 2),
                 'collection': collection_data,
                 'due_period': due_period_data,
                 'not_due_unpaid': not_due_unpaid,
                 'total_unpaid': total_unpaid,
-                'total_unpaid_rate': round(total_unpaid_rate, 2)
+                'total_unpaid_rate': round(total_unpaid_rate, 2),
             })
 
-        # 전체 미수금 계산 (모든 회차의 총 미수금 합계)
         total_overall_unpaid = sum(order['total_unpaid'] for order in result_pay_orders)
-
-        # 전체 계약금액 계산 (모든 회차 - 동일 pay_time 중복 합산 방지)
         total_all_contract_amount = sum(payment_amounts_cache.values())
+        total_all_non_contract_amount = sum(non_contract_amounts_cache.values())
 
-        # 전체 미수율 계산
         total_overall_unpaid_rate = (
-                total_overall_unpaid / total_all_contract_amount * 100) if total_all_contract_amount > 0 else 0
+            total_overall_unpaid / total_all_contract_amount * 100
+        ) if total_all_contract_amount > 0 else 0
 
-        # 마지막 회차에 전체 미수금 정보 추가 (표시용)
         if result_pay_orders:
             last_order = result_pay_orders[-1]
             last_order['total_overall_unpaid'] = total_overall_unpaid
             last_order['total_overall_unpaid_rate'] = round(total_overall_unpaid_rate, 2)
 
-        # 집계 데이터 조회
-        aggregate_data = self._get_aggregate_data(project_id)
+        aggregate_data = self._get_aggregate_data(
+            project_id,
+            total_contract_amount=total_all_contract_amount,
+            total_non_contract_amount=total_all_non_contract_amount,
+        )
 
         result = {
             'pay_orders': result_pay_orders,
-            'aggregate': aggregate_data
+            'aggregate': aggregate_data,
         }
-
         serializer = OverallSummarySerializer(result)
         return Response(serializer.data)
 
     @staticmethod
     def _get_contract_amount(order, project_id):
-        """특정 pay_time의 계약 금액 합계 계산 (JSON 필드 기반 집계, pay_time 사용)"""
-        try:
-            # PostgreSQL JSON 집계를 사용한 효율적인 계산 (보안 개선된 parameterized query)
-            with connection.cursor() as cursor:
-                query = """
-                        SELECT COALESCE(SUM(CAST(value AS BIGINT)), 0) as total_amount
-                        FROM contract_contractprice, jsonb_each_text(payment_amounts)
-                        WHERE contract_id IN (SELECT id
-                                              FROM contract_contract
-                                              WHERE project_id = %s
-                                                AND is_active = %s)
-                          AND is_cache_valid = %s
-                          AND key = %s \
-                        """
-
-                cursor.execute(query, [project_id, True, True, str(order.pay_time)])
-
-                result = cursor.fetchone()
-                total_amount = result[0] if result else 0
-
-            # 캐시 무효화된 계약이 있으면 동적 계산으로 폴백
-            invalid_cache_count = ContractPrice.objects.filter(
-                contract__project_id=project_id,
-                contract__is_active=True,
-                is_cache_valid=False
-            ).count()
-
-            if invalid_cache_count > 0:
-                # 일부 캐시가 무효화된 경우 동적 계산과 병합
-                fallback_amount = OverallSummaryViewSet._get_contract_amount_fallback(order, project_id)
-                return total_amount + fallback_amount
-
-            return total_amount
-
-        except (ValueError, TypeError) as e:
-            # 데이터 타입 관련 오류
-            return OverallSummaryViewSet._get_contract_amount_fallback(order, project_id)
-        except Exception as e:
-            # 기타 모든 예외 - 완전 실패 시 동적 계산으로 폴백
-            return OverallSummaryViewSet._get_contract_amount_fallback(order, project_id)
+        """특정 (type_sort, pay_time)의 계약 금액 합계 계산 (단일 회차 폴백용)"""
+        cache_map = _BaseOverallSummaryViewSet._get_payment_amounts_cache(project_id, [order])
+        return cache_map.get((order.type_sort, order.pay_time), 0)
 
     @staticmethod
-    def _get_contract_amount_fallback(order, project_id):
-        """캐시 실패 시 동적 계산 폴백"""
-        contracts = Contract.objects.filter(
-            project_id=project_id,
-            is_active=True
-        ).select_related('contractprice').filter(
-            contractprice__is_cache_valid=False
-        )
+    def _get_payment_amounts_cache(project_id, pay_orders):
+        """PostgreSQL JSON 집계를 사용한 (type_sort, pay_time)별 계약 금액 캐시 (캐시 무효 폴백 포함)"""
+        pay_times = {str(order.pay_time) for order in pay_orders}
+        payment_amounts_cache = {(order.type_sort, order.pay_time): 0 for order in pay_orders}
 
-        total_amount = 0
-
-        for contract in contracts:
-            try:
-                payment_plan = get_contract_payment_plan(contract)
-                for plan_item in payment_plan:
-                    if plan_item['installment_order'].pay_time == order.pay_time:
-                        total_amount += plan_item['amount']
-            except Exception:
-                continue
-
-        return total_amount
-
-    def _get_payment_amounts_cache(self, project_id, pay_orders):
-        """PostgreSQL JSON 집계를 사용한 효율적인 납부 금액 캐시 생성 (pay_time 기반)"""
-        # pay_time별로 개별 캐시 생성
-        pay_times = set()
-        for order in pay_orders:
-            pay_times.add(str(order.pay_time))
-
-        payment_amounts_cache = {}
+        if not pay_times:
+            return payment_amounts_cache
 
         try:
             with connection.cursor() as cursor:
-                # 먼저 전체 활성 계약 수 확인
-                cursor.execute("""
-                               SELECT COUNT(*)
-                               FROM contract_contract
-                               WHERE project_id = %s
-                                 AND is_active = %s
-                               """, [project_id, True])
-                total_active_contracts = cursor.fetchone()[0]
+                cursor.execute(
+                    """
+                    SELECT ut.sort,
+                           j.key,
+                           COALESCE(SUM(CAST(j.value AS BIGINT)), 0) as total_amount
+                    FROM contract_contractprice cp
+                             CROSS JOIN jsonb_each_text(cp.payment_amounts) AS j(key, value)
+                             INNER JOIN contract_contract c ON cp.contract_id = c.id
+                             INNER JOIN items_unittype ut ON c.unit_type_id = ut.id
+                    WHERE c.project_id = %s
+                      AND c.is_active = %s
+                      AND cp.is_cache_valid = %s
+                      AND j.key = ANY(%s)
+                    GROUP BY ut.sort, j.key
+                    """,
+                    [project_id, True, True, list(pay_times)],
+                )
+                for ut_sort, key, total_amount in cursor.fetchall():
+                    cache_key = (ut_sort, int(key))
+                    if cache_key in payment_amounts_cache:
+                        payment_amounts_cache[cache_key] = total_amount or 0
 
-                # 캐시 유효한 계약 수 확인
-                cursor.execute("""
-                               SELECT COUNT(*)
-                               FROM contract_contractprice cp
-                                        JOIN contract_contract cc ON cp.contract_id = cc.id
-                               WHERE cc.project_id = %s
-                                 AND cc.is_active = %s
-                                 AND cp.is_cache_valid = %s
-                               """, [project_id, True, True])
-                valid_cache_contracts = cursor.fetchone()[0]
-
-                # pay_time별로 개별 금액을 집계 (보안 개선된 parameterized query)
-                for pay_time in sorted(pay_times):
-                    query = """
-                            SELECT COALESCE(SUM(CAST(value AS BIGINT)), 0) as total_amount,
-                                   COUNT(*)                                 as contract_count
-                            FROM contract_contractprice, jsonb_each_text(payment_amounts)
-                            WHERE contract_id IN (SELECT id
-                                                  FROM contract_contract
-                                                  WHERE project_id = %s
-                                                    AND is_active = %s)
-                              AND is_cache_valid = %s
-                              AND key = %s \
-                            """
-
-                    cursor.execute(query, [project_id, True, True, pay_time])
-
-                    result = cursor.fetchone()
-                    total_amount = result[0] if result else 0
-                    contract_count = result[1] if result else 0
-
-                    payment_amounts_cache[int(pay_time)] = total_amount
-
-                # pay_sort=1인 경우 동일성 검증
-                pay_sort_1_times = [pt for pt in pay_times if int(pt) in [1, 2, 3]]
-                if len(pay_sort_1_times) > 1:
-                    amounts = [payment_amounts_cache[int(pt)] for pt in pay_sort_1_times]
-
+            # 캐시 무효화 또는 ContractPrice 미생성 활성 계약 동적 계산 폴백
+            invalid_contracts = list(
+                Contract.objects.filter(project_id=project_id, is_active=True)
+                .filter(Q(contractprice__isnull=True) | Q(contractprice__is_cache_valid=False))
+                .select_related('contractprice', 'order_group', 'unit_type', 'key_unit__houseunit__floor_type')
+            )
+            if invalid_contracts:
+                project = Project.objects.get(pk=project_id)
+                pricing_ctx = build_project_pricing_context(project)
+                for contract in invalid_contracts:
+                    try:
+                        contract._project_pricing_ctx = pricing_ctx
+                        ut_sort = getattr(contract.unit_type, 'sort', None)
+                        for plan_item in get_contract_payment_plan(contract):
+                            inst = plan_item.get('installment_order')
+                            if not inst:
+                                continue
+                            cache_key = (inst.type_sort or ut_sort, inst.pay_time)
+                            if cache_key in payment_amounts_cache:
+                                payment_amounts_cache[cache_key] += plan_item['amount']
+                    except Exception:
+                        continue
         except Exception as e:
-            # 실패 시 기존 방식으로 폴백
-            for order in pay_orders:
-                payment_amounts_cache[order.pay_time] = self._get_contract_amount(order, project_id)
+            logger.error(f"Error in _BaseOverallSummaryViewSet._get_payment_amounts_cache: {e}")
 
         return payment_amounts_cache
 
     @staticmethod
     def _get_non_contract_amounts_cache(project_id, pay_orders):
-        """미계약 세대 납부 금액 캐시 생성 (pay_time 기반) - 근린생활시설 fallback 포함"""
-        # pay_time별로 개별 캐시 생성
-        pay_times = set()
-        for order in pay_orders:
-            pay_times.add(str(order.pay_time))
+        """(type_sort, pay_time)별 미계약 세대 납부 금액 캐시 (사전 로딩된 근린생활시설 fallback 포함)"""
+        pay_times = {str(order.pay_time) for order in pay_orders}
+        non_contract_amounts_cache = {(order.type_sort, order.pay_time): 0 for order in pay_orders}
 
-        non_contract_amounts_cache = {}
+        if not pay_times:
+            return non_contract_amounts_cache
 
         try:
             with connection.cursor() as cursor:
-                # pay_time별로 미계약 세대의 개별 금액을 집계
-                for pay_time in sorted(pay_times):
-                    query = """
-                            SELECT COALESCE(SUM(CAST(value AS BIGINT)), 0) as total_amount
-                            FROM contract_contractprice, jsonb_each_text(payment_amounts)
-                            WHERE contract_id IS NULL
-                              AND house_unit_id IN (SELECT hu.id
-                                                    FROM items_houseunit hu
-                                                             JOIN items_unittype ut ON hu.unit_type_id = ut.id
-                                                    WHERE ut.project_id = %s)
-                              AND is_cache_valid = %s
-                              AND key = %s
-                            """
+                cursor.execute(
+                    """
+                    SELECT ut.sort,
+                           j.key,
+                           COALESCE(SUM(CAST(j.value AS BIGINT)), 0) as total
+                    FROM contract_contractprice cp
+                             CROSS JOIN jsonb_each_text(cp.payment_amounts) AS j(key, value)
+                             INNER JOIN items_houseunit hu ON cp.house_unit_id = hu.id
+                             INNER JOIN items_unittype ut ON hu.unit_type_id = ut.id
+                    WHERE cp.contract_id IS NULL
+                      AND ut.project_id = %s
+                      AND cp.is_cache_valid = %s
+                      AND j.key = ANY(%s)
+                    GROUP BY ut.sort, j.key
+                    """,
+                    [project_id, True, list(pay_times)],
+                )
+                for ut_sort, key, total in cursor.fetchall():
+                    cache_key = (ut_sort, int(key))
+                    if cache_key in non_contract_amounts_cache:
+                        non_contract_amounts_cache[cache_key] = total or 0
 
-                    cursor.execute(query, [project_id, True, pay_time])
-
-                    result = cursor.fetchone()
-                    total_amount = result[0] if result else 0
-
-                    # 근린생활시설 fallback 로직 추가 (기존 금액에 추가)
-                    commercial_fallback = OverallSummaryViewSet._get_commercial_fallback_for_overall(
-                        project_id, int(pay_time)
-                    )
-                    total_amount += commercial_fallback
-
-                    non_contract_amounts_cache[int(pay_time)] = total_amount
+            commercial_map = _BaseOverallSummaryViewSet._get_commercial_fallback_map_for_overall(
+                project_id, pay_orders
+            )
+            for key, fallback_amt in commercial_map.items():
+                if key in non_contract_amounts_cache:
+                    non_contract_amounts_cache[key] += fallback_amt
 
         except Exception as e:
-            # 실패 시 0으로 초기화
-            for order in pay_orders:
-                non_contract_amounts_cache[order.pay_time] = 0
+            logger.error(f"Error in _BaseOverallSummaryViewSet._get_non_contract_amounts_cache: {e}")
 
         return non_contract_amounts_cache
 
     @staticmethod
-    def _get_commercial_fallback_for_overall(project_id, pay_time):
-        """
-        총괄 집계용 근린생활시설 fallback 로직 - 회차별 계산
-        근린생활시설이 있지만 ContractPrice 데이터가 없을 때 fallback 적용
-        납부회차가 없으면 기본 납부회차(잔금 100%) 적용
-        """
+    def _get_commercial_fallback_map_for_overall(project_id, pay_orders):
+        """총괄 집계용 근린생활시설 fallback 일괄 계산 (루프 외부 사전 로딩, 마지막 잔금 단일 반영)"""
+        fallback_by_key = defaultdict(int)
         try:
-            # 프로젝트의 기본 order_group 가져오기
             project = Project.objects.get(pk=project_id)
             default_og = OrderGroup.get_default_for_project(project)
-
             if not default_og:
-                return 0
+                return fallback_by_key
 
-            # 근린생활시설 타입 찾기 (sort='5')
-            commercial_unit_types = UnitType.objects.filter(
-                project_id=project_id,
-                sort='5'
+            commercial_unit_types = list(UnitType.objects.filter(project_id=project_id, sort='5'))
+            if not commercial_unit_types:
+                return fallback_by_key
+
+            ut_ids = [ut.pk for ut in commercial_unit_types]
+            house_unit_counts = dict(
+                HouseUnit.objects.filter(unit_type_id__in=ut_ids, key_unit__contract__isnull=True)
+                .values('unit_type_id')
+                .annotate(cnt=Count('id'))
+                .values_list('unit_type_id', 'cnt')
             )
-
-            total_fallback_amount = 0
-
-            for unit_type in commercial_unit_types:
-                # 해당 타입의 HouseUnit이 있는지 확인
-                has_house_units = HouseUnit.objects.filter(unit_type_id=unit_type.pk).exists()
-
-                # 해당 타입의 SalesPriceByGT가 있는지 확인
-                has_sales_price = SalesPriceByGT.objects.filter(
+            all_hu_ut_ids = set(
+                HouseUnit.objects.filter(unit_type_id__in=ut_ids).values_list('unit_type_id', flat=True).distinct()
+            )
+            sp_exists_ut_ids = set(
+                SalesPriceByGT.objects.filter(
                     project_id=project_id,
                     order_group_id=default_og.pk,
-                    unit_type_id=unit_type.pk
-                ).exists()
+                    unit_type_id__in=ut_ids,
+                ).values_list('unit_type_id', flat=True)
+            )
+            budget_map = {
+                b.unit_type_id: b.budget
+                for b in ProjectIncBudget.objects.filter(
+                    project_id=project_id,
+                    order_group_id=default_og.pk,
+                    unit_type_id__in=ut_ids,
+                )
+            }
 
-                # HouseUnit은 있지만 SalesPriceByGT가 없을 때만 fallback 적용
-                if has_house_units and not has_sales_price:
-                    # 예산 데이터에서 기본 금액 가져오기
-                    base_amount = get_commercial_fallback_amount(
-                        project_id, default_og.pk, unit_type.pk
+            type5_orders = [o for o in pay_orders if o.type_sort == '5']
+            remain_all_orders = [o for o in pay_orders if o.pay_sort == '3']
+            final_remain_order = remain_all_orders[-1] if remain_all_orders else None
+
+            for unit_type in commercial_unit_types:
+                if unit_type.pk not in all_hu_ut_ids or unit_type.pk in sp_exists_ut_ids:
+                    continue
+
+                base_amount = budget_map.get(unit_type.pk) or 0
+                if not base_amount:
+                    avg_p = getattr(unit_type, 'average_price', 0) or 0
+                    base_amount = avg_p
+                if base_amount <= 0:
+                    continue
+
+                uncontracted_cnt = house_unit_counts.get(unit_type.pk, 0)
+                if not type5_orders:
+                    if final_remain_order is not None:
+                        fallback_by_key[(final_remain_order.type_sort, final_remain_order.pay_time)] += base_amount
+                else:
+                    used_ratio = sum(
+                        (o.pay_ratio or 0) for o in type5_orders if o.pay_sort != '3'
                     )
-
-                    if base_amount > 0:
-                        # 프로젝트의 근린생활시설용 InstallmentPaymentOrder가 있는지 확인
-                        installment_orders = InstallmentPaymentOrder.objects.filter(
-                            project_id=project_id,
-                            type_sort='5'  # 근린생활시설
-                        )
-
-                        if not installment_orders.exists():
-                            # InstallmentPaymentOrder가 없으면 기본 납부회차 적용: 잔금 100%
-                            # 잔금인지 확인 (pay_sort='3')
-                            pay_order = InstallmentPaymentOrder.objects.filter(
-                                project_id=project_id,
-                                pay_time=pay_time
-                            ).first()
-                            if pay_order and pay_order.pay_sort == '3':  # 잔금
-                                installment_amount = base_amount
-                                total_fallback_amount += installment_amount
-                        else:
-                            # InstallmentPaymentOrder가 있으면 해당 회차에 따라 계산
-                            pay_order = InstallmentPaymentOrder.objects.filter(
-                                project_id=project_id,
-                                pay_time=pay_time,
-                                type_sort='5'  # 근린생활시설용만
-                            ).first()
-                            if pay_order:
-                                if pay_order.pay_amt:
-                                    # pay_amt가 설정된 경우 그 값 사용
-                                    installment_amount = pay_order.pay_amt
-                                    total_fallback_amount += installment_amount
-                                elif pay_order.pay_ratio:
-                                    # pay_ratio가 설정된 경우 base_amount에 비율 적용
-                                    installment_amount = int(base_amount * (pay_order.pay_ratio / 100))
-                                    total_fallback_amount += installment_amount
-                                elif pay_order.pay_name == '잔금':
-                                    # 잔금의 경우 남은 비율을 자동 계산
-                                    other_orders = InstallmentPaymentOrder.objects.filter(
-                                        project_id=project_id,
-                                        type_sort='5'
-                                    ).exclude(pay_time=pay_time)
-                                    used_ratio = sum(order.pay_ratio or 0 for order in other_orders)
-                                    remaining_ratio = 100 - used_ratio
-
-                                    if remaining_ratio > 0:
-                                        installment_amount = int(base_amount * (remaining_ratio / 100))
-                                        total_fallback_amount += installment_amount
-
-            return total_fallback_amount
-
+                    for pay_order in type5_orders:
+                        key = (pay_order.type_sort, pay_order.pay_time)
+                        if pay_order.pay_amt is not None and pay_order.pay_amt > 0:
+                            unit_mult = uncontracted_cnt if uncontracted_cnt > 0 else 1
+                            fallback_by_key[key] += pay_order.pay_amt * unit_mult
+                        elif pay_order.pay_ratio is not None and pay_order.pay_ratio > 0:
+                            fallback_by_key[key] += int(base_amount * (pay_order.pay_ratio / 100))
+                        elif pay_order.pay_sort == '3':
+                            remaining_ratio = 100 - used_ratio
+                            if remaining_ratio > 0:
+                                fallback_by_key[key] += int(base_amount * (remaining_ratio / 100))
         except Exception as e:
-            return 0
+            logger.error(f"Error in _BaseOverallSummaryViewSet._get_commercial_fallback_map_for_overall: {e}")
+        return fallback_by_key
+
+    @staticmethod
+    def _get_commercial_fallback_for_overall(project_id, pay_time):
+        """하위 호환용 단일 pay_time 근린생활시설 fallback 합계"""
+        pay_orders = list(
+            InstallmentPaymentOrder.objects.filter(project_id=project_id).order_by('pay_code', 'pay_time')
+        )
+        fb_map = _BaseOverallSummaryViewSet._get_commercial_fallback_map_for_overall(project_id, pay_orders)
+        return sum(amt for (_, pt), amt in fb_map.items() if pt == pay_time)
 
     @staticmethod
     def _get_all_collection_data(project_id, date, pay_orders):
-        """표준화된 수납 데이터 배치 조회 (get_standardized_payment_sum 로직 기반)"""
-
-        # 모든 납부 회차의 수납 데이터를 한 번에 조회 (payment_records() 사용으로 최적화)
-        order_ids = [order.pk for order in pay_orders]
-        payments_data = ContractPayment.objects.valid_payments().filter(
-            project_id=project_id,
-            installment_order__in=order_ids,
-            contract__isnull=False,
-            contract__is_active=True,
-            deal_date__lte=date
-        ).values('installment_order').annotate(
-            total_collected=Sum('accounting_entry__amount')
-        )
-
-        # 수납 데이터를 딕셔너리로 변환
-        payments_dict = {item['installment_order']: item['total_collected'] for item in payments_data}
-
+        """회차별 수납 데이터를 배치로 조회하여 캐시"""
         collection_cache = {}
-
-        for order in pay_orders:
-            collected_amount = payments_dict.get(order.pk, 0)
-
-            # TODO: 실제 할인료, 연체료 계산 로직 구현 필요
-            discount_amount = 0
-            overdue_fee = 0
-            actual_collected = collected_amount + overdue_fee - discount_amount
-
-            collection_cache[order.pk] = {
-                'collected_amount': collected_amount,
-                'discount_amount': discount_amount,
-                'overdue_fee': overdue_fee,
-                'actual_collected': actual_collected,
-                'collection_rate': 0  # 나중에 계산
+        try:
+            order_ids = [order.pk for order in pay_orders]
+            payments_data = (
+                ContractPayment.objects.valid_payments()
+                .filter(
+                    project_id=project_id,
+                    installment_order__in=order_ids,
+                    contract__isnull=False,
+                    contract__is_active=True,
+                    deal_date__lte=date,
+                )
+                .values('installment_order')
+                .annotate(total_collected=Sum('accounting_entry__amount'))
+            )
+            payments_dict = {
+                item['installment_order']: item['total_collected'] or 0
+                for item in payments_data
             }
 
+            for order in pay_orders:
+                collected_amount = payments_dict.get(order.pk, 0)
+                discount_amount = 0
+                overdue_fee = 0
+                actual_collected = collected_amount + overdue_fee - discount_amount
+                collection_cache[order.pk] = {
+                    'collected_amount': collected_amount,
+                    'discount_amount': discount_amount,
+                    'overdue_fee': overdue_fee,
+                    'actual_collected': actual_collected,
+                    'collection_rate': 0,
+                }
+        except Exception as e:
+            logger.error(f"Error in _BaseOverallSummaryViewSet._get_all_collection_data: {e}")
+            for order in pay_orders:
+                collection_cache[order.pk] = {
+                    'collected_amount': 0,
+                    'discount_amount': 0,
+                    'overdue_fee': 0,
+                    'actual_collected': 0,
+                    'collection_rate': 0,
+                }
         return collection_cache
 
     @staticmethod
     def _get_not_due_unpaid_cache(project_id, date, pay_orders, payment_amounts_cache, collection_cache):
-        """기간미도래 미수금 캐시 생성 (성능 최적화)"""
+        """기간미도래 미수금 캐시 생성"""
         not_due_unpaid_cache = {}
-
         for order in pay_orders:
-            # 기간미도래가 아닌 경우 0
-            if OverallSummaryViewSet._is_due_period(order, date):
+            if is_due_period(order, date):
                 not_due_unpaid_cache[order.pk] = 0
-                continue
-
-            # 기간미도래인 경우 계산
-            contract_amount = payment_amounts_cache.get(order.pay_time, 0)
-            collection_data = collection_cache.get(order.pk, {'collected_amount': 0})
-            collected_amount = collection_data['collected_amount']
-
-            # 미수금 = 계약금액 - 수납금액 (음수 포함 - 초과납부 반영)
-            not_due_unpaid = contract_amount - collected_amount
-            not_due_unpaid_cache[order.pk] = not_due_unpaid
-
+            else:
+                contract_amount = payment_amounts_cache.get((order.type_sort, order.pay_time), 0)
+                actual_collected = collection_cache.get(order.pk, {}).get('actual_collected', 0)
+                not_due_unpaid_cache[order.pk] = contract_amount - actual_collected
         return not_due_unpaid_cache
 
     @staticmethod
     def _get_due_period_data_optimized(order, contract_amount, collection_data, date):
-        """최적화된 기간도래 관련 데이터 집계 (캐시된 데이터 사용) - 레거시 메서드"""
-
-        # 기간도래 여부 확인
-        is_due = OverallSummaryViewSet._is_due_period(order, date)
-
-        if not is_due:
-            # 기간미도래인 경우 모든 값을 0으로 반환
-            return {
-                'contract_amount': 0,
-                'unpaid_amount': 0,
-                'unpaid_rate': 0,
-                'overdue_fee': 0,
-                'subtotal': 0
-            }
-
-        # 기간도래인 경우 기존 로직 적용
-        # 캐시된 수납 데이터 사용
-        collected_amount = collection_data['collected_amount']
-
-        # 기간도래 미수금 = 계약금액 - 수납액 (음수 포함 - 초과납부 반영)
-        unpaid_amount = contract_amount - collected_amount
-        # [M-7] float 대신 Decimal 사용으로 이진 부동소수점 오차 방지
-        from decimal import Decimal, ROUND_HALF_UP
-        unpaid_rate = (
-            (Decimal(str(unpaid_amount)) / Decimal(str(contract_amount)) * Decimal('100'))
-            .quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        ) if contract_amount > 0 else Decimal('0')
-
-        # TODO: 기간도래분 연체료 계산 로직 구현 필요
-        overdue_fee = 0
-        subtotal = unpaid_amount + overdue_fee
-
-        return {
-            'contract_amount': contract_amount,
-            'unpaid_amount': unpaid_amount,
-            'unpaid_rate': float(unpaid_rate),
-            'overdue_fee': overdue_fee,
-            'subtotal': subtotal
-        }
-
-    @staticmethod
-    def _get_due_period_data_with_carryover(order, contract_amount, collection_data, date, carryover_amount):
-        """초과납부 이월을 포함한 기간도래 관련 데이터 집계"""
-
-        # 기간도래 여부 확인
-        is_due = OverallSummaryViewSet._is_due_period(order, date)
-
-        if not is_due:
-            # 기간미도래인 경우 모든 값을 0으로 반환하되, carryover_amount는 유지
+        """기간도래 관련 집계"""
+        if not is_due_period(order, date):
             return {
                 'contract_amount': 0,
                 'unpaid_amount': 0,
                 'unpaid_rate': 0,
                 'overdue_fee': 0,
                 'subtotal': 0,
-                'carryover_amount': carryover_amount
             }
-
-        # 기간도래인 경우 초과납부 이월 적용
-        collected_amount = collection_data['collected_amount']
-
-        # 실제 납부 필요 금액 = 계약금액 - 이월된 초과납부액
-        actual_required_amount = max(0, contract_amount - carryover_amount)
-
-        # 미수금 계산
-        if collected_amount >= actual_required_amount:
-            # 이번 회차 납부가 충분한 경우
-            unpaid_amount = 0
-            # 다음 회차로 이월할 초과납부액 = 기존 이월액 + 이번 회차 초과분 - 이번 회차에서 사용한 이월액
-            new_carryover = carryover_amount + collected_amount - contract_amount
-            new_carryover = max(0, new_carryover)  # 음수가 될 수는 없음
-        else:
-            # 이번 회차 납부가 부족한 경우
-            unpaid_amount = actual_required_amount - collected_amount
-            new_carryover = 0  # 초과납부액 모두 소진
-
-        unpaid_rate = (
-            (Decimal(str(unpaid_amount)) / Decimal(str(contract_amount)) * Decimal('100'))
-            .quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        ) if contract_amount > 0 else Decimal('0')  # [M-7] Decimal 적용
-
-        # TODO: 기간도래분 연체료 계산 로직 구현 필요
-        overdue_fee = 0
+        actual_collected = collection_data['actual_collected']
+        unpaid_amount = contract_amount - actual_collected
+        unpaid_rate = (unpaid_amount / contract_amount * 100) if contract_amount > 0 else 0
+        overdue_fee = collection_data.get('overdue_fee', 0)
         subtotal = unpaid_amount + overdue_fee
-
         return {
             'contract_amount': contract_amount,
             'unpaid_amount': unpaid_amount,
             'unpaid_rate': round(unpaid_rate, 2),
             'overdue_fee': overdue_fee,
             'subtotal': subtotal,
-            'carryover_amount': new_carryover
-        }
-
-    @staticmethod
-    def _get_not_due_unpaid_with_carryover(order, date, payment_amounts_cache, collection_cache, carryover_amount):
-        """초과납부 이월을 포함한 기간미도래 미수금 계산"""
-
-        # 기간미도래가 아닌 경우 0
-        if OverallSummaryViewSet._is_due_period(order, date):
-            return 0
-
-        # 기간미도래인 경우 계산
-        contract_amount = payment_amounts_cache.get(order.pay_time, 0)
-        collection_data = collection_cache.get(order.pk, {'collected_amount': 0})
-        collected_amount = collection_data['collected_amount']
-
-        # 실제 납부 필요 금액 = 계약금액 - 이월된 초과납부액
-        actual_required_amount = max(0, contract_amount - carryover_amount)
-
-        # 미수금 = 실제 필요금액 - 수납금액 (최소 0)
-        not_due_unpaid = max(0, actual_required_amount - collected_amount)
-
-        return not_due_unpaid
-
-    def _get_collection_data(self, order, project_id, date):
-        """수납 관련 데이터 집계 (레거시 메서드 - 사용하지 않음)"""
-        # 이 메서드는 이제 사용하지 않지만 호환성을 위해 유지
-        payments = ContractPayment.objects.valid_payments().filter(
-            project_id=project_id,
-            installment_order=order,
-            deal_date__lte=date
-        )
-
-        collected_amount = payments.aggregate(total=Sum('accounting_entry__amount'))['total'] or 0
-        discount_amount = 0
-        overdue_fee = 0
-        actual_collected = collected_amount + overdue_fee - discount_amount
-
-        contract_amount = self._get_contract_amount(order, project_id)
-        collection_rate = (
-            (Decimal(str(actual_collected)) / Decimal(str(contract_amount)) * Decimal('100'))
-            .quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        ) if contract_amount > 0 else Decimal('0')  # [M-7] Decimal 적용
-
-        return {
-            'collected_amount': collected_amount,
-            'discount_amount': discount_amount,
-            'overdue_fee': overdue_fee,
-            'actual_collected': actual_collected,
-            'collection_rate': float(collection_rate)
-        }
-
-    def _get_due_period_data(self, order, project_id, date):
-        """기간도래 관련 데이터 집계 (레거시 메서드 - 사용하지 않음)"""
-        # 이 메서드는 이제 사용하지 않지만 호환성을 위해 유지
-        contract_amount = self._get_contract_amount(order, project_id)
-
-        collected_amount = ContractPayment.objects.valid_payments().filter(
-            project_id=project_id,
-            installment_order=order,
-            deal_date__lte=date
-        ).aggregate(total=Sum('accounting_entry__amount'))['total'] or 0
-
-        unpaid_amount = contract_amount - collected_amount  # 음수 포함 - 초과납부 반영
-        unpaid_rate = (
-            (Decimal(str(unpaid_amount)) / Decimal(str(contract_amount)) * Decimal('100'))
-            .quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-        ) if contract_amount > 0 else Decimal('0')  # [M-7] Decimal 적용
-
-        overdue_fee = 0
-        subtotal = unpaid_amount + overdue_fee
-
-        return {
-            'contract_amount': contract_amount,
-            'unpaid_amount': unpaid_amount,
-            'unpaid_rate': round(unpaid_rate, 2),
-            'overdue_fee': overdue_fee,
-            'subtotal': subtotal
         }
 
     @staticmethod
     def _is_due_period(order, date_str):
-        """납부 회차의 기간도래 여부 판단"""
         return is_due_period(order, date_str)
 
     @staticmethod
-    def _get_not_due_unpaid(order, project_id, date):
-        """기간미도래 미수금 계산 (레거시 메서드 - 사용하지 않음)"""
-        # 이 메서드는 이제 사용하지 않지만 호환성을 위해 유지
-        # 기간미도래가 아닌 경우 0 반환
-        if OverallSummaryViewSet._is_due_period(order, date):
-            return 0
-
-        # 기간미도래인 경우 해당 회차의 계약금액에서 수납금액을 차감
-        contract_amount = OverallSummaryViewSet._get_contract_amount(order, project_id)
-
-        # 수납금액 조회
-        collected_amount = ContractPayment.objects.valid_payments().filter(
-            project_id=project_id,
-            installment_order=order,
-            deal_date__lte=date
-        ).aggregate(total=Sum('accounting_entry__amount'))['total'] or 0
-
-        # 미수금 = 계약금액 - 수납금액 (음수 포함 - 초과납부 반영)
-        return contract_amount - collected_amount
-
-    @staticmethod
-    def _get_aggregate_data(project_id):
-        """집계 데이터 조회"""
-
-        # 계약 세대수
+    def _get_aggregate_data(project_id, total_contract_amount=None, total_non_contract_amount=None):
+        """집계 데이터 조회 (이미 계산된 총액 재사용으로 중복 N+1 쿼리 제거)"""
         conts_num = Contract.objects.filter(
             project_id=project_id,
             is_active=True,
-            contractor__status='2'
+            contractor__status='2',
         ).count()
-
-        # 전체 세대수 (KeyUnit 기준)
-        total_units = KeyUnit.objects.filter(project_id=project_id,
-                                             unit_type__main_or_sub='1').count()
-
-        # 미계약 세대수
+        total_units = KeyUnit.objects.filter(project_id=project_id, unit_type__main_or_sub='1').count()
         non_conts_num = total_units - conts_num
 
-        # 계약률 계산 (금액 기준): 계약금액 / 총매출액
-        try:
-            payment_status_data = calculate_payment_status_by_unit_type_core(project_id, use_ledger_join=False)
-            total_contract_amount = sum(item['contract_amount'] for item in payment_status_data)
-            total_sales_amount = sum(item['total_sales_amount'] for item in payment_status_data)
+        if total_contract_amount is not None and total_non_contract_amount is not None:
+            total_sales_amount = total_contract_amount + total_non_contract_amount
             contract_rate = (total_contract_amount / total_sales_amount * 100) if total_sales_amount > 0 else 0
-        except Exception as e:
-            logger.error(f"Error in OverallSummaryViewSet._get_aggregate_data: {e}")
-            contract_rate = 0
+        else:
+            try:
+                payment_status_data = calculate_payment_status_by_unit_type_core(project_id, use_ledger_join=False)
+                t_contract = sum(item['contract_amount'] for item in payment_status_data)
+                t_sales = sum(item['total_sales_amount'] for item in payment_status_data)
+                contract_rate = (t_contract / t_sales * 100) if t_sales > 0 else 0
+            except Exception as e:
+                logger.error(f"Error in _BaseOverallSummaryViewSet._get_aggregate_data: {e}")
+                contract_rate = 0
 
         return {
             'conts_num': conts_num,
             'non_conts_num': non_conts_num,
             'total_units': total_units,
-            'contract_rate': round(contract_rate, 2)
+            'contract_rate': round(contract_rate, 2),
         }
+
+
+# will be deprecated - use ProjectCashBook
+class OverallSummaryViewSet(_BaseOverallSummaryViewSet):
+    pass
 
 
 # --------------------------------------------------------------------
@@ -1442,16 +1200,7 @@ class OverallSummaryViewSet(viewsets.ViewSet):
 # --------------------------------------------------------------------
 
 class ContractPaymentFilterSet(FilterSet):
-    """
-    ContractPayment 필터셋 (구버전 ProjectCashBookFilterSet 호환)
-
-    지원 필터:
-    - from_deal_date, to_deal_date: 거래일자 범위
-    - contract__order_group, contract__unit_type: 계약 관계 필터
-    - no_contract, no_install: NULL 체크 필터
-    - bank_account: 은행 계좌 필터 (UUID JOIN)
-    - is_payment_mismatch: 납부 불일치 플래그
-    """
+    """ContractPayment 필터셋"""
     from_deal_date = DateFilter(field_name='deal_date', lookup_expr='gte', label='거래일자 시작')
     to_deal_date = DateFilter(field_name='deal_date', lookup_expr='lte', label='거래일자 종료')
     no_contract = BooleanFilter(field_name='contract', lookup_expr='isnull', label='계약 미등록')
@@ -1463,47 +1212,43 @@ class ContractPaymentFilterSet(FilterSet):
         fields = {
             'project': ['exact'],
             'contract': ['exact'],
-            'contract__order_group': ['exact'],  # 계약 차수 필터 (관계 필드)
-            'contract__unit_type': ['exact'],  # 계약 타입 필터 (관계 필드)
+            'contract__order_group': ['exact'],
+            'contract__unit_type': ['exact'],
             'installment_order': ['exact'],
             'deal_date': ['exact'],
             'is_payment_mismatch': ['exact'],
         }
 
-    @staticmethod
-    def filter_bank_account(queryset, name, value):
-        """
-        은행 계좌 필터링 (UUID JOIN 경로: accounting_entry → related_transaction → bank_account)
-
-        ContractPayment → accounting_entry (ProjectAccountingEntry)
-                       → related_transaction (ProjectBankTransaction via UUID)
-                       → bank_account
-        """
+    def filter_bank_account(self, queryset, name, value):
         if not value:
             return queryset
-        try:
-            bank_acc_id = int(value)
-        except (ValueError, TypeError):
+        bank_acc_id = _parse_int_id(value)
+        if bank_acc_id is None:
             return queryset.none()
 
-        # 해당 bank_account를 가진 transaction_id 목록 조회
-        transaction_ids = ProjectBankTransaction.objects.filter(
-            bank_account_id=bank_acc_id
-        ).values_list('transaction_id', flat=True)
-
-        # ContractPayment에서 해당 transaction_id를 가진 accounting_entry 필터링
-        return queryset.filter(
-            accounting_entry__transaction_id__in=transaction_ids
-        )
+        tx_qs = ProjectBankTransaction.objects.filter(bank_account_id=bank_acc_id)
+        request = getattr(self, 'request', None)
+        proj_id = _parse_int_id(request.query_params.get('project')) if request else None
+        if proj_id is not None:
+            tx_qs = tx_qs.filter(project_id=proj_id)
+        transaction_ids = tx_qs.values_list('transaction_id', flat=True)
+        return queryset.filter(accounting_entry__transaction_id__in=transaction_ids)
 
 
 class ContractPaymentSearchFilter(SearchFilter):
-    """ContractPayment 검색 필터 (UUID 기반 ProjectBankTransaction 계좌별칭/적요/비고 통합 검색 지원)"""
+    """ContractPayment 검색 필터 (프로젝트 범위 내 ProjectBankTransaction 계좌별칭/적요/비고 통합 검색)"""
 
     def filter_queryset(self, request, queryset, view):
         search_terms = self.get_search_terms(request)
         if not search_terms:
             return queryset
+
+        proj_id = _parse_int_id(request.query_params.get('project'))
+        tx_base_qs = ProjectBankTransaction.objects.exclude(project__issue_project__status='9')
+        if proj_id is not None:
+            tx_base_qs = tx_base_qs.filter(project_id=proj_id)
+        elif not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+            tx_base_qs = tx_base_qs.filter(project_id__in=get_accessible_project_ids(request.user))
 
         orm_lookups = [
             'contract__contractor__name__icontains',
@@ -1515,7 +1260,7 @@ class ContractPaymentSearchFilter(SearchFilter):
         conditions = []
         for term in search_terms:
             queries = [Q(**{lookup: term}) for lookup in orm_lookups]
-            tx_ids = ProjectBankTransaction.objects.filter(
+            tx_ids = tx_base_qs.filter(
                 Q(bank_account__alias_name__icontains=term)
                 | Q(note__icontains=term)
                 | Q(content__icontains=term)
@@ -1526,13 +1271,17 @@ class ContractPaymentSearchFilter(SearchFilter):
         return queryset.filter(reduce(operator.and_, conditions)).distinct()
 
 
-class ContractPaymentViewSet(viewsets.ModelViewSet):
+class ContractPaymentViewSet(_PaymentModelViewSetHardeningMixin, viewsets.ModelViewSet):
     """
-    ContractPayment 기본 CRUD ViewSet (구버전 ProjectCashBook 호환)
+    ContractPayment 기본 CRUD ViewSet
 
     계약별 납부 내역 조회, 수정 (생성과 삭제는 ProjectAccountingEntry를 통해 자동 동기화됨)
     """
     http_method_names = ['get', 'put', 'patch', 'head', 'options']
+    read_perms = 'payment.read'
+    create_perms = 'payment.create'
+    update_perms = 'payment.update'
+    delete_perms = 'payment.delete'
     queryset = ContractPayment.objects.select_related(
         'accounting_entry',
         'accounting_entry__account',
@@ -1544,7 +1293,7 @@ class ContractPaymentViewSet(viewsets.ModelViewSet):
         'contract__key_unit__houseunit',
         'contract__key_unit__houseunit__building_unit',
         'installment_order',
-        'project'
+        'project__issue_project',
     ).all()
     serializer_class = ContractPaymentSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
@@ -1552,31 +1301,25 @@ class ContractPaymentViewSet(viewsets.ModelViewSet):
     filterset_class = ContractPaymentFilterSet
     pagination_class = PageNumberPaginationTen
     search_fields = [
-        'contract__contractor__name',  # 계약자명
-        'contract__serial_number',  # 일련번호
-        'contract__key_unit__houseunit__name',  # 호수
-        'contract__key_unit__houseunit__building_unit__name',  # 동
-        'accounting_entry__trader',  # 거래처(입금자명)
+        'contract__contractor__name',
+        'contract__serial_number',
+        'contract__key_unit__houseunit__name',
+        'contract__key_unit__houseunit__building_unit__name',
+        'accounting_entry__trader',
     ]
     ordering_fields = ['deal_date', 'created_at', 'installment_order']
-    ordering = ['-deal_date', '-created_at']  # 기본 정렬
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return qs
-        return qs.filter(project_id__in=get_accessible_project_ids(user))
-
-    @property
-    def required_permission(self):
-        return 'payment.read' if self.action in ('list', 'retrieve') else 'payment.create' if self.action == 'create' else 'payment.update' if self.action in (
-            'update', 'partial_update') else 'payment.delete' if self.action == 'destroy' else 'payment.read'
+    ordering = ['-deal_date', '-created_at']
 
     def get_serializer_class(self):
         if self.action == 'list':
             return ContractPaymentListSerializer
         return ContractPaymentSerializer
+
+    def retrieve(self, request, *args, **kwargs):
+        instance = self.get_object()
+        self._prefetch_related_transactions([instance], include_siblings=True)
+        serializer = self.get_serializer(instance)
+        return Response(serializer.data)
 
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())
@@ -1618,7 +1361,7 @@ class ContractPaymentViewSet(viewsets.ModelViewSet):
                 'account',
                 'contract',
                 'contract__order_group',
-                'contract__unit_type'
+                'contract__unit_type',
             ).order_by('pk')
 
             cps = ContractPayment.objects.select_related('installment_order').filter(
@@ -1626,13 +1369,16 @@ class ContractPaymentViewSet(viewsets.ModelViewSet):
             )
             cp_map = {cp.accounting_entry_id: cp for cp in cps}
 
-            from collections import defaultdict
             tx_to_entries = defaultdict(list)
             for entry in sibling_entries:
                 tx_to_entries[entry.transaction_id].append(entry)
 
             for item in items:
-                tx_id = getattr(item.accounting_entry, 'transaction_id', None) if getattr(item, 'accounting_entry_id', None) else None
+                tx_id = (
+                    getattr(item.accounting_entry, 'transaction_id', None)
+                    if getattr(item, 'accounting_entry_id', None)
+                    else None
+                )
                 s_entries = tx_to_entries.get(tx_id, [])
                 result = []
                 for entry in s_entries:
@@ -1646,12 +1392,20 @@ class ContractPaymentViewSet(viewsets.ModelViewSet):
                         'account': {
                             'pk': entry.account.pk if entry.account else None,
                             'name': entry.account.name if entry.account else None,
-                            'is_payment': is_payment_account
+                            'is_payment': is_payment_account,
                         },
                         'is_contract_payment': is_payment_account,
                         'contract_payment_pk': contract_payment.pk if (is_payment_account and contract_payment) else None,
-                        'installment_order': contract_payment.installment_order.pk if (is_payment_account and contract_payment and contract_payment.installment_order) else None,
-                        'installment_order_display': str(contract_payment.installment_order) if (is_payment_account and contract_payment and contract_payment.installment_order) else None,
+                        'installment_order': (
+                            contract_payment.installment_order.pk
+                            if (is_payment_account and contract_payment and contract_payment.installment_order)
+                            else None
+                        ),
+                        'installment_order_display': (
+                            str(contract_payment.installment_order)
+                            if (is_payment_account and contract_payment and contract_payment.installment_order)
+                            else None
+                        ),
                     }
                     result.append(entry_data)
                 item._cached_sibling_entries = result
@@ -1683,12 +1437,7 @@ class AllContractPaymentViewSet(ContractPaymentViewSet):
 # Aggregation ViewSets ----------------------------------------------------------------
 
 class ContractPaymentSummaryViewSet(viewsets.ViewSet):
-    """
-    PaymentSummary 컴포넌트용 unit_type별 요약 현황 ViewSet (Ledger 기반)
-
-    기존 PaymentSummaryViewSet과 동일한 응답 구조 유지
-    데이터 소스: ProjectCashBook → ContractPayment로 변경
-    """
+    """PaymentSummary 컴포넌트용 unit_type별 요약 현황 ViewSet (Ledger 기반)"""
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
 
     @property
@@ -1697,556 +1446,47 @@ class ContractPaymentSummaryViewSet(viewsets.ViewSet):
 
     @staticmethod
     def list(request):
-        project_id = request.query_params.get('project')
+        project_id, err_resp = _resolve_and_authorize_agg_project(request, 'payment.read')
+        if err_resp is not None:
+            return err_resp
         date = request.query_params.get('date')
 
-        if not project_id:
-            return Response({'error': 'project parameter is required'}, status=400)
-
         try:
-            # 코어 계산 로직 호출 (use_ledger_join=True)
-            payment_status_data = calculate_payment_status_by_unit_type_core(project_id, date, use_ledger_join=True)
-
-            # unit_type별로 그룹화해서 합계 계산
-            unit_type_aggregates = defaultdict(lambda: {
-                'unit_type_id': 0,
-                'unit_type_name': '',
-                'unit_type_color': '',
-                'total_budget': 0,
-                'total_contract_amount': 0,
-                'total_paid_amount': 0,
-                'unpaid_amount': 0,
-                'non_contract_amount': 0
-            })
-
-            for item in payment_status_data:
-                unit_type_name = item['unit_type_name']
-                unit_type_id = item['unit_type_id']
-                unit_type_color = item['unit_type_color']
-
-                agg = unit_type_aggregates[unit_type_name]
-                agg['unit_type_id'] = unit_type_id
-                agg['unit_type_name'] = unit_type_name
-                agg['unit_type_color'] = unit_type_color
-                agg['total_budget'] += item['total_budget']
-                agg['total_contract_amount'] += item['contract_amount']
-                agg['total_paid_amount'] += item['paid_amount']
-                agg['unpaid_amount'] += item['unpaid_amount']
-                agg['non_contract_amount'] += item['non_contract_amount']
-
-            # 결과 생성
-            results = []
-            for unit_type_name, agg in unit_type_aggregates.items():
-                # 미분양금액 = 총예산 - 계약금액
-                unsold_amount = max(0, agg['total_budget'] - agg['total_contract_amount'])
-
-                results.append({
-                    'unit_type_id': agg['unit_type_id'],
-                    'unit_type_name': agg['unit_type_name'],
-                    'unit_type_color': agg['unit_type_color'],
-                    'total_budget': agg['total_budget'],  # 총 매출예산(A)
-                    'total_contract_amount': agg['total_contract_amount'],  # 총 분양금액(B)
-                    'total_paid_amount': agg['total_paid_amount'],  # 총 수납금액(C)
-                    'unpaid_amount': agg['unpaid_amount'],  # 미수납금액(B-C)
-                    'unsold_amount': unsold_amount  # 미분양금액(A-B)
-                })
-
-            # unit_type_id로 정렬
-            results.sort(key=lambda x: x['unit_type_id'])
-
+            payment_status_data = calculate_payment_status_by_unit_type_core(
+                project_id, date, use_ledger_join=True
+            )
+            results = _build_payment_summary_components(payment_status_data)
             serializer = PaymentSummaryComponentSerializer(results, many=True)
             return Response(serializer.data)
-
         except Exception as e:
             logger.error(f"Error in ContractPaymentSummaryViewSet.list: {e}")
-            return Response({
-                'error': 'An internal server error has occurred.'
-            }, status=500)
+            return Response({'error': 'An internal server error has occurred.'}, status=500)
 
 
 class ContractPaymentStatusByUnitTypeViewSet(viewsets.ViewSet):
-    """
-    ContractPrice 모델 기반의 unit_type별 결제 현황 ViewSet (Ledger 기반)
-
-    기존 PaymentStatusByUnitTypeViewSet과 동일한 로직
-    실수납금액 계산: ProjectCashBook → ContractPayment로 변경
-    """
+    """ContractPrice 모델 기반의 unit_type별 결제 현황 ViewSet (Ledger 기반)"""
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
 
     @property
     def required_permission(self):
-        return 'payment.read'
+        return _STATUS_BY_UNIT_READ_PERMS
 
     @staticmethod
     def list(request):
-        project_id = request.query_params.get('project')
+        project_id, err_resp = _resolve_and_authorize_agg_project(request, _STATUS_BY_UNIT_READ_PERMS)
+        if err_resp is not None:
+            return err_resp
         date = request.query_params.get('date')
-
-        if not project_id:
-            return Response({'error': 'project parameter is required'}, status=400)
 
         try:
             results = calculate_payment_status_by_unit_type_core(project_id, date, use_ledger_join=True)
             serializer = PaymentStatusByUnitTypeSerializer(results, many=True)
             return Response(serializer.data)
-
         except Exception as e:
             logger.error(f"Error in ContractPaymentStatusByUnitTypeViewSet.list: {e}")
-            return Response({
-                'error': 'An internal server error has occurred.'
-            }, status=500)
+            return Response({'error': 'An internal server error has occurred.'}, status=500)
 
 
-
-class ContractPaymentOverallSummaryViewSet(viewsets.ViewSet):
-    """
-    InstallmentPaymentOrder별 총괄 집계 ViewSet (Ledger 기반)
-
-    기존 OverallSummaryViewSet과 동일한 로직
-    수납 데이터: ProjectCashBook → ContractPayment로 변경
-    """
-    permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
-
-    @property
-    def required_permission(self):
-        return 'payment.read'
-
-    def list(self, request):
-        project_id = request.query_params.get('project')
-        date = _normalize_date_str(request.query_params.get('date'), default_today=True)
-
-        if not project_id:
-            return Response({'error': 'project parameter is required'}, status=400)
-
-        # 프로젝트 및 납부 회차 데이터 조회
-        pay_orders = InstallmentPaymentOrder.objects.filter(project_id=project_id).order_by('pay_code', 'pay_time')
-
-        # 핵심 최적화: PostgreSQL JSON 집계를 사용한 효율적인 납부 금액 캐시
-        payment_amounts_cache = self._get_payment_amounts_cache(project_id, pay_orders)
-
-        # 미계약 세대 납부 금액 캐시
-        non_contract_amounts_cache = self._get_non_contract_amounts_cache(project_id, pay_orders)
-
-        # 수납 데이터를 배치로 조회하여 캐시 (Ledger 기반)
-        collection_cache = self._get_all_collection_data(project_id, date, pay_orders)
-
-        # 기간미도래 미수금 캐시
-        not_due_unpaid_cache = self._get_not_due_unpaid_cache(project_id, date, pay_orders, payment_amounts_cache,
-                                                              collection_cache)
-
-        result_pay_orders = []
-
-        for order in pay_orders:
-            # 캐시된 계약 금액 사용
-            contract_amount = payment_amounts_cache.get(order.pay_time, 0)
-
-            # 캐시된 미계약 금액 사용
-            non_contract_amount = non_contract_amounts_cache.get(order.pay_time, 0)
-
-            # 캐시된 수납 데이터 사용
-            collection_data = collection_cache.get(order.pk, {
-                'collected_amount': 0,
-                'discount_amount': 0,
-                'overdue_fee': 0,
-                'actual_collected': 0,
-                'collection_rate': 0
-            })
-
-            # collection_rate 계산
-            collection_rate = (
-                    collection_data['actual_collected'] / contract_amount * 100) if contract_amount > 0 else 0
-            collection_data['collection_rate'] = round(collection_rate, 2)
-
-            # 기간도래 관련 집계
-            due_period_data = self._get_due_period_data_optimized(order, contract_amount, collection_data, date)
-
-            # 기간미도래 미수금
-            not_due_unpaid = not_due_unpaid_cache.get(order.pk, 0)
-
-            # 총 미수금 = 해당 회차의 기간도래 미수금 + 해당 회차의 기간미도래 미수금
-            due_unpaid = due_period_data['unpaid_amount']
-            not_due_unpaid = not_due_unpaid_cache.get(order.pk, 0)
-
-            total_unpaid = due_unpaid + not_due_unpaid
-            total_unpaid_rate = (total_unpaid / contract_amount * 100) if contract_amount > 0 else 0
-
-            # 회차별 계약률 계산
-            order_total_amount = contract_amount + non_contract_amount
-            order_contract_rate = (contract_amount / order_total_amount * 100) if order_total_amount > 0 else 0
-
-            result_pay_orders.append({
-                'pk': order.pk,
-                'pay_name': order.pay_name,
-                'pay_due_date': order.pay_due_date,
-                'pay_sort': order.pay_sort,
-                'pay_code': order.pay_code,
-                'pay_time': order.pay_time,
-                'contract_amount': contract_amount,
-                'non_contract_amount': non_contract_amount,
-                'contract_rate': round(order_contract_rate, 2),
-                'collection': collection_data,
-                'due_period': due_period_data,
-                'not_due_unpaid': not_due_unpaid,
-                'total_unpaid': total_unpaid,
-                'total_unpaid_rate': round(total_unpaid_rate, 2)
-            })
-
-        # 전체 미수금 계산
-        total_overall_unpaid = sum(order['total_unpaid'] for order in result_pay_orders)
-
-        # 전체 계약금액 계산 (동일 pay_time 중복 합산 방지)
-        total_all_contract_amount = sum(payment_amounts_cache.values())
-
-        # 전체 미수율 계산
-        total_overall_unpaid_rate = (
-                total_overall_unpaid / total_all_contract_amount * 100) if total_all_contract_amount > 0 else 0
-
-        # 마지막 회차에 전체 미수금 정보 추가
-        if result_pay_orders:
-            last_order = result_pay_orders[-1]
-            last_order['total_overall_unpaid'] = total_overall_unpaid
-            last_order['total_overall_unpaid_rate'] = round(total_overall_unpaid_rate, 2)
-
-        # 집계 데이터 조회
-        aggregate_data = self._get_aggregate_data(project_id)
-
-        result = {
-            'pay_orders': result_pay_orders,
-            'aggregate': aggregate_data
-        }
-
-        serializer = OverallSummarySerializer(result)
-        return Response(serializer.data)
-
-    @staticmethod
-    def _get_payment_amounts_cache(project_id, pay_orders):
-        """PostgreSQL JSON 집계를 사용한 효율적인 납부 금액 캐시 생성 (pay_time 기반, 캐시 무효 계약 폴백 포함)"""
-        pay_times = {str(order.pay_time) for order in pay_orders}
-        payment_amounts_cache = {order.pay_time: 0 for order in pay_orders}
-
-        if not pay_times:
-            return payment_amounts_cache
-
-        try:
-            with connection.cursor() as cursor:
-                query = """
-                        SELECT key, COALESCE(SUM(CAST(value AS BIGINT)), 0) as total_amount
-                        FROM contract_contractprice, jsonb_each_text(payment_amounts)
-                        WHERE contract_id IN (SELECT id
-                                              FROM contract_contract
-                                              WHERE project_id = %s
-                                                AND is_active = %s)
-                          AND is_cache_valid = %s
-                          AND key = ANY(%s)
-                        GROUP BY key
-                        """
-                cursor.execute(query, [project_id, True, True, list(pay_times)])
-                for key, total_amount in cursor.fetchall():
-                    payment_amounts_cache[int(key)] = total_amount or 0
-
-            # 캐시 무효화 또는 ContractPrice 미생성 활성 계약에 대해 동적 계산 폴백 합산
-            invalid_contracts = Contract.objects.filter(
-                project_id=project_id,
-                is_active=True
-            ).filter(
-                Q(contractprice__isnull=True) | Q(contractprice__is_cache_valid=False)
-            ).select_related('contractprice', 'order_group', 'unit_type', 'key_unit__houseunit__floor_type')
-
-            for contract in invalid_contracts:
-                try:
-                    for plan_item in get_contract_payment_plan(contract):
-                        pt = plan_item['installment_order'].pay_time
-                        if pt in payment_amounts_cache:
-                            payment_amounts_cache[pt] += plan_item['amount']
-                except Exception:
-                    continue
-
-        except Exception as e:
-            logger.error(f"Error in ContractPaymentOverallSummaryViewSet._get_payment_amounts_cache: {e}")
-            for order in pay_orders:
-                payment_amounts_cache[order.pay_time] = OverallSummaryViewSet._get_contract_amount(order, project_id)
-
-        return payment_amounts_cache
-
-    @staticmethod
-    def _get_non_contract_amounts_cache(project_id, pay_orders):
-        """미계약 세대 납부 금액 캐시 생성 (pay_time 기반) - 근린생활시설 fallback 포함"""
-        pay_times = {str(order.pay_time) for order in pay_orders}
-        non_contract_amounts_cache = {order.pay_time: 0 for order in pay_orders}
-
-        if not pay_times:
-            return non_contract_amounts_cache
-
-        try:
-            with connection.cursor() as cursor:
-                query = """
-                        SELECT key, COALESCE(SUM(CAST(value AS BIGINT)), 0) as total
-                        FROM contract_contractprice cp, jsonb_each_text(payment_amounts)
-                        WHERE cp.contract_id IS NULL
-                          AND cp.house_unit_id IN (SELECT hu.id
-                                                   FROM items_houseunit hu
-                                                            JOIN items_unittype ut ON hu.unit_type_id = ut.id
-                                                   WHERE ut.project_id = %s)
-                          AND cp.is_cache_valid = %s
-                          AND key = ANY(%s)
-                        GROUP BY key
-                        """
-                cursor.execute(query, [project_id, True, list(pay_times)])
-                db_totals = {int(key): (total or 0) for key, total in cursor.fetchall()}
-
-            for pay_time_str in sorted(pay_times):
-                pt = int(pay_time_str)
-                total_amount = db_totals.get(pt, 0)
-                commercial_fallback = ContractPaymentOverallSummaryViewSet._get_commercial_fallback_for_overall(
-                    project_id, pt
-                )
-                non_contract_amounts_cache[pt] = total_amount + commercial_fallback
-
-        except Exception as e:
-            logger.error(f"Error in ContractPaymentOverallSummaryViewSet._get_non_contract_amounts_cache: {e}")
-            for order in pay_orders:
-                non_contract_amounts_cache[order.pay_time] = 0
-
-        return non_contract_amounts_cache
-
-    @staticmethod
-    def _get_commercial_fallback_for_overall(project_id, pay_time):
-        """
-        총괄 집계용 근린생활시설 fallback 로직 - 회차별 계산
-        근린생활시설이 있지만 ContractPrice 데이터가 없을 때 fallback 적용
-        납부회차가 없으면 기본 납부회차(잔금 100%) 적용
-        """
-        try:
-            # 프로젝트의 기본 order_group 가져오기
-            project = Project.objects.get(pk=project_id)
-            default_og = OrderGroup.get_default_for_project(project)
-
-            if not default_og:
-                return 0
-
-            # 근린생활시설 타입 찾기 (sort='5')
-            commercial_unit_types = UnitType.objects.filter(
-                project_id=project_id,
-                sort='5'
-            )
-
-            total_fallback_amount = 0
-
-            for unit_type in commercial_unit_types:
-                # 해당 타입의 HouseUnit이 있는지 확인
-                has_house_units = HouseUnit.objects.filter(unit_type_id=unit_type.pk).exists()
-
-                # 해당 타입의 SalesPriceByGT가 있는지 확인
-                has_sales_price = SalesPriceByGT.objects.filter(
-                    project_id=project_id,
-                    order_group_id=default_og.pk,
-                    unit_type_id=unit_type.pk
-                ).exists()
-
-                # HouseUnit은 있지만 SalesPriceByGT가 없을 때만 fallback 적용
-                if has_house_units and not has_sales_price:
-                    # 예산 데이터에서 기본 금액 가져오기
-                    base_amount = get_commercial_fallback_amount(
-                        project_id, default_og.pk, unit_type.pk
-                    )
-
-                    if base_amount > 0:
-                        # 프로젝트의 근린생활시설용 InstallmentPaymentOrder가 있는지 확인
-                        installment_orders = InstallmentPaymentOrder.objects.filter(
-                            project_id=project_id,
-                            type_sort='5'  # 근린생활시설
-                        )
-
-                        if not installment_orders.exists():
-                            # InstallmentPaymentOrder가 없으면 기본 납부회차 적용: 잔금 100%
-                            # 잔금인지 확인 (pay_sort='3')
-                            pay_order = InstallmentPaymentOrder.objects.filter(
-                                project_id=project_id,
-                                pay_time=pay_time
-                            ).first()
-                            if pay_order and pay_order.pay_sort == '3':  # 잔금
-                                installment_amount = base_amount
-                                total_fallback_amount += installment_amount
-                        else:
-                            # InstallmentPaymentOrder가 있으면 해당 회차에 따라 계산
-                            pay_order = InstallmentPaymentOrder.objects.filter(
-                                project_id=project_id,
-                                pay_time=pay_time,
-                                type_sort='5'  # 근린생활시설용만
-                            ).first()
-                            if pay_order:
-                                if pay_order.pay_amt:
-                                    # pay_amt가 설정된 경우 그 값 사용
-                                    installment_amount = pay_order.pay_amt
-                                    total_fallback_amount += installment_amount
-                                elif pay_order.pay_ratio:
-                                    # pay_ratio가 설정된 경우 base_amount에 비율 적용
-                                    installment_amount = int(base_amount * (pay_order.pay_ratio / 100))
-                                    total_fallback_amount += installment_amount
-                                elif pay_order.pay_name == '잔금':
-                                    # 잔금의 경우 남은 비율을 자동 계산
-                                    other_orders = InstallmentPaymentOrder.objects.filter(
-                                        project_id=project_id,
-                                        type_sort='5'
-                                    ).exclude(pay_time=pay_time)
-                                    used_ratio = sum(order.pay_ratio or 0 for order in other_orders)
-                                    remaining_ratio = 100 - used_ratio
-
-                                    if remaining_ratio > 0:
-                                        installment_amount = int(base_amount * (remaining_ratio / 100))
-                                        total_fallback_amount += installment_amount
-
-            return total_fallback_amount
-
-        except Exception as e:
-            logger.error(f"Error in ContractPaymentOverallSummaryViewSet._get_commercial_fallback_for_overall: {e}")
-            return 0
-
-    @staticmethod
-    def _get_all_collection_data(project_id, date, pay_orders):
-        """
-        회차별 수납 데이터를 배치로 조회하여 캐시 (Ledger 기반)
-
-        변경점: ProjectCashBook → ContractPayment + ProjectAccountingEntry
-        is_payment_mismatch=False: 유효한 계약자 납부 (환불/해지 제외)
-        """
-        collection_cache = {}
-
-        try:
-            # ORM을 사용한 안전하고 간단한 집계
-            order_ids = [order.pk for order in pay_orders]
-
-            payments_data = ContractPayment.objects.valid_payments().filter(
-                project_id=project_id,
-                installment_order__in=order_ids,
-                contract__isnull=False,
-                contract__is_active=True,
-                deal_date__lte=date
-            ).values('installment_order').annotate(
-                total_collected=Sum('accounting_entry__amount')
-            )
-
-            # 결과를 딕셔너리로 변환
-            payments_dict = {
-                item['installment_order']: item['total_collected'] or 0
-                for item in payments_data
-            }
-
-            # 각 회차별로 캐시 생성
-            for order in pay_orders:
-                collected_amount = payments_dict.get(order.pk, 0)
-
-                # TODO: 실제 할인료, 연체료 계산 로직 구현 필요
-                discount_amount = 0
-                overdue_fee = 0
-                actual_collected = collected_amount + overdue_fee - discount_amount
-
-                collection_cache[order.pk] = {
-                    'collected_amount': collected_amount,
-                    'discount_amount': discount_amount,
-                    'overdue_fee': overdue_fee,
-                    'actual_collected': actual_collected,
-                    'collection_rate': 0  # 나중에 계산
-                }
-
-        except Exception as e:
-            logger.error(f"Error in ContractPaymentOverallSummaryViewSet._get_all_collection_data: {e}")
-            # 오류 시 모든 회차를 0으로 초기화
-            for order in pay_orders:
-                collection_cache[order.pk] = {
-                    'collected_amount': 0,
-                    'discount_amount': 0,
-                    'overdue_fee': 0,
-                    'actual_collected': 0,
-                    'collection_rate': 0
-                }
-
-        return collection_cache
-
-    @staticmethod
-    def _get_due_period_data_optimized(order, contract_amount, collection_data, date):
-        """기간도래 관련 집계 (helper 로직 적용)"""
-        is_due = is_due_period(order, date)
-
-        if not is_due:
-            # 기간미도래
-            return {
-                'contract_amount': 0,
-                'unpaid_amount': 0,
-                'unpaid_rate': 0,
-                'overdue_fee': 0,
-                'subtotal': 0
-            }
-        else:
-            # 기간도래
-            actual_collected = collection_data['actual_collected']
-            # 기간도래 미수금 = 계약금액 - 수납액 (음수 포함 - 초과납부 반영)
-            unpaid_amount = contract_amount - actual_collected
-            unpaid_rate = (unpaid_amount / contract_amount * 100) if contract_amount > 0 else 0
-
-            # TODO: 기간도래분 연체료 계산 로직 구현 필요
-            overdue_fee = collection_data.get('overdue_fee', 0)
-            subtotal = unpaid_amount + overdue_fee
-
-            return {
-                'contract_amount': contract_amount,
-                'unpaid_amount': unpaid_amount,
-                'unpaid_rate': round(unpaid_rate, 2),
-                'overdue_fee': overdue_fee,
-                'subtotal': subtotal
-            }
-
-    @staticmethod
-    def _get_not_due_unpaid_cache(project_id, date, pay_orders, payment_amounts_cache, collection_cache):
-        """기간미도래 미수금 캐시 생성 (helper 로직 적용)"""
-        not_due_unpaid_cache = {}
-
-        for order in pay_orders:
-            is_due = is_due_period(order, date)
-
-            if not is_due:
-                # 기간미도래 회차
-                contract_amount = payment_amounts_cache.get(order.pay_time, 0)
-                actual_collected = collection_cache.get(order.pk, {}).get('actual_collected', 0)
-                # 미수금 = 계약금액 - 수납액 (음수 포함 - 초과납부 반영)
-                not_due_unpaid = contract_amount - actual_collected
-                not_due_unpaid_cache[order.pk] = not_due_unpaid
-            else:
-                # 기간도래 회차
-                not_due_unpaid_cache[order.pk] = 0
-
-        return not_due_unpaid_cache
-
-    @staticmethod
-    def _get_aggregate_data(project_id):
-        """집계 데이터 조회 (Ledger 기반)"""
-        # 계약 세대수
-        conts_num = Contract.objects.filter(
-            project_id=project_id,
-            is_active=True,
-            contractor__status='2'
-        ).count()
-
-        # 전체 세대수 (KeyUnit 기준)
-        total_units = KeyUnit.objects.filter(project_id=project_id,
-                                             unit_type__main_or_sub='1').count()
-
-        # 미계약 세대수
-        non_conts_num = total_units - conts_num
-
-        # 계약률 계산 (금액 기준): 계약금액 / 총매출액
-        try:
-            payment_status_data = calculate_payment_status_by_unit_type_core(project_id, use_ledger_join=True)
-            total_contract_amount = sum(item['contract_amount'] for item in payment_status_data)
-            total_sales_amount = sum(item['total_sales_amount'] for item in payment_status_data)
-            contract_rate = (total_contract_amount / total_sales_amount * 100) if total_sales_amount > 0 else 0
-        except Exception as e:
-            logger.error(f"Error in ContractPaymentOverallSummaryViewSet._get_aggregate_data: {e}")
-            contract_rate = 0
-
-        return {
-            'conts_num': conts_num,
-            'non_conts_num': non_conts_num,
-            'total_units': total_units,
-            'contract_rate': round(contract_rate, 2)
-        }
+class ContractPaymentOverallSummaryViewSet(_BaseOverallSummaryViewSet):
+    """InstallmentPaymentOrder별 총괄 집계 ViewSet (Ledger 기반)"""
+    pass

@@ -14,6 +14,9 @@ defineProps<{
 
 const { canGlobal, PERM } = usePerms()
 const canContractRead = computed(() => canGlobal(PERM.CONTRACT_READ))
+const canPaymentStatusRead = computed(
+  () => canGlobal(PERM.CONTRACT_READ) || canGlobal(PERM.PAYMENT_READ),
+)
 
 const projectStore = useProject()
 const selectedProject = ref<number | null>(null)
@@ -72,15 +75,24 @@ const fetchContractStatusData = async (projectId: number) => {
     contsNum.value = aggregateRes.data.conts_num || 0
     nonContsNum.value = aggregateRes.data.non_conts_num || 0
 
-    // 2. 타입별 현황 데이터
-    const statusRes = await api.get(`/payment-status-by-unit-type/?project=${projectId}`)
-    if (Array.isArray(statusRes.data)) {
-      unitTypeStatusList.value = statusRes.data.map((item: Partial<UnitTypeStatus>) => ({
-        order_group_name: item.order_group_name || '',
-        unit_type_name: item.unit_type_name || '',
-        contract_units: item.contract_units || 0,
-        non_contract_units: item.non_contract_units || 0,
-      }))
+    // 2. 타입별 현황 데이터 (개별 try/catch로 전체 현황 표시 보장)
+    if (canPaymentStatusRead.value) {
+      try {
+        const statusRes = await api.get(`/payment-status-by-unit-type/?project=${projectId}`)
+        if (Array.isArray(statusRes.data)) {
+          unitTypeStatusList.value = statusRes.data.map((item: Partial<UnitTypeStatus>) => ({
+            order_group_name: item.order_group_name || '',
+            unit_type_name: item.unit_type_name || '',
+            contract_units: item.contract_units || 0,
+            non_contract_units: item.non_contract_units || 0,
+          }))
+        } else {
+          unitTypeStatusList.value = []
+        }
+      } catch (statusError) {
+        console.error('Failed to fetch unit type payment status:', statusError)
+        unitTypeStatusList.value = []
+      }
     } else {
       unitTypeStatusList.value = []
     }

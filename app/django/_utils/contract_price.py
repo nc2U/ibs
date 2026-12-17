@@ -3,6 +3,7 @@ from datetime import timedelta
 from decimal import Decimal
 
 from django.core.cache import cache
+from django.core.exceptions import ObjectDoesNotExist
 from django.db.models import Sum
 
 from payment.models import SalesPriceByGT, DownPayment, InstallmentPaymentOrder, PaymentPerInstallment
@@ -15,11 +16,14 @@ def get_payment_summary_cache_version(project_id: int) -> int:
     if not project_id:
         return 1
     key = f'payment_summary_ver_{project_id}'
-    ver = cache.get(key)
-    if ver is None:
-        cache.set(key, 1, timeout=None)
+    try:
+        if cache.add(key, 1, timeout=None):
+            return 1
+        ver = cache.get(key)
+        return int(ver) if ver is not None else 1
+    except Exception:
+        logger.warning('결제 요약 캐시 버전 조회 실패 (project_pk=%s)', project_id, exc_info=True)
         return 1
-    return int(ver)
 
 
 def bump_payment_summary_cache_version(project_id: int | None) -> None:
@@ -29,7 +33,12 @@ def bump_payment_summary_cache_version(project_id: int | None) -> None:
     try:
         cache.incr(key)
     except ValueError:
-        cache.set(key, 2, timeout=None)
+        try:
+            cache.set(key, 2, timeout=None)
+        except Exception:
+            logger.warning('결제 요약 캐시 버전 초기화 실패 (project_pk=%s)', project_id, exc_info=True)
+    except Exception:
+        logger.warning('결제 요약 캐시 버전 증가 실패 (project_pk=%s)', project_id, exc_info=True)
 
 
 def get_due_date_per_order(contract, order, payment_orders=None):
@@ -114,17 +123,24 @@ def get_due_date_per_order(contract, order, payment_orders=None):
 
             if si_date:
                 # 상대 날짜 계산 시에도 전체 일정을 참조해야 정확한 누적 합산 가능
+                def _sum_pre_days(items):
+                    by_code = {}
+                    for inst in items:
+                        c = inst.pay_code or 0
+                        if c < (pay_code or 0):
+                            by_code[c] = max(by_code.get(c, 0), inst.days_since_prev or 0)
+                    return sum(by_code.values())
+
                 if ctx is not None:
                     type_insts = ctx['insts_by_type'].get(contract.unit_type.sort, [])
-                    pre_si = sum((i.days_since_prev or 0) for i in type_insts if (i.pay_code or 0) < (pay_code or 0))
+                    pre_si = _sum_pre_days(type_insts)
                 elif isinstance(payment_orders, list):
-                    pre_si = sum((i.days_since_prev or 0) for i in payment_orders if (i.pay_code or 0) < (pay_code or 0))
+                    pre_si = _sum_pre_days(payment_orders)
                 else:
                     if payment_orders is None:
                         payment_orders = InstallmentPaymentOrder.objects.filter(
                             project=contract.project, type_sort=contract.unit_type.sort)
-                    pre_si = payment_orders.filter(pay_code__lt=pay_code).aggregate(
-                        total=Sum('days_since_prev'))['total'] or 0
+                    pre_si = _sum_pre_days(list(payment_orders.filter(pay_code__lt=pay_code)))
                 due_date = cont_date + timedelta(days=pre_si + (si_date or 0))
 
             fixed_date = ed_date or pd_date
@@ -177,27 +193,30 @@ def get_sales_price_by_gt(contract, houseunit=None):
     try:
         return SalesPriceByGT.objects.get(project=contract.project, order_group=contract.order_group,
                                           unit_type=contract.unit_type, unit_floor_type=houseunit.floor_type)
-    except SalesPriceByGT.DoesNotExist:
-        return None
-    except Exception as e:
-        logger.debug("get_sales_price_by_gt 조회 실패: %s", e)
+    except (SalesPriceByGT.DoesNotExist, AttributeError):
         return None
 
 
 def get_contract_price(contract, houseunit=None, is_set=False):
-    if not contract: return 0, 0, 0, 0
+    if not contract:
+        return 0, 0, 0, 0
     if not is_set:
         try:
             cp = contract.contractprice
             if cp and cp.price is not None:
                 return (cp.price or 0, cp.price_build or 0, cp.price_land or 0, cp.price_tax or 0)
-        except AttributeError:
+        except (ObjectDoesNotExist, AttributeError):
             pass
     try:
         sales_price = get_sales_price_by_gt(contract, houseunit)
-        if sales_price: return (sales_price.price or 0, sales_price.price_build or 0,
-                                sales_price.price_land or 0, sales_price.price_tax or 0)
-    except Exception as e:
+        if sales_price:
+            return (
+                sales_price.price or 0,
+                sales_price.price_build or 0,
+                sales_price.price_land or 0,
+                sales_price.price_tax or 0,
+            )
+    except (ObjectDoesNotExist, AttributeError) as e:
         logger.debug("get_sales_price_by_gt 실패 폴백: %s", e)
     ctx = getattr(contract, '_project_pricing_ctx', None)
     if ctx is not None:
@@ -210,13 +229,13 @@ def get_contract_price(contract, houseunit=None, is_set=False):
         try:
             budget = ProjectIncBudget.objects.get(project=contract.project, order_group=contract.order_group,
                                                   unit_type=contract.unit_type)
-            if budget and budget.average_price: return budget.average_price, 0, 0, 0
-        except ProjectIncBudget.DoesNotExist:
-            pass
-        except Exception as e:
+            if budget and budget.average_price:
+                return budget.average_price, 0, 0, 0
+        except (ProjectIncBudget.DoesNotExist, AttributeError) as e:
             logger.debug("ProjectIncBudget 조회 실패 폴백: %s", e)
     try:
-        if contract.unit_type and contract.unit_type.average_price: return contract.unit_type.average_price, 0, 0, 0
+        if contract.unit_type and contract.unit_type.average_price:
+            return contract.unit_type.average_price, 0, 0, 0
     except AttributeError:
         pass
     fallback_price = getattr(contract, '_fallback_price', 0) or 0
@@ -225,50 +244,64 @@ def get_contract_price(contract, houseunit=None, is_set=False):
     return 0, 0, 0, 0
 
 
-
 def get_fixed_payment_amount(installment_order):
-    return installment_order.pay_amt if installment_order and installment_order.pay_amt else None
+    if installment_order and installment_order.pay_amt is not None:
+        return installment_order.pay_amt
+    return None
+
+
+def _get_manual_installment_amount(contract, installment_order):
+    """계약의 기준 공급가격(SalesPriceByGT)에 등록된 특별 약정금액(PaymentPerInstallment)을 반환합니다."""
+    sales_price = get_sales_price_by_gt(contract)
+    if not sales_price:
+        return None
+    ctx = getattr(contract, '_project_pricing_ctx', None)
+    if ctx is not None:
+        return ctx['ppi_map'].get(sales_price.pk, {}).get(installment_order.pk)
+    try:
+        return PaymentPerInstallment.objects.get(
+            sales_price=sales_price,
+            pay_order=installment_order,
+        ).amount
+    except PaymentPerInstallment.DoesNotExist:
+        return None
 
 
 def get_down_payment(contract, installment_order):
-    if not contract or not installment_order or installment_order.pay_sort != '1': return None
-    fixed = get_fixed_payment_amount(installment_order)
-    if fixed is not None: return fixed
+    if not contract or not installment_order or installment_order.pay_sort != '1':
+        return None
+    calc_method = getattr(installment_order, 'calculation_method', 'auto') or 'auto'
     ctx = getattr(contract, '_project_pricing_ctx', None)
-    try:
-        sales_price = get_sales_price_by_gt(contract)
-        if sales_price:
-            if ctx is not None:
-                amt = ctx['ppi_map'].get(sales_price.pk, {}).get(installment_order.pk)
-                if amt is not None:
-                    return amt
-            else:
-                return PaymentPerInstallment.objects.get(sales_price=sales_price,
-                                                         pay_order=installment_order).amount
-    except Exception:
-        pass
-    if getattr(installment_order, 'calculation_method', 'auto') != 'ratio':
+
+    if calc_method == 'auto':
+        fixed = get_fixed_payment_amount(installment_order)
+        if fixed is not None:
+            return fixed
+        manual_amt = _get_manual_installment_amount(contract, installment_order)
+        if manual_amt is not None:
+            return manual_amt
+
+    if calc_method in ('auto', 'downpayment'):
         if ctx is not None:
             og_id = getattr(contract, 'order_group_id', None) or getattr(contract.order_group, 'pk', None)
             ut_id = getattr(contract, 'unit_type_id', None) or getattr(contract.unit_type, 'pk', None)
             down = ctx['dp_map'].get((og_id, ut_id))
-            if down and down.payment_amount:
+            if down and down.payment_amount is not None:
                 return down.payment_amount
         else:
             try:
                 down = DownPayment.objects.get(project=contract.project, order_group=contract.order_group,
                                                unit_type=contract.unit_type)
-                if down.payment_amount: return down.payment_amount
-            except Exception:
+                if down.payment_amount is not None:
+                    return down.payment_amount
+            except (DownPayment.DoesNotExist, AttributeError):
                 pass
-    try:
-        price = get_contract_price(contract)[0]
-        if not price: return None
-        ratio = installment_order.pay_ratio if installment_order.pay_ratio is not None else Decimal('10.0')
-        return int(price * (ratio / 100))
-    except Exception:
-        pass
-    return None
+
+    price = get_contract_price(contract)[0]
+    if not price:
+        return None
+    ratio = installment_order.pay_ratio if installment_order.pay_ratio is not None else Decimal('10.0')
+    return int(price * (ratio / 100))
 
 
 def _filter_active_installments_for_contract(contract, ctx):
@@ -281,79 +314,84 @@ def _filter_active_installments_for_contract(contract, ctx):
 
 
 def get_total_paid_down_payments(contract):
-    if not contract: return 0
-    ctx = getattr(contract, '_project_pricing_ctx', None)
-    try:
-        if ctx is not None:
-            orders = [o for o in _filter_active_installments_for_contract(contract, ctx) if o.pay_sort == '1']
-        else:
-            orders = InstallmentPaymentOrder.objects.filter(project=contract.project, type_sort=contract.unit_type.sort,
-                                                            pay_sort='1').exclude(
-                excluded_order_groups=contract.order_group)
-        return sum(filter(None, [get_down_payment(contract, o) for o in orders]))
-    except Exception:
+    if not contract or not getattr(contract, 'unit_type', None):
         return 0
+    ctx = getattr(contract, '_project_pricing_ctx', None)
+    if ctx is not None:
+        orders = [o for o in _filter_active_installments_for_contract(contract, ctx) if o.pay_sort == '1']
+    else:
+        orders = InstallmentPaymentOrder.objects.filter(
+            project=contract.project,
+            type_sort=contract.unit_type.sort,
+            pay_sort='1',
+        ).exclude(excluded_order_groups=contract.order_group)
+    amounts = [get_down_payment(contract, o) for o in orders]
+    return sum(a for a in amounts if a is not None)
 
 
 def get_down_payment_settlement(contract, installment_order):
-    if not contract or not installment_order or not installment_order.pay_ratio: return 0
+    if not contract or not installment_order or installment_order.pay_ratio is None:
+        return 0
     price = get_contract_price(contract)[0]
-    if not price: return 0
+    if not price:
+        return 0
     calculated = int(price * (installment_order.pay_ratio / 100)) - get_total_paid_down_payments(contract)
     return max(0, calculated)
 
 
 def calculate_remain_payment(contract, remain_installment_order):
-    if not contract or not remain_installment_order: return 0
-    price = get_contract_price(contract)[0]
-    if not price: return 0
-    ctx = getattr(contract, '_project_pricing_ctx', None)
-    try:
-        if ctx is not None:
-            others = [
-                o for o in _filter_active_installments_for_contract(contract, ctx)
-                if o.pay_sort != '3' and o.id != remain_installment_order.id
-            ]
-        else:
-            others = InstallmentPaymentOrder.objects.filter(
-                project=contract.project,
-                type_sort=contract.unit_type.sort).exclude(pay_sort='3').exclude(
-                id=remain_installment_order.id).exclude(excluded_order_groups=contract.order_group)
-        total_other_payments = 0
-        for installment in others:
-            total_other_payments += get_payment_amount(contract, installment)
-        return max(0, price - total_other_payments)
-    except Exception:
+    if not contract or not remain_installment_order or not getattr(contract, 'unit_type', None):
         return 0
+    price = get_contract_price(contract)[0]
+    if not price:
+        return 0
+    ctx = getattr(contract, '_project_pricing_ctx', None)
+    if ctx is not None:
+        others = [
+            o for o in _filter_active_installments_for_contract(contract, ctx)
+            if o.pay_sort != '3' and not o.is_except_price and o.id != remain_installment_order.id
+        ]
+    else:
+        others = InstallmentPaymentOrder.objects.filter(
+            project=contract.project,
+            type_sort=contract.unit_type.sort,
+        ).exclude(pay_sort='3').exclude(is_except_price=True).exclude(
+            id=remain_installment_order.id
+        ).exclude(excluded_order_groups=contract.order_group)
+    total_other_payments = 0
+    for installment in others:
+        total_other_payments += get_payment_amount(contract, installment)
+    return max(0, price - total_other_payments)
 
 
 def get_payment_amount(contract, installment_order):
-    if not contract or not installment_order: return 0
+    if not contract or not installment_order:
+        return 0
     sort = installment_order.pay_sort
-    if sort == '1': return get_down_payment(contract, installment_order) or 0
-    if sort == '4': return get_down_payment_settlement(contract, installment_order)
+    if sort == '1':
+        amt = get_down_payment(contract, installment_order)
+        return amt if amt is not None else 0
+    if sort == '4':
+        manual_amt = _get_manual_installment_amount(contract, installment_order)
+        if manual_amt is not None:
+            return manual_amt
+        return get_down_payment_settlement(contract, installment_order)
     fixed = get_fixed_payment_amount(installment_order)
-    if fixed is not None: return fixed
+    if fixed is not None:
+        return fixed
+    manual_amt = _get_manual_installment_amount(contract, installment_order)
+    if manual_amt is not None:
+        return manual_amt
     price = get_contract_price(contract)[0]
-    if not price: return 0
+    if not price:
+        return 0
     if sort == '2':
         ratio = installment_order.pay_ratio if installment_order.pay_ratio is not None else Decimal('10.0')
         return int(price * (ratio / 100))
-    if sort == '3': return calculate_remain_payment(contract, installment_order)
-    if sort not in ['1', '2', '3', '4']:
-        if installment_order.pay_ratio: return int(price * (installment_order.pay_ratio / 100))
-        ctx = getattr(contract, '_project_pricing_ctx', None)
-        try:
-            sp = get_sales_price_by_gt(contract)
-            if sp:
-                if ctx is not None:
-                    amt = ctx['ppi_map'].get(sp.pk, {}).get(installment_order.pk)
-                    if amt is not None:
-                        return amt
-                else:
-                    return PaymentPerInstallment.objects.get(sales_price=sp, pay_order=installment_order).amount
-        except Exception:
-            pass
+    if sort == '3':
+        return calculate_remain_payment(contract, installment_order)
+    if installment_order.pay_ratio is not None:
+        return int(price * (installment_order.pay_ratio / 100))
     return 0
 
 
@@ -407,29 +445,44 @@ def get_contract_payment_plan(contract, raise_on_error: bool = False):
         sp = get_sales_price_by_gt(contract)
         if ctx is not None:
             manuals = ctx['ppi_map'].get(sp.pk, {}) if sp else {}
+            all_type_insts = ctx['insts_by_type'].get(contract.unit_type.sort, [])
             installments = _filter_active_installments_for_contract(contract, ctx)
         else:
             manuals = {p.pay_order_id: p.amount for p in
                        PaymentPerInstallment.objects.filter(sales_price=sp).select_related('pay_order')} if sp else {}
-            installments = list(
+            all_type_insts = list(
                 InstallmentPaymentOrder.objects.filter(
                     project=contract.project,
                     type_sort=contract.unit_type.sort,
-                ).exclude(excluded_order_groups=contract.order_group).order_by('pay_code', 'pay_time')
+                ).prefetch_related('excluded_order_groups').order_by('pay_code', 'pay_time')
             )
+            og_id = getattr(contract, 'order_group_id', None) or getattr(getattr(contract, 'order_group', None), 'pk', None)
+            installments = [
+                inst for inst in all_type_insts
+                if og_id not in {og.pk for og in inst.excluded_order_groups.all()}
+            ]
         plan = []
         for inst in installments:
-            due = get_due_date_per_order(contract, inst, installments)
-            amt = manuals.get(inst.id) if inst.id in manuals else get_payment_amount(contract, inst)
-            plan.append({'installment_order': inst, 'amount': amt, 'due_date': due,
-                         'source': 'payment_per_installment' if inst.id in manuals else 'calculated'})
+            due = get_due_date_per_order(contract, inst, all_type_insts)
+            calc_method = getattr(inst, 'calculation_method', 'auto') or 'auto'
+            if inst.pay_sort == '1' and calc_method != 'auto':
+                amt = get_payment_amount(contract, inst)
+                src = 'calculated'
+            else:
+                manual_amt = manuals.get(inst.id)
+                if manual_amt is not None:
+                    amt = manual_amt
+                    src = 'payment_per_installment'
+                else:
+                    amt = get_payment_amount(contract, inst)
+                    src = 'calculated'
+            plan.append({'installment_order': inst, 'amount': amt, 'due_date': due, 'source': src})
         contract.set_cached_payment_plan(plan)
         return plan
     except Exception:
         if raise_on_error:
             raise
         logger.exception('get_contract_payment_plan 계산 실패 (contract_pk=%s)', getattr(contract, 'pk', None))
-        contract.set_cached_payment_plan([])
         return []
 
 

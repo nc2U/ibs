@@ -1,12 +1,37 @@
 import logging
+from decimal import Decimal, InvalidOperation
 
 from django.apps import apps
-from django.core.exceptions import ValidationError
+from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import F, Q
 
-from items.models import UnitType, UNIT_SORT_CHOICES
+from items.models import UNIT_SORT_CHOICES
 
 logger = logging.getLogger(__name__)
+
+
+def _to_decimal(value, field_name: str, label: str) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError({field_name: f'{label}은(는) 올바른 숫자여야 합니다.'})
+
+
+def _validate_project_immutable(instance):
+    """기존 레코드의 project 변경을 방지합니다."""
+    if instance.pk is not None and instance.project_id is not None:
+        orig_project_id = (
+            type(instance).objects.using('default')
+            .filter(pk=instance.pk)
+            .values_list('project_id', flat=True)
+            .first()
+        )
+        if orig_project_id is not None and orig_project_id != instance.project_id:
+            raise ValidationError({'project': '기존 데이터의 프로젝트는 변경할 수 없습니다.'})
 
 
 class InstallmentPaymentOrder(models.Model):  # 분할 납부 차수 등록
@@ -22,20 +47,27 @@ class InstallmentPaymentOrder(models.Model):  # 분할 납부 차수 등록
                                                 하나의 납입회차 코드(ex: 1)에 2개의 납부순서(ex: 1, 2)를 등록한다.''')
     pay_name = models.CharField('납부회차 명', max_length=20, db_index=True)
     alias_name = models.CharField('회차 별칭', max_length=20, blank=True, db_index=True)
-    pay_amt = models.PositiveIntegerField('납부 약정금액', null=True, blank=True,
-                                          help_text='약정금이 차수, 타입/층수에 관계 없이 정액인 경우 설정 (예: 세대별 업무대행비)')
+    pay_amt = models.PositiveBigIntegerField('납부 약정금액', null=True, blank=True,
+                                             help_text='약정금이 차수, 타입/층수에 관계 없이 정액인 경우 설정 (예: 세대별 업무대행비)')
     pay_ratio = models.DecimalField('회당 납부비율(%)', max_digits=5, decimal_places=2, null=True, blank=True,
+                                    validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
                                     help_text='''분양가 대비 납부비율, 계약금 항목인 경우 Downpayment 
                                     테이블 데이터 우선, 잔금 항목인 경우 분양가와 비교 차액 데이터 우선''')
     pay_due_date = models.DateField('납부 약정일', null=True, blank=True, help_text="특정일자를 납부기한으로 지정할 경우")
     days_since_prev = models.PositiveSmallIntegerField('전회 기준 경과일수', null=True, blank=True,
                                                        help_text="전 회차(예: 계약일)로부터 __일 이내 형식으로 납부기한을 지정할 경우 해당 일수")
     is_prep_discount = models.BooleanField('선납할인 적용 여부', default=False)
-    prep_discount_ratio = models.DecimalField('선납할인율(%)', max_digits=5, decimal_places=2, null=True, blank=True)
+    prep_discount_ratio = models.DecimalField(
+        '선납할인율(%)', max_digits=5, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
+    )
     prep_ref_date = models.DateField('선납 기준일', null=True, blank=True,
                                      help_text='선납 할인 기준은 납부 약정일이 원칙이나 이 값이 있는 경우 선납 기준일로 우선 적용한다.')
     is_late_penalty = models.BooleanField('연체가산 적용 여부', default=False)
-    late_penalty_ratio = models.DecimalField('연체가산율(%)', max_digits=5, decimal_places=2, null=True, blank=True)
+    late_penalty_ratio = models.DecimalField(
+        '연체가산율(%)', max_digits=5, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('100.00'))],
+    )
     extra_due_date = models.DateField('연체 기준일', null=True, blank=True,
                                       help_text='연체료 계산 기준은 납부 약정일이 원칙이나 이 값이 있는 경우 연체 기준일로 우선 적용한다.')
 
@@ -63,6 +95,17 @@ class InstallmentPaymentOrder(models.Model):  # 분할 납부 차수 등록
 
     def clean(self):
         super().clean()
+        _validate_project_immutable(self)
+        for field_name, label in (
+            ('pay_ratio', '회당 납부비율'),
+            ('prep_discount_ratio', '선납할인율'),
+            ('late_penalty_ratio', '연체가산율'),
+        ):
+            val = getattr(self, field_name)
+            if val is not None:
+                dec_val = _to_decimal(val, field_name, label)
+                if dec_val < Decimal('0') or dec_val > Decimal('100'):
+                    raise ValidationError({field_name: f'{label}은(는) 0 이상 100 이하이어야 합니다.'})
         if self.is_prep_discount and self.prep_discount_ratio is None:
             raise ValidationError({'prep_discount_ratio': '선납할인율을 입력해야 합니다.'})
         if self.is_late_penalty and self.late_penalty_ratio is None:
@@ -76,6 +119,32 @@ class InstallmentPaymentOrder(models.Model):  # 분할 납부 차수 등록
         ordering = ['project', 'pay_code', 'pay_time']
         verbose_name = '01. 납입회차 관리'
         verbose_name_plural = '01. 납입회차 관리'
+        indexes = [
+            models.Index(fields=['project', 'type_sort', 'pay_code', 'pay_time']),
+            models.Index(fields=['project', 'type_sort', 'pay_sort', 'pay_due_date']),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'type_sort', 'pay_time'],
+                name='uniq_installment_order_proj_type_pay_time',
+            ),
+            models.CheckConstraint(
+                condition=Q(pay_ratio__isnull=True) | (Q(pay_ratio__gte=0) & Q(pay_ratio__lte=100)),
+                name='payment_ipo_pay_ratio_0_100',
+            ),
+            models.CheckConstraint(
+                condition=Q(prep_discount_ratio__isnull=True) | (
+                    Q(prep_discount_ratio__gte=0) & Q(prep_discount_ratio__lte=100)
+                ),
+                name='payment_ipo_prep_ratio_0_100',
+            ),
+            models.CheckConstraint(
+                condition=Q(late_penalty_ratio__isnull=True) | (
+                    Q(late_penalty_ratio__gte=0) & Q(late_penalty_ratio__lte=100)
+                ),
+                name='payment_ipo_late_ratio_0_100',
+            ),
+        ]
 
 
 class SalesPriceByGT(models.Model):  # 차수별 타입별 분양가격
@@ -83,16 +152,17 @@ class SalesPriceByGT(models.Model):  # 차수별 타입별 분양가격
     order_group = models.ForeignKey('contract.OrderGroup', on_delete=models.PROTECT, verbose_name='차수')
     unit_type = models.ForeignKey('items.UnitType', on_delete=models.PROTECT, verbose_name='타입')
     unit_floor_type = models.ForeignKey('items.UnitFloorType', on_delete=models.PROTECT, verbose_name='층별타입')
-    price_build = models.PositiveIntegerField('건물가', null=True, blank=True)
-    price_land = models.PositiveIntegerField('대지가', null=True, blank=True)
-    price_tax = models.PositiveIntegerField('부가세', null=True, blank=True)
-    price = models.PositiveIntegerField('기준공급가')
+    price_build = models.PositiveBigIntegerField('건물가', null=True, blank=True)
+    price_land = models.PositiveBigIntegerField('대지가', null=True, blank=True)
+    price_tax = models.PositiveBigIntegerField('부가세', null=True, blank=True)
+    price = models.PositiveBigIntegerField('기준공급가')
 
     def __str__(self):
         return f'{self.order_group} / {self.unit_type} / {self.unit_floor_type} - {self.price:,}원'
 
     def clean(self):
         super().clean()
+        _validate_project_immutable(self)
         if hasattr(self, 'order_group') and self.order_group_id and self.project_id:
             if self.order_group.project_id != self.project_id:
                 raise ValidationError({'order_group': '차수의 프로젝트와 기준 공급가격의 프로젝트가 일치해야 합니다.'})
@@ -111,14 +181,19 @@ class SalesPriceByGT(models.Model):  # 차수별 타입별 분양가격
         ordering = ('order_group', 'unit_type', 'unit_floor_type', 'project')
         verbose_name = '02. 기준 공급가격'
         verbose_name_plural = '02. 기준 공급가격'
-        unique_together = (('project', 'order_group', 'unit_type', 'unit_floor_type'),)
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'order_group', 'unit_type', 'unit_floor_type'],
+                name='uniq_sales_price_proj_og_ut_ft',
+            ),
+        ]
 
 
 class PaymentPerInstallment(models.Model):
     sales_price = models.ForeignKey(SalesPriceByGT, on_delete=models.CASCADE, verbose_name='기준 공급가격')
     pay_order = models.ForeignKey(InstallmentPaymentOrder, on_delete=models.CASCADE, verbose_name='납부 회차',
                                   related_name='payment_installments')
-    amount = models.PositiveIntegerField('납부 약정금액', help_text='''일반 납부회차의 경우 기준 공급가 * 회당 납부비율을 적용 하나,
+    amount = models.PositiveBigIntegerField('납부 약정금액', help_text='''일반 납부회차의 경우 기준 공급가 * 회당 납부비율을 적용 하나,
                                          이 데이터 등록 시 예외적으로 이 데이터를 우선 적용함''')
 
     def __str__(self):
@@ -129,6 +204,15 @@ class PaymentPerInstallment(models.Model):
         if hasattr(self, 'sales_price') and hasattr(self, 'pay_order') and self.sales_price and self.pay_order:
             if self.sales_price.project_id != self.pay_order.project_id:
                 raise ValidationError({'pay_order': '기준 공급가격과 납부 회차의 프로젝트가 일치해야 합니다.'})
+        if self.pk is not None and self.sales_price_id:
+            orig_proj = (
+                PaymentPerInstallment.objects.using('default')
+                .filter(pk=self.pk)
+                .values_list('sales_price__project_id', flat=True)
+                .first()
+            )
+            if orig_proj is not None and self.sales_price and orig_proj != self.sales_price.project_id:
+                raise ValidationError({'sales_price': '기존 특별 약정금액의 프로젝트는 변경할 수 없습니다.'})
 
     def save(self, *args, **kwargs):
         self.clean()
@@ -138,21 +222,27 @@ class PaymentPerInstallment(models.Model):
         ordering = ('sales_price__order_group', 'pay_order', 'sales_price__unit_type')
         verbose_name = '03. 특별 약정금액'
         verbose_name_plural = '03. 특별 약정금액'
-        unique_together = (('sales_price', 'pay_order'),)
+        constraints = [
+            models.UniqueConstraint(
+                fields=['sales_price', 'pay_order'],
+                name='uniq_ppi_sales_price_pay_order',
+            ),
+        ]
 
 
 class DownPayment(models.Model):
     project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
     order_group = models.ForeignKey('contract.OrderGroup', on_delete=models.CASCADE, verbose_name='차수정보')
     unit_type = models.ForeignKey('items.UnitType', on_delete=models.CASCADE, verbose_name='타입정보')
-    payment_amount = models.PositiveIntegerField('회차별 계약금액',
-                                                 help_text='동호 미지정 계약 등 차수 및 타입별 각 계약금 회차 고정 납부 계약금. 미지정 시 공급가격 * 회차별 납부비율 적용')
+    payment_amount = models.PositiveBigIntegerField('회차별 계약금액',
+                                                    help_text='동호 미지정 계약 등 차수 및 타입별 각 계약금 회차 고정 납부 계약금. 미지정 시 공급가격 * 회차별 납부비율 적용')
 
     def __str__(self):
         return f'{self.order_group} / {self.unit_type} - {self.payment_amount:,}원'
 
     def clean(self):
         super().clean()
+        _validate_project_immutable(self)
         if hasattr(self, 'order_group') and self.order_group_id and self.project_id:
             if self.order_group.project_id != self.project_id:
                 raise ValidationError({'order_group': '차수의 프로젝트와 일괄 계약금의 프로젝트가 일치해야 합니다.'})
@@ -168,7 +258,12 @@ class DownPayment(models.Model):
         ordering = ('id',)
         verbose_name = '04. 타입별 일괄 계약금'
         verbose_name_plural = '04. 타입별 일괄 계약금'
-        unique_together = (('project', 'order_group', 'unit_type'),)
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'order_group', 'unit_type'],
+                name='uniq_down_payment_proj_og_ut',
+            ),
+        ]
 
 
 # ============================================
@@ -260,14 +355,14 @@ class ContractPayment(models.Model):
     # ⚠️ 주의: project, contract는 accounting_entry에서 자동 동기화됩니다. 직접 수정 불가.
     project = models.ForeignKey(
         'project.Project',
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         verbose_name='프로젝트',
         editable=False,  # 직접 수정 불가 - accounting_entry.project와 자동 동기화
         help_text='⚠️ accounting_entry.project에서 자동 동기화 (직접 수정 불가)'
     )
     contract = models.ForeignKey(
         'contract.Contract',
-        on_delete=models.CASCADE,
+        on_delete=models.PROTECT,
         verbose_name='계약',
         null=True,
         blank=True,
@@ -313,9 +408,17 @@ class ContractPayment(models.Model):
         indexes = [
             models.Index(fields=['project', 'deal_date']),
             models.Index(fields=['contract', 'deal_date']),
+            models.Index(fields=['project', 'is_payment_mismatch', 'deal_date']),
+            models.Index(fields=['contract', 'is_payment_mismatch', 'deal_date']),
             models.Index(fields=['deal_date', 'installment_order']),
             models.Index(fields=['installment_order', 'created_at']),
         ]
+
+    def clean_fields(self, exclude=None):
+        exclude = list(exclude) if exclude else []
+        if self.pk is None and self.accounting_entry_id is not None and 'accounting_entry' not in exclude:
+            exclude.append('accounting_entry')
+        super().clean_fields(exclude=exclude)
 
     def clean(self):
         """
@@ -330,40 +433,43 @@ class ContractPayment(models.Model):
         """
         super().clean()
 
-        # 1. accounting_entry와 일치 여부 확인
+        # 1. accounting_entry와 일치 여부 확인 (마스터 DB 기준으로 복제 지연 방지)
         if self.accounting_entry_id:
-            # project 일치 검증
-            if self.project_id != self.accounting_entry.project_id:
+            ProjectAccountingEntry = apps.get_model('ledger', 'ProjectAccountingEntry')
+            try:
+                entry = ProjectAccountingEntry.objects.using('default').get(pk=self.accounting_entry_id)
+            except ProjectAccountingEntry.DoesNotExist:
+                raise ValidationError({'accounting_entry': '연결된 회계 분개가 존재하지 않습니다.'})
+
+            if self.project_id != entry.project_id:
                 raise ValidationError({
                     'project': f'project는 accounting_entry.project와 자동 동기화됩니다. '
                                f'직접 수정할 수 없습니다. ProjectAccountingEntry를 수정하세요. '
-                               f'(accounting_entry.project_id={self.accounting_entry.project_id})'
+                               f'(accounting_entry.project_id={entry.project_id})'
                 })
 
-            # contract 일치 검증 (accounting_entry.contract와 항상 동기화되어야 함)
-            if self.contract_id != self.accounting_entry.contract_id:
+            if self.contract_id != entry.contract_id:
                 raise ValidationError({
                     'contract': f'contract는 accounting_entry.contract와 자동 동기화됩니다. '
                                 f'직접 수정할 수 없습니다. ProjectAccountingEntry를 수정하세요. '
-                                f'(accounting_entry.contract_id={self.accounting_entry.contract_id})'
+                                f'(accounting_entry.contract_id={entry.contract_id})'
                 })
 
-            # deal_date 일치 검증
-            # ✅ ProjectBankTransaction을 Master DB에서 명시적으로 재조회하여 최신 deal_date를 보장
+            # deal_date 일치 검증 (Master DB에서 명시적으로 재조회)
             ProjectBankTransaction = apps.get_model('ledger', 'ProjectBankTransaction')
             bank_transaction = None
-            if self.accounting_entry.transaction_id:  # accounting_entry의 transaction_id 사용
+            if entry.transaction_id:
                 try:
                     bank_transaction = ProjectBankTransaction.objects.using('default').get(
-                        transaction_id=self.accounting_entry.transaction_id
+                        transaction_id=entry.transaction_id
                     )
                 except ProjectBankTransaction.DoesNotExist:
                     logger.warning(
-                        f"ProjectBankTransaction(transaction_id={self.accounting_entry.transaction_id}) not found in master DB. "
+                        f"ProjectBankTransaction(transaction_id={entry.transaction_id}) not found in master DB. "
                         f"Cannot validate ContractPayment deal_date."
                     )
 
-            if bank_transaction and self.deal_date and self.deal_date != bank_transaction.deal_date:
+            if bank_transaction and self.deal_date != bank_transaction.deal_date:
                 raise ValidationError({
                     'deal_date': f'deal_date는 related_transaction.deal_date와 자동 동기화됩니다. '
                                  f'직접 수정할 수 없습니다. ProjectBankTransaction을 수정하세요. '
@@ -383,25 +489,8 @@ class ContractPayment(models.Model):
             })
 
     def save(self, *args, **kwargs):
-        """
-        저장 전 유효성 검증
-
-        ⚠️ 주의: ContractPayment는 일반적으로 직접 생성/수정하지 않습니다.
-
-        올바른 사용법:
-        1. 생성: ProjectAccountingEntry 생성 → trigger_sync_contract_payment → ContractPayment 자동 생성
-        2. 수정: ProjectAccountingEntry 수정 → trigger_sync_contract_payment → ContractPayment 자동 업데이트
-        3. 삭제: ProjectBankTransaction 삭제 → CASCADE로 AccountingEntry, ContractPayment 자동 삭제
-
-        자동 동기화 필드 (editable=False):
-        - project, contract, deal_date는 상위 모델에서 자동 동기화되므로 직접 수정 불가
-        - 이 필드들을 변경하려면 ProjectBankTransaction 또는 ProjectAccountingEntry를 수정하세요.
-
-        직접 수정 시 데이터 불일치 위험이 있으므로 권장하지 않습니다.
-        """
         is_update = self.pk is not None
 
-        # 직접 수정 감지 (update_fields가 없으면 수동 호출)
         if is_update:
             update_fields = kwargs.get('update_fields')
             if not update_fields:
@@ -411,31 +500,24 @@ class ContractPayment(models.Model):
                     f"데이터 불일치가 발생할 수 있습니다."
                 )
 
-        # 유효성 검증
-        # ✅ Master/Slave 복제 지연으로 인한 외래키 검사 실패 방지
-        # 동기화 로직(trigger_sync_contract_payment)에서 호출될 때
-        # Master DB를 사용 중이면 이미 상위에서 검증된 것으로 간주하거나 에러를 무시할 수 있음
-        try:
-            self.full_clean()
-        except ValidationError as e:
-            # accounting_entry 관련 에러이고, Master DB를 사용 중인 신규 생성 건이면 허용
-            # (복제 지연으로 인해 Slave에서 조회가 안 되는 경우일 가능성이 높음)
-            if not is_update and hasattr(e, 'message_dict') and 'accounting_entry' in e.message_dict:
-                logger.info(
-                    f"💡 ContractPayment 신규 생성 중 accounting_entry 유효성 검사 지연 발생 (PK: {self.accounting_entry_id}). 생성 강행.")
-            else:
-                raise
-
+        self.full_clean()
         super().save(*args, **kwargs)
 
     @property
     def amount(self):
         """결제 금액 (accounting_entry.amount 참조)"""
-        return self.accounting_entry.amount
+        if not self.accounting_entry_id:
+            return None
+        try:
+            return self.accounting_entry.amount
+        except ObjectDoesNotExist:
+            return None
 
     @property
     def related_transaction(self):
         """연관된 ProjectBankTransaction 조회"""
+        if not self.accounting_entry_id:
+            return None
         return self.accounting_entry.related_transaction
 
     def get_payment_amount(self):
@@ -443,14 +525,20 @@ class ContractPayment(models.Model):
         return self.amount
 
     def __str__(self):
-        return f"{self.contract} - 납부 ({self.amount:,}원)"
+        amt = self.amount
+        amt_str = f'{amt:,}원' if amt is not None else '-'
+        return f"{self.contract} - 납부 ({amt_str})"
 
 
 class OverDueRule(models.Model):
     project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
     term_start = models.IntegerField('최소연체(선납)일', null=True, blank=True, help_text='비어 있을 경우 최대 음수')
     term_end = models.IntegerField('최대연체(선납)일', null=True, blank=True, help_text='비어 있을 경우 최대 양수')
-    rate_year = models.DecimalField('연체(할인)이율', max_digits=4, decimal_places=2, help_text='연체일이 0 또는 음수 구간인 경우 할인 적용')
+    rate_year = models.DecimalField(
+        '연체(할인)이율', max_digits=4, decimal_places=2,
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('99.99'))],
+        help_text='연체일이 0 또는 음수 구간인 경우 할인 적용',
+    )
 
     def __str__(self):
         ts = str(self.term_start) + '일' if self.term_start is not None else 'Min'
@@ -459,6 +547,11 @@ class OverDueRule(models.Model):
 
     def clean(self):
         super().clean()
+        _validate_project_immutable(self)
+        if self.rate_year is not None:
+            dec_rate = _to_decimal(self.rate_year, 'rate_year', '연체(할인)이율')
+            if dec_rate < Decimal('0'):
+                raise ValidationError({'rate_year': '연체(할인)이율은 0 이상이어야 합니다.'})
         if self.term_start is not None and self.term_end is not None:
             if self.term_start >= self.term_end:
                 raise ValidationError('최소연체(선납)일은 최대연체(선납)일보다 작아야 합니다.')
@@ -471,6 +564,13 @@ class OverDueRule(models.Model):
         ordering = ('project', 'term_start', 'term_end')
         verbose_name = '06. 선납할인/연체이율 관리'
         verbose_name_plural = '06. 선납할인/연체이율 관리'
+        constraints = [
+            models.CheckConstraint(condition=Q(rate_year__gte=0), name='payment_overduerule_rate_gte_0'),
+            models.CheckConstraint(
+                condition=Q(term_start__isnull=True) | Q(term_end__isnull=True) | Q(term_start__lt=F('term_end')),
+                name='payment_overduerule_term_start_lt_end',
+            ),
+        ]
 
 
 # 동춘프로젝트 공급계약 체결전 가산금 등 처리 로직 ---------------------------------------------------------------------------------
@@ -494,6 +594,14 @@ class SpecialPaymentOrder(models.Model):  # 가산금 / 할인액 계산을 위�
     def __str__(self):
         return f'[{self.get_pay_sort_display()}] - {self.pay_name}'
 
+    def clean(self):
+        super().clean()
+        _validate_project_immutable(self)
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
+
     class Meta:
         ordering = ['-project', 'pay_code']
         verbose_name = '07. 특별 납입회차'
@@ -504,15 +612,16 @@ class SpecialDownPay(models.Model):
     project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
     order_group = models.ForeignKey('contract.OrderGroup', on_delete=models.CASCADE, verbose_name='차수정보')
     unit_type = models.ForeignKey('items.UnitType', on_delete=models.CASCADE, verbose_name='타입정보')
-    payment_amount = models.PositiveIntegerField('회차별 계약금액',
-                                                 help_text='차수 및 타입별 고정 납부 계약금액, 납부 회수는 납부 회차 모델에서 별도 등록/설정')
-    payment_remain = models.IntegerField('나머지 계약금액', default=0)
+    payment_amount = models.PositiveBigIntegerField('회차별 계약금액',
+                                                    help_text='차수 및 타입별 고정 납부 계약금액, 납부 회수는 납부 회차 모델에서 별도 등록/설정')
+    payment_remain = models.BigIntegerField('나머지 계약금액', default=0)
 
     def __str__(self):
         return f'{self.payment_amount}'
 
     def clean(self):
         super().clean()
+        _validate_project_immutable(self)
         if hasattr(self, 'order_group') and self.order_group_id and self.project_id:
             if self.order_group.project_id != self.project_id:
                 raise ValidationError({'order_group': '차수의 프로젝트와 특별 회차 납입금의 프로젝트가 일치해야 합니다.'})
@@ -528,13 +637,23 @@ class SpecialDownPay(models.Model):
         ordering = ('id',)
         verbose_name = '08. 특별 회차별 납입금'
         verbose_name_plural = '08. 특별 회차별 납입금'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'order_group', 'unit_type'],
+                name='uniq_special_down_pay_proj_og_ut',
+            ),
+        ]
 
 
 class SpecialOverDueRule(models.Model):  # 가산금 / 할인액 계산을 위한 별도 테이블
     project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
     term_start = models.IntegerField('최소연체(선납)일', null=True, blank=True, help_text='비어 있을 경우 최대 음수')
     term_end = models.IntegerField('최대연체(선납)일', null=True, blank=True, help_text='비어 있을 경우 최대 양수')
-    rate_year = models.DecimalField('연체(할인)이율', max_digits=4, decimal_places=2, help_text='연체일이 0 또는 음수 구간인 경우 할인 적용')
+    rate_year = models.DecimalField(
+        '연체(할인)이율', max_digits=4, decimal_places=2,
+        validators=[MinValueValidator(Decimal('0.00')), MaxValueValidator(Decimal('99.99'))],
+        help_text='연체일이 0 또는 음수 구간인 경우 할인 적용',
+    )
 
     def __str__(self):
         ts = str(self.term_start) + '일' if self.term_start is not None else 'Min'
@@ -543,6 +662,11 @@ class SpecialOverDueRule(models.Model):  # 가산금 / 할인액 계산을 위�
 
     def clean(self):
         super().clean()
+        _validate_project_immutable(self)
+        if self.rate_year is not None:
+            dec_rate = _to_decimal(self.rate_year, 'rate_year', '연체(할인)이율')
+            if dec_rate < Decimal('0'):
+                raise ValidationError({'rate_year': '연체(할인)이율은 0 이상이어야 합니다.'})
         if self.term_start is not None and self.term_end is not None:
             if self.term_start >= self.term_end:
                 raise ValidationError('최소연체(선납)일은 최대연체(선납)일보다 작아야 합니다.')
@@ -555,3 +679,10 @@ class SpecialOverDueRule(models.Model):  # 가산금 / 할인액 계산을 위�
         ordering = ('-project', 'term_start', 'term_end')
         verbose_name = '09. 특별 선납할인/연체이율'
         verbose_name_plural = '09. 특별 선납할인/연체이율'
+        constraints = [
+            models.CheckConstraint(condition=Q(rate_year__gte=0), name='payment_specialoverduerule_rate_gte_0'),
+            models.CheckConstraint(
+                condition=Q(term_start__isnull=True) | Q(term_end__isnull=True) | Q(term_start__lt=F('term_end')),
+                name='payment_specialoverduerule_term_start_lt_end',
+            ),
+        ]

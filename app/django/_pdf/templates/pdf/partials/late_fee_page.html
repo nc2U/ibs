@@ -1,12 +1,12 @@
 {% load mathfilters humanize %}
-<div class="right" style="font-size: 12px;">출력일자 : {{ pub_date }}</div>
+<div class="right" style="font-size: 12px;">출력일자 : {{ pub_date|date:"Y-m-d" }}</div>
 
 <h2 class="center" style="margin-top: 30px; text-decoration: underline double;"> 일 자 별 연 체 료 </h2>
 
 <table>
   <thead>
   <tr style="background-color: #eee;" class="center">
-    <td>{{ contract.unit_type.name }} 타입</td>
+    <td>{% if contract.unit_type %}{{ contract.unit_type.name }} 타입{% else %}-{% endif %}</td>
     <td colspan="2">{{ unit|default:"동호 미지정" }}</td>
     <td>미납금액</td>
     <td class="right">{{ unpaid_amount|default:"-"|intcomma }}</td>
@@ -29,7 +29,7 @@
     <td>-</td>
     <td class="right">{{ current_penalty|default:"-"|intcomma }}</td>
     <td class="right">{{ current_total_payment|default:unpaid_amount|default:"-"|intcomma }}</td>
-    <td style="font-size: 10px;">{{ pub_date }} 기준</td>
+    <td style="font-size: 10px;">{{ pub_date|date:"Y-m-d" }} 기준</td>
   </tr>
   {# 내일부터 일자별 연체료 #}
   {% for fee in daily_fees %}
@@ -43,7 +43,7 @@
   </tr>
   {% empty %}
   <tr class="center">
-    <td colspan="6" style="padding: 20px; color: #999;">미납 내역이 없습니다.</td>
+    <td colspan="6" style="padding: 20px; color: #999;">{% if unpaid_amount > 0 %}연체료 적용 대상이 아닙니다.{% else %}미납 내역이 없습니다.{% endif %}</td>
   </tr>
   {% endfor %}
   </tbody>
@@ -51,7 +51,7 @@
 
 {% if unpaid_installments %}
 <div style="margin-top: 20px; font-size: 11px; padding: 10px; background-color: #f9f9f9; border: 1px solid #ddd;">
-  <strong>{{ pub_date }} 기준 미납 회차 상세:</strong>
+  <strong>{{ pub_date|date:"Y-m-d" }} 기준 미납 회차 상세:</strong>
   <ul style="margin: 10px 0; padding-left: 20px;">
   {% for inst in unpaid_installments %}
     <li style="margin-top: 5px;">{{ inst.order_name }} (기한: {{ inst.due_date|date:"Y-m-d" }}) - 미납금액: {{ inst.remaining_amount|default:"-"|intcomma }}원, 연체일수: {{ inst.late_days|intcomma }}일</li>

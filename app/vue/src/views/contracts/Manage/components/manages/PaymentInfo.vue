@@ -2,11 +2,14 @@
 import { type PropType } from 'vue'
 import { numFormat } from '@/utils/baseMixins'
 import { useDownload } from '@/utils/useDownload.ts'
+import { usePerms } from '@/composables/usePerms'
 import type { Contract } from '@/store/types/contract'
 
 defineProps({
   contract: { type: Object as PropType<Contract>, required: true },
 })
+
+const { can, PERM } = usePerms()
 
 // 다운로드 컴포저블 사용
 const { downloadFile } = useDownload()
@@ -121,7 +124,7 @@ const handleFileDownload = (url: string, fileName: string) => {
             </CTableRow>
           </CTableHead>
           <CTableBody>
-            <CTableRow>
+            <CTableRow v-if="can(PERM.NOTICE_READ)">
               <CTableDataCell>
                 <button
                   type="button"
@@ -139,7 +142,7 @@ const handleFileDownload = (url: string, fileName: string) => {
               </CTableDataCell>
               <CTableDataCell></CTableDataCell>
             </CTableRow>
-            <CTableRow>
+            <CTableRow v-if="can(PERM.PAYMENT_READ)">
               <CTableDataCell>
                 <button
                   type="button"
@@ -157,7 +160,7 @@ const handleFileDownload = (url: string, fileName: string) => {
               </CTableDataCell>
               <CTableDataCell>할인/가산 내역 포함</CTableDataCell>
             </CTableRow>
-            <CTableRow>
+            <CTableRow v-if="can(PERM.PAYMENT_READ)">
               <CTableDataCell>
                 <button
                   type="button"
@@ -175,7 +178,7 @@ const handleFileDownload = (url: string, fileName: string) => {
               </CTableDataCell>
               <CTableDataCell>대외 확인용</CTableDataCell>
             </CTableRow>
-            <CTableRow v-if="contract.project === 1">
+            <CTableRow v-if="can(PERM.PAYMENT_READ) && contract.project === 1">
               <CTableDataCell>
                 <button
                   type="button"
@@ -193,7 +196,7 @@ const handleFileDownload = (url: string, fileName: string) => {
               </CTableDataCell>
               <CTableDataCell></CTableDataCell>
             </CTableRow>
-            <CTableRow>
+            <CTableRow v-if="can(PERM.PAYMENT_READ)">
               <CTableDataCell>
                 <button
                   type="button"

@@ -822,19 +822,28 @@ class ProjectBankTransaction(BankTransaction):
                     old_instance = ProjectBankTransaction.objects.using('default').get(pk=self.pk)
                     old_project_id = old_instance.project_id
                     old_deal_date = old_instance.deal_date
+                    old_sort_id = old_instance.sort_id
                 except ProjectBankTransaction.DoesNotExist:
                     old_project_id = None
                     old_deal_date = None
+                    old_sort_id = None
             else:
                 old_project_id = None
                 old_deal_date = None
+                old_sort_id = None
 
             super().save(*args, **kwargs)
 
             project_changed = is_update and old_project_id and old_project_id != self.project_id
             deal_date_changed = is_update and old_deal_date and old_deal_date != self.deal_date
+            sort_changed = is_update and old_sort_id != self.sort_id
 
             if project_changed:
+                ProjectAccountingEntry.objects.using('default').filter(
+                    transaction_id=self.transaction_id,
+                    contract__isnull=False,
+                ).exclude(contract__project_id=self.project_id).update(contract=None, contractor=None)
+
                 updated_count = ProjectAccountingEntry.objects.using('default').filter(
                     transaction_id=self.transaction_id
                 ).update(project=self.project)
@@ -846,7 +855,7 @@ class ProjectBankTransaction(BankTransaction):
                         f"연결된 {updated_count}개 회계분개 동기화 완료"
                     )
 
-            if project_changed or deal_date_changed:
+            if project_changed or deal_date_changed or sort_changed:
                 entries = list(
                     ProjectAccountingEntry.objects.using('default').filter(
                         transaction_id=self.transaction_id

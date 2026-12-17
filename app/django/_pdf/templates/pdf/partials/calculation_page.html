@@ -9,14 +9,11 @@
             <td style="width:3%"></td>
         </tr>
         <tr>
-            <td colspan="5" rowspan="2" class="center" style="padding: 0; letter-spacing: 1.2em;"><h1>선납할인/연체가산금 내역</h1>
+            <td colspan="5" class="center" style="padding: 0; letter-spacing: 1.2em;"><h1>선납할인/연체가산금 내역</h1>
             </td>
         </tr>
         <tr>
-            <td colspan="5"></td>
-        </tr>
-        <tr>
-            <td colspan="5" style="text-align: right">{{ pub_date }} 현재</td>
+            <td colspan="5" style="text-align: right">{{ pub_date|date:"Y-m-d" }} 현재</td>
         </tr>
     </table>
 
@@ -27,9 +24,9 @@
         </tr>
         <tr>
             <td class="title br2 bb" colspan="4">동호수</td>
-            <td class="bb" colspan="7">{{ unit }}</td>
+            <td class="bb" colspan="7">{{ unit|default:"동호 미지정" }}</td>
             <td class="title bl2 br2 bb" colspan="4">계약일</td>
-            <td class="bb" colspan="7">{{ contract.contractor.contract_date }}</td>
+            <td class="bb" colspan="7">{{ contract.sup_cont_date|default:contract.contractor.contract_date|date:"Y-m-d"|default:"-" }}</td>
         </tr>
         <tr>
             <td class="title br2 bb" colspan="4">계약자</td>

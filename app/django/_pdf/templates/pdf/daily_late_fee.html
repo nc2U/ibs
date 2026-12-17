@@ -5,7 +5,7 @@
   <meta name="viewport"
         content="width=device-width, user-scalable=no, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0">
   <meta http-equiv="X-UA-Compatible" content="ie=edge">
-  <title>Discount/addition calculation</title>
+  <title>일자별 연체료 내역</title>
   <style>
       @page {
           size: Letter; /* Change from the default size of A4 */
@@ -23,6 +23,14 @@
           font-size: 12px;
           border-collapse: collapse;
           border: 1px solid black;
+      }
+
+      thead {
+          display: table-header-group;
+      }
+
+      tr {
+          page-break-inside: avoid;
       }
 
       td {

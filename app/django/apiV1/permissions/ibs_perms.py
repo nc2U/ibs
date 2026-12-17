@@ -1,3 +1,4 @@
+from django.db.utils import DataError
 from rest_framework import permissions, exceptions
 
 from apiV1.permissions._utils import (get_project_pk_from_request, resolve_issue_project,
@@ -268,7 +269,7 @@ class IbsModulePermission(ProjectPermission):
                 .issue_project
             )
         except (Project.DoesNotExist, Project.issue_project.RelatedObjectDoesNotExist,
-                AttributeError, ValueError, TypeError):
+                AttributeError, ValueError, TypeError, DataError, OverflowError):
             issue_project = None
 
         if request is not None:
@@ -407,6 +408,17 @@ class IbsModulePermission(ProjectPermission):
                     ut = getattr(hu, 'unit_type', None)
                     if ut is not None:
                         project_pk = getattr(ut, 'project_id', None)
+
+            # payment.SalesPriceByGT / InstallmentPaymentOrder 경유 모델 (PaymentPerInstallment 등) 역추적
+            if project_pk is None and hasattr(obj, 'sales_price'):
+                sp = getattr(obj, 'sales_price', None)
+                if sp is not None:
+                    project_pk = getattr(sp, 'project_id', None)
+
+            if project_pk is None and hasattr(obj, 'pay_order'):
+                po = getattr(obj, 'pay_order', None)
+                if po is not None:
+                    project_pk = getattr(po, 'project_id', None)
 
             # building_unit 관계를 경유하는 모델 (예: HouseUnit 등) 역추적
             if project_pk is None and hasattr(obj, 'building_unit'):

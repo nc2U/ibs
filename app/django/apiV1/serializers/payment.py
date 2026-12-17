@@ -1,13 +1,44 @@
+from decimal import Decimal
+
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Sum
+from django.db.utils import DataError
 from rest_framework import serializers
+from rest_framework.serializers import as_serializer_error
 
 from _utils.contract_price import get_contract_price
-from contract.models import OrderGroup, Contract, Contractor
+from contract.models import OrderGroup, Contract
 from items.models import HouseUnit, KeyUnit
 from ledger.models import ProjectBankTransaction, ProjectAccountingEntry, ProjectLedgerCalculation
 from payment.models import (InstallmentPaymentOrder, SalesPriceByGT, DownPayment,
                             ContractPayment, OverDueRule, PaymentPerInstallment)
 from .items import SimpleUnitTypeSerializer
+
+_MAX_BIGINT = 9_223_372_036_854_775_807
+
+
+def _validate_serializer_project_immutable(instance, attrs, field_name='project', label='프로젝트'):
+    if instance is not None and field_name in attrs:
+        new_obj = attrs.get(field_name)
+        orig_id = getattr(instance, f'{field_name}_id', None)
+        new_id = getattr(new_obj, 'pk', None)
+        if orig_id is not None and new_id is not None and new_id != orig_id:
+            raise serializers.ValidationError({field_name: f'기존 데이터의 {label}은(는) 변경할 수 없습니다.'})
+
+
+def _parse_optional_fk_id(raw_val, field_name: str, label: str):
+    if raw_val is None or raw_val == '':
+        return None
+    if isinstance(raw_val, bool):
+        raise serializers.ValidationError({field_name: f'유효하지 않은 {label}입니다.'})
+    try:
+        parsed = int(raw_val)
+    except (ValueError, TypeError):
+        raise serializers.ValidationError({field_name: f'유효하지 않은 {label}입니다.'})
+    if not (1 <= parsed <= _MAX_BIGINT):
+        raise serializers.ValidationError({field_name: f'유효하지 않은 {label}입니다.'})
+    return parsed
 
 
 # Payment --------------------------------------------------------------------------
@@ -42,8 +73,30 @@ class InstallmentOrderSerializer(serializers.ModelSerializer):
         return str(obj)
 
     def validate(self, attrs):
+        _validate_serializer_project_immutable(self.instance, attrs)
         project = attrs.get('project', getattr(self.instance, 'project', None))
+        is_prep_discount = attrs.get('is_prep_discount', getattr(self.instance, 'is_prep_discount', False))
+        prep_discount_ratio = attrs.get('prep_discount_ratio', getattr(self.instance, 'prep_discount_ratio', None))
+        is_late_penalty = attrs.get('is_late_penalty', getattr(self.instance, 'is_late_penalty', False))
+        late_penalty_ratio = attrs.get('late_penalty_ratio', getattr(self.instance, 'late_penalty_ratio', None))
+
+        for field_name, label in (
+            ('pay_ratio', '회당 납부비율'),
+            ('prep_discount_ratio', '선납할인율'),
+            ('late_penalty_ratio', '연체가산율'),
+        ):
+            val = attrs.get(field_name, getattr(self.instance, field_name, None))
+            if val is not None and (val < Decimal('0') or val > Decimal('100')):
+                raise serializers.ValidationError({field_name: f'{label}은(는) 0 이상 100 이하이어야 합니다.'})
+
+        if is_prep_discount and prep_discount_ratio is None:
+            raise serializers.ValidationError({'prep_discount_ratio': '선납할인율을 입력해야 합니다.'})
+        if is_late_penalty and late_penalty_ratio is None:
+            raise serializers.ValidationError({'late_penalty_ratio': '연체가산율을 입력해야 합니다.'})
+
         excluded_ogs = attrs.get('excluded_order_groups')
+        if excluded_ogs is None and self.instance is not None and 'project' in attrs:
+            excluded_ogs = list(self.instance.excluded_order_groups.all())
         if project and excluded_ogs:
             for og in excluded_ogs:
                 if og.project_id != project.id:
@@ -66,6 +119,7 @@ class SalesPriceSerializer(serializers.ModelSerializer):
         return obj.unit_type.price_setting if obj.unit_type else None
 
     def validate(self, attrs):
+        _validate_serializer_project_immutable(self.instance, attrs)
         project = attrs.get('project', getattr(self.instance, 'project', None))
         order_group = attrs.get('order_group', getattr(self.instance, 'order_group', None))
         unit_type = attrs.get('unit_type', getattr(self.instance, 'unit_type', None))
@@ -114,6 +168,10 @@ class PaymentPerInstallmentSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         sales_price = attrs.get('sales_price', getattr(self.instance, 'sales_price', None))
         pay_order = attrs.get('pay_order', getattr(self.instance, 'pay_order', None))
+        if self.instance is not None and 'sales_price' in attrs:
+            orig_sp = self.instance.sales_price
+            if orig_sp and sales_price and orig_sp.project_id != sales_price.project_id:
+                raise serializers.ValidationError({'sales_price': '기존 특별 약정금액의 프로젝트는 변경할 수 없습니다.'})
         if sales_price and pay_order:
             if sales_price.project_id != pay_order.project_id:
                 raise serializers.ValidationError({'pay_order': '기준 공급가격과 납부 회차의 프로젝트가 일치해야 합니다.'})
@@ -126,6 +184,7 @@ class DownPaymentSerializer(serializers.ModelSerializer):
         fields = ('pk', 'project', 'order_group', 'unit_type', 'payment_amount')
 
     def validate(self, attrs):
+        _validate_serializer_project_immutable(self.instance, attrs)
         project = attrs.get('project', getattr(self.instance, 'project', None))
         order_group = attrs.get('order_group', getattr(self.instance, 'order_group', None))
         unit_type = attrs.get('unit_type', getattr(self.instance, 'unit_type', None))
@@ -141,6 +200,17 @@ class OverDueRuleSerializer(serializers.ModelSerializer):
     class Meta:
         model = OverDueRule
         fields = ('pk', 'project', 'term_start', 'term_end', 'rate_year')
+
+    def validate(self, attrs):
+        _validate_serializer_project_immutable(self.instance, attrs)
+        rate_year = attrs.get('rate_year', getattr(self.instance, 'rate_year', None))
+        if rate_year is not None and (rate_year < Decimal('0') or rate_year > Decimal('99.99')):
+            raise serializers.ValidationError({'rate_year': '연체(할인)이율은 0 이상 99.99 이하이어야 합니다.'})
+        term_start = attrs.get('term_start', getattr(self.instance, 'term_start', None))
+        term_end = attrs.get('term_end', getattr(self.instance, 'term_end', None))
+        if term_start is not None and term_end is not None and term_start >= term_end:
+            raise serializers.ValidationError('최소연체(선납)일은 최대연체(선납)일보다 작아야 합니다.')
+        return attrs
 
 
 class SimpleOrderGroupSerializer(serializers.ModelSerializer):
@@ -166,8 +236,8 @@ class SimpleKeyUnitSerializer(serializers.ModelSerializer):
 
 
 class SimpleContractSerializer(serializers.ModelSerializer):
-    order_group = SimpleOrderGroupSerializer()
-    unit_type = SimpleUnitTypeSerializer()
+    order_group = SimpleOrderGroupSerializer(read_only=True)
+    unit_type = SimpleUnitTypeSerializer(read_only=True)
     contractor = serializers.SlugRelatedField(read_only=True, slug_field='name')
     key_unit = SimpleKeyUnitSerializer(read_only=True)
 
@@ -206,6 +276,7 @@ class PayOrderDuePeriodSerializer(serializers.Serializer):
 
 class OverallSummaryPayOrderSerializer(serializers.Serializer):
     pk = serializers.IntegerField(read_only=True)
+    type_sort = serializers.CharField(read_only=True, required=False)
     pay_name = serializers.CharField(read_only=True)
     pay_due_date = serializers.DateField(read_only=True)
     pay_sort = serializers.CharField(read_only=True)
@@ -219,6 +290,8 @@ class OverallSummaryPayOrderSerializer(serializers.Serializer):
     not_due_unpaid = serializers.IntegerField(read_only=True)
     total_unpaid = serializers.IntegerField(read_only=True)
     total_unpaid_rate = serializers.DecimalField(max_digits=5, decimal_places=2, read_only=True)
+    total_overall_unpaid = serializers.IntegerField(read_only=True, required=False)
+    total_overall_unpaid_rate = serializers.DecimalField(max_digits=5, decimal_places=2, read_only=True, required=False)
 
 
 class OverallSummaryAggregateSerializer(serializers.Serializer):
@@ -231,14 +304,6 @@ class OverallSummaryAggregateSerializer(serializers.Serializer):
 class OverallSummarySerializer(serializers.Serializer):
     pay_orders = OverallSummaryPayOrderSerializer(many=True)
     aggregate = OverallSummaryAggregateSerializer()
-
-
-class SalesSummaryByGroupTypeSerializer(serializers.Serializer):
-    order_group = serializers.IntegerField()
-    unit_type = serializers.IntegerField()
-    total_sales_amount = serializers.IntegerField()
-    contract_amount = serializers.IntegerField()
-    non_contract_amount = serializers.IntegerField()
 
 
 class PaymentStatusByUnitTypeSerializer(serializers.Serializer):
@@ -318,15 +383,25 @@ class ContractPaymentSerializer(serializers.ModelSerializer):
             # 폼 수정용 추가 필드
             'bank_transaction_amount', 'sibling_entries'
         )
-        read_only_fields = ('deal_date', 'created_at', 'updated_at')
+        read_only_fields = (
+            'project', 'accounting_entry', 'deal_date',
+            'is_payment_mismatch', 'created_at', 'updated_at', 'creator',
+        )
 
     def validate(self, attrs):
         request = self.context.get('request')
-        if request and hasattr(request, 'data') and self.instance:
+        raw_data = getattr(request, 'data', None) if request else None
+        if raw_data is not None and not isinstance(raw_data, dict):
+            raise serializers.ValidationError('올바른 JSON 객체 형식이 아닙니다.')
+
+        if isinstance(raw_data, dict) and self.instance:
             # 1. 회계 정산 마감일 검증 (슈퍼유저, work_manager, ledger.manage / payment.manage 권한자는 허용)
-            if self.instance.project_id and self.instance.deal_date:
+            effective_deal_date = self.instance.deal_date or getattr(
+                self._get_related_transaction(self.instance), 'deal_date', None
+            )
+            if self.instance.project_id and effective_deal_date:
                 calc = ProjectLedgerCalculation.objects.filter(project_id=self.instance.project_id).first()
-                if calc and calc.calculated and self.instance.deal_date <= calc.calculated:
+                if calc and calc.calculated and effective_deal_date <= calc.calculated:
                     user = getattr(request, 'user', None)
                     has_manage_perm = bool(
                         user and user.is_authenticated and (
@@ -348,24 +423,29 @@ class ContractPaymentSerializer(serializers.ModelSerializer):
                             f'해당 기간({calc.calculated} 이전)은 회계 정산이 완료되어 수납 정보를 수정할 수 없습니다.'
                         )
 
-            # 2. 계약(contract) 유효성 및 프로젝트/초과납부 검증
-            if 'contract' in request.data:
-                contract_val = request.data.get('contract')
-                if contract_val:
+            # 2. 계약(contract) 유효성 및 프로젝트/비활성/초과납부 검증
+            if 'contract' in raw_data:
+                contract_pk = _parse_optional_fk_id(raw_data.get('contract'), 'contract', '계약')
+                attrs['_parsed_contract_id'] = contract_pk
+                if contract_pk is not None:
                     try:
-                        contract_obj = Contract.objects.get(pk=contract_val)
-                    except (Contract.DoesNotExist, ValueError, TypeError):
+                        contract_obj = Contract.objects.get(pk=contract_pk)
+                    except (Contract.DoesNotExist, ValueError, TypeError, DataError, OverflowError):
                         raise serializers.ValidationError({'contract': '유효하지 않은 계약입니다.'})
 
                     if contract_obj.project_id != self.instance.project_id:
                         raise serializers.ValidationError({'contract': '계약의 프로젝트와 일치하지 않습니다.'})
+                    if not contract_obj.is_active:
+                        raise serializers.ValidationError({'contract': '해지 또는 비활성 상태의 계약에는 수납을 연결할 수 없습니다.'})
 
                     if contract_obj.pk != self.instance.contract_id and self.instance.accounting_entry:
                         entry_amount = self.instance.accounting_entry.amount or 0
                         if entry_amount > 0:
                             total_price = get_contract_price(contract_obj)[0]
                             if total_price and total_price > 0:
-                                paid_qs = ContractPayment.objects.valid_payments().filter(contract=contract_obj)
+                                paid_qs = ContractPayment.objects.using('default').valid_payments().filter(
+                                    contract=contract_obj
+                                )
                                 if self.instance.pk:
                                     paid_qs = paid_qs.exclude(pk=self.instance.pk)
                                 already_paid = paid_qs.aggregate(total=Sum('accounting_entry__amount'))['total'] or 0
@@ -376,12 +456,13 @@ class ContractPaymentSerializer(serializers.ModelSerializer):
                                     })
 
             # 3. 납부회차(installment_order) 유효성 및 프로젝트 검증
-            if 'installment_order' in request.data:
-                order_val = request.data.get('installment_order')
-                if order_val:
+            if 'installment_order' in raw_data:
+                order_pk = _parse_optional_fk_id(raw_data.get('installment_order'), 'installment_order', '납부회차')
+                attrs['_parsed_installment_order_id'] = order_pk
+                if order_pk is not None:
                     try:
-                        order_obj = InstallmentPaymentOrder.objects.get(pk=order_val)
-                    except (InstallmentPaymentOrder.DoesNotExist, ValueError, TypeError):
+                        order_obj = InstallmentPaymentOrder.objects.get(pk=order_pk)
+                    except (InstallmentPaymentOrder.DoesNotExist, ValueError, TypeError, DataError, OverflowError):
                         raise serializers.ValidationError({'installment_order': '유효하지 않은 납부회차입니다.'})
 
                     if order_obj.project_id != self.instance.project_id:
@@ -389,32 +470,77 @@ class ContractPaymentSerializer(serializers.ModelSerializer):
         return attrs
 
     def update(self, instance, validated_data):
-        request = self.context.get('request')
-        update_fields = []
-        if request and hasattr(request, 'data'):
-            if 'contract' in request.data:
-                contract_val = request.data.get('contract') or None
-                if instance.accounting_entry and instance.accounting_entry.contract_id != contract_val:
-                    instance.accounting_entry.contract_id = contract_val
-                    instance.accounting_entry.save(update_fields=['contract', 'updated_at'])
-                    instance.refresh_from_db()
-                elif instance.contract_id != contract_val:
-                    instance.contract_id = contract_val
-                    update_fields.append('contract')
-            if 'installment_order' in request.data:
-                order_val = request.data.get('installment_order') or None
-                instance.installment_order_id = order_val
-                update_fields.append('installment_order')
+        has_contract_arg = '_parsed_contract_id' in validated_data
+        has_order_arg = '_parsed_installment_order_id' in validated_data
+        contract_val = validated_data.pop('_parsed_contract_id', None)
+        order_val = validated_data.pop('_parsed_installment_order_id', None)
 
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-            if attr not in update_fields:
-                update_fields.append(attr)
+        try:
+            with transaction.atomic(using='default'):
+                instance = (
+                    ContractPayment.objects.using('default')
+                    .select_for_update(of=('self',))
+                    .select_related('accounting_entry__contractor')
+                    .get(pk=instance.pk)
+                )
+                update_fields = []
 
-        if update_fields:
-            if 'updated_at' not in update_fields:
-                update_fields.append('updated_at')
-            instance.save(update_fields=update_fields)
+                if has_contract_arg and contract_val is not None and contract_val != instance.contract_id:
+                    contract_obj = Contract.objects.using('default').select_for_update().get(pk=contract_val)
+                    if not contract_obj.is_active:
+                        raise serializers.ValidationError({'contract': '해지 또는 비활성 상태의 계약에는 수납을 연결할 수 없습니다.'})
+                    if instance.accounting_entry:
+                        entry_amount = instance.accounting_entry.amount or 0
+                        if entry_amount > 0:
+                            total_price = get_contract_price(contract_obj)[0]
+                            if total_price and total_price > 0:
+                                already_paid = (
+                                    ContractPayment.objects.using('default')
+                                    .valid_payments()
+                                    .filter(contract=contract_obj)
+                                    .exclude(pk=instance.pk)
+                                    .aggregate(total=Sum('accounting_entry__amount'))['total']
+                                    or 0
+                                )
+                                remaining = total_price - already_paid
+                                if entry_amount > remaining:
+                                    raise serializers.ValidationError({
+                                        'contract': f'수납 금액({entry_amount:,}원)이 계약 잔여 분양대금({max(0, remaining):,}원)을 초과합니다.'
+                                    })
+
+                if has_contract_arg:
+                    if instance.accounting_entry and instance.accounting_entry.contract_id != contract_val:
+                        ae = instance.accounting_entry
+                        ae.contract_id = contract_val
+                        ae_fields = ['contract', 'updated_at']
+                        if ae.contractor_id and ae.contractor:
+                            ae_c_id = getattr(ae.contractor, 'contract_id', None)
+                            if contract_val is None or ae_c_id != contract_val:
+                                ae.contractor = None
+                                ae_fields.append('contractor')
+                        ae.save(update_fields=ae_fields)
+                        instance.refresh_from_db(using='default')
+                    elif instance.contract_id != contract_val:
+                        instance.contract_id = contract_val
+                        update_fields.append('contract')
+
+                if has_order_arg:
+                    instance.installment_order_id = order_val
+                    update_fields.append('installment_order')
+
+                for attr, value in validated_data.items():
+                    setattr(instance, attr, value)
+                    if attr not in update_fields:
+                        update_fields.append(attr)
+
+                if update_fields:
+                    if 'updated_at' not in update_fields:
+                        update_fields.append('updated_at')
+                    instance.save(update_fields=update_fields)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(as_serializer_error(exc))
+        except IntegrityError:
+            raise serializers.ValidationError({'detail': '수납 정보 저장 중 데이터 무결성 오류가 발생했습니다.'})
 
         return instance
 

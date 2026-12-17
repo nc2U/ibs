@@ -124,7 +124,9 @@ export function useDownload(): UseDownloadReturn {
 
       try {
         const token = Cookies.get('accessToken') || Cookies.get('token')
-        const headers: Record<string, string> = {}
+        const headers: Record<string, string> = {
+          'X-Requested-With': 'XMLHttpRequest',
+        }
         if (token) {
           headers['Authorization'] = `Bearer ${token}`
         }
@@ -175,15 +177,7 @@ export function useDownload(): UseDownloadReturn {
         window.URL.revokeObjectURL(blobUrl)
       } catch (fetchError: unknown) {
         console.warn('Fetch download failed:', fetchError)
-        const errMsg = fetchError instanceof Error ? fetchError.message : ''
-        if (
-          errMsg &&
-          (errMsg.includes('401') || errMsg.includes('403') || errMsg.includes('형식'))
-        ) {
-          throw fetchError
-        }
-        // 실패 시 기존 방식으로 fallback
-        window.location.href = finalUrl
+        throw fetchError
       } finally {
         clearInterval(progressInterval)
       }
@@ -226,7 +220,9 @@ export function useDownload(): UseDownloadReturn {
       downloadState.progress = 0
 
       const token = Cookies.get('accessToken') || Cookies.get('token')
-      const headers: Record<string, string> = {}
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'XMLHttpRequest',
+      }
       if (token) {
         headers['Authorization'] = `Bearer ${token}`
       }

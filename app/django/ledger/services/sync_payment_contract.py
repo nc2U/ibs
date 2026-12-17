@@ -43,7 +43,7 @@ def _sync_contract_payment_for_entry(instance, installment_order_id=None):
     """
     Helper function to synchronize ContractPayment based on a ProjectAccountingEntry instance.
     """
-    if not instance.account_id:
+    if not instance or not instance.pk or not instance.account_id:
         return
 
     # ✅ 런타임 안전 모델 로딩
@@ -51,20 +51,16 @@ def _sync_contract_payment_for_entry(instance, installment_order_id=None):
         'ledger', 'ProjectAccountingEntry'
     )
 
-    # Re-fetch an instance to ensure it's fully committed/loaded from the current transaction's perspective.
-    # This helps prevent "not a valid choice" errors in OneToOneField assignments during bulk imports.
-    # ✅ PK 기준 재조회 (import-export FK validation 문제 해결)
-    # ✅ 복제본 지연(Replica lag) 방지를 위해 마스터 DB('default') 명시적 사용
-    if instance.pk:  # Only try to fetch if it has been saved (i.e., has a primary key)
-        try:
-            instance = ProjectAccountingEntry.objects.using('default').select_related(
-                'account', 'contract', 'project'
-            ).get(pk=instance.pk)
-        except ProjectAccountingEntry.DoesNotExist:
-            logger.warning(
-                f"ProjectAccountingEntry(pk={instance.pk}) not found in master DB. Skip sync."
-            )
-            return
+    # ✅ PK 기준 재조회 및 복제 지연 방지를 위해 마스터 DB('default') 명시적 사용
+    try:
+        instance = ProjectAccountingEntry.objects.using('default').select_related(
+            'account', 'contract', 'project'
+        ).get(pk=instance.pk)
+    except ProjectAccountingEntry.DoesNotExist:
+        logger.warning(
+            f"ProjectAccountingEntry(pk={instance.pk}) not found in master DB. Skip sync."
+        )
+        return
 
     is_payment_account = instance.account.is_payment
 
@@ -97,40 +93,48 @@ def _sync_contract_payment_for_entry(instance, installment_order_id=None):
         is_payment_account and (bank_transaction is None or sort_dir != 'withdraw')
     )
 
+    contract_payment = (
+        ContractPayment.objects.using('default')
+        .select_for_update(of=('self',))
+        .select_related('installment_order')
+        .filter(accounting_entry=instance)
+        .first()
+    )
+
     if is_valid_payment:
         creator = bank_transaction.creator if bank_transaction else None
         deal_date = bank_transaction.deal_date if bank_transaction else None
-        defaults = {
-            'project': instance.project,
-            'contract': instance.contract,
-            'deal_date': deal_date,
-            'installment_order_id': installment_order_id,
-            'is_payment_mismatch': False,
-            'creator': creator,
-        }
-        contract_payment, created = ContractPayment.objects.using('default').get_or_create(
-            accounting_entry=instance,
-            defaults=defaults
-        )
-
-        update_fields = []
-        if not created:
-            # project 동기화 (데이터 정합성)
+        if contract_payment is None:
+            ContractPayment.objects.using('default').create(
+                accounting_entry=instance,
+                project=instance.project,
+                contract=instance.contract,
+                deal_date=deal_date,
+                installment_order_id=installment_order_id,
+                is_payment_mismatch=False,
+                creator=creator,
+            )
+        else:
+            update_fields = []
             if contract_payment.project_id != instance.project_id:
                 contract_payment.project = instance.project
                 update_fields.append('project')
 
-            # contract 동기화
             if contract_payment.contract_id != instance.contract_id:
                 contract_payment.contract = instance.contract
                 update_fields.append('contract')
 
-            # installment_order 동기화
             if installment_order_id and contract_payment.installment_order_id != installment_order_id:
                 contract_payment.installment_order_id = installment_order_id
                 update_fields.append('installment_order')
+            elif (
+                contract_payment.installment_order_id
+                and contract_payment.installment_order
+                and contract_payment.installment_order.project_id != instance.project_id
+            ):
+                contract_payment.installment_order = None
+                update_fields.append('installment_order')
 
-            # deal_date 동기화
             if bank_transaction and contract_payment.deal_date != bank_transaction.deal_date:
                 contract_payment.deal_date = bank_transaction.deal_date
                 update_fields.append('deal_date')
@@ -142,24 +146,27 @@ def _sync_contract_payment_for_entry(instance, installment_order_id=None):
             if update_fields:
                 contract_payment.save(update_fields=update_fields + ['updated_at'])
     else:
-        try:
-            contract_payment = instance.contract_payment
-        except ContractPayment.DoesNotExist:
+        if contract_payment is None:
             return
 
         update_fields = []
 
-        # project 동기화 (데이터 정합성)
         if contract_payment.project_id != instance.project_id:
             contract_payment.project = instance.project
             update_fields.append('project')
 
-        # contract 동기화
         if contract_payment.contract_id != instance.contract_id:
             contract_payment.contract = instance.contract
             update_fields.append('contract')
 
-        # deal_date 동기화 (bank_transaction은 위에서 이미 조회됨)
+        if (
+            contract_payment.installment_order_id
+            and contract_payment.installment_order
+            and contract_payment.installment_order.project_id != instance.project_id
+        ):
+            contract_payment.installment_order = None
+            update_fields.append('installment_order')
+
         if bank_transaction and contract_payment.deal_date != bank_transaction.deal_date:
             contract_payment.deal_date = bank_transaction.deal_date
             update_fields.append('deal_date')

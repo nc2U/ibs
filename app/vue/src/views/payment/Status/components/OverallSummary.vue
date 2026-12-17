@@ -22,7 +22,9 @@ const contAggregate = computed(() => payStore.ledgerOverallSummary?.aggregate)
 const sumUniqueByPayTime = (selector: (order: QSPO) => number) => {
   const seenPayTimes = new Set<number | string>()
   return payOrderList.value.reduce((acc, order) => {
-    const key = order.pay_time ?? `pk-${order.pk ?? ''}`
+    const key = order.type_sort
+      ? `${order.type_sort}-${order.pay_time ?? order.pk ?? ''}`
+      : (order.pay_time ?? `pk-${order.pk ?? ''}`)
     if (seenPayTimes.has(key)) return acc
     seenPayTimes.add(key)
     return acc + selector(order)

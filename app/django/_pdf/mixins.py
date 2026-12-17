@@ -137,7 +137,7 @@ class PdfExportMixin(LoginRequiredMixin, View):
                 if isinstance(e, ValueError) and "forbidden" in str(e):
                     raise
                 raise ValueError(f"Invalid file URL: {url}")
-            return _base_fetcher(url, *args, **kwargs)
+            return _base_fetcher(resolved.as_uri(), *args, **kwargs)
 
         if scheme in ('http', 'https'):
             hostname = (parsed.hostname or '').strip('.').lower()
@@ -173,19 +173,31 @@ class PdfExportMixin(LoginRequiredMixin, View):
                     if cls._is_blocked_ip(resolved_ip):
                         raise ValueError(f"Access to internal network URL {url} is forbidden.")
 
-            resp = requests.get(url, timeout=(5, 10), allow_redirects=False)
-            if 300 <= resp.status_code < 400 and resp.headers.get('Location'):
-                if redirects_left <= 0:
-                    raise ValueError(f"Too many redirects for {url} is forbidden.")
-                next_url = urljoin(url, resp.headers['Location'])
-                return cls.safe_url_fetcher(next_url, _redirects_left=redirects_left - 1, **kwargs)
-            resp.raise_for_status()
-            content_type = resp.headers.get('Content-Type', 'application/octet-stream')
-            mime_type = content_type.split(';', 1)[0].strip()
+            with requests.get(url, timeout=(5, 10), allow_redirects=False, stream=True) as resp:
+                if 300 <= resp.status_code < 400 and resp.headers.get('Location'):
+                    if redirects_left <= 0:
+                        raise ValueError(f"Too many redirects for {url} is forbidden.")
+                    next_url = urljoin(url, resp.headers['Location'])
+                    return cls.safe_url_fetcher(next_url, _redirects_left=redirects_left - 1, **kwargs)
+                resp.raise_for_status()
+                max_bytes = 10 * 1024 * 1024
+                chunks = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"Response size exceeds limit for {url}.")
+                    chunks.append(chunk)
+                content_type = resp.headers.get('Content-Type', 'application/octet-stream')
+                mime_type = content_type.split(';', 1)[0].strip()
+                encoding = resp.encoding
+                content = b''.join(chunks)
             return {
-                'string': resp.content,
+                'string': content,
                 'mime_type': mime_type,
-                'encoding': resp.encoding,
+                'encoding': encoding,
             }
 
         return _base_fetcher(url, *args, **kwargs)
@@ -212,9 +224,8 @@ class PdfExportMixin(LoginRequiredMixin, View):
         encoded_filename = quote(clean_filename)
 
         # RFC 6266: ASCII fallback 파일명 생성 (헤더 깨짐 방지)
-        ascii_name = clean_filename.encode('ascii', 'ignore').decode('ascii').strip()
-        if not ascii_name or ascii_name == '.pdf':
-            ascii_name = 'download.pdf'
+        ascii_base = clean_filename[:-4].encode('ascii', 'ignore').decode('ascii').strip(' .-')
+        ascii_name = f'{ascii_base}.pdf' if re.search(r'[A-Za-z0-9]', ascii_base) else 'download.pdf'
 
         response = HttpResponse(pdf_bytes, content_type='application/pdf')
         response['Content-Disposition'] = (

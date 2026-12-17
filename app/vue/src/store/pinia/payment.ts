@@ -121,6 +121,7 @@ export const usePayment = defineStore('payment', () => {
     if (payload.sales_price__unit_type)
       params.append('sales_price__unit_type', payload.sales_price__unit_type.toString())
     if (payload.pay_order) params.append('pay_order', payload.pay_order.toString())
+    params.append('limit', '100')
 
     url += params.toString()
 
@@ -180,6 +181,7 @@ export const usePayment = defineStore('payment', () => {
     if (payload.sales_price__unit_type)
       params.append('sales_price__unit_type', payload.sales_price__unit_type.toString())
     if (payload.pay_order) params.append('pay_order', payload.pay_order.toString())
+    params.append('limit', '100')
 
     url += params.toString()
 
@@ -535,8 +537,10 @@ export const usePayment = defineStore('payment', () => {
         `/ledger/project-composite-transaction/${bankTransactionId}/`,
         payload,
       )
-      // 계약 납부 목록 리프레시 (payload에 project가 있는 경우에만)
-      await fetchLedgerPaymentList(ledgerPaymentFilter.value)
+      // 계약 납부 목록 리프레시 (프로젝트/계약 필터가 있는 경우에만)
+      if (ledgerPaymentFilter.value.project || ledgerPaymentFilter.value.contract) {
+        await fetchLedgerPaymentList(ledgerPaymentFilter.value)
+      }
       message('success', '', '계약 납부가 수정되었습니다.')
       return response.data
     } catch (err: unknown) {
@@ -593,7 +597,7 @@ export const usePayment = defineStore('payment', () => {
    */
   const fetchBankTransactionDetail = async (bankTransactionId: number): Promise<ProBankTrans> => {
     try {
-      const response = await api.get(`/ledger/project-bank-transaction/${bankTransactionId}/`)
+      const response = await api.get(`/ledger/project-transaction/${bankTransactionId}/`)
       return response.data
     } catch (err: unknown) {
       errorHandle(err)

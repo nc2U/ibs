@@ -415,7 +415,9 @@ const buildUpdatePayload = (): ContractPaymentPayload => {
         installment_order: removeCont.value ? null : entry.installment_order!,
       }
 
-      baseEntry.contract = removeCont.value ? null : props.contract?.pk || null
+      baseEntry.contract = removeCont.value
+        ? null
+        : (entry.contract ?? props.contract?.pk ?? null)
 
       if (entry.pk) {
         baseEntry.pk = entry.pk
