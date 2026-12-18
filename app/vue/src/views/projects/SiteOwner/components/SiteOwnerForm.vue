@@ -113,24 +113,27 @@ const onSubmit = (event: Event) => {
     validated.value = true
   } else {
     if (canSiteManage.value) multiSubmit(form)
-    else refAlertModal.value.callModal()
+    else refAlertModal.value?.callModal()
     validated.value = false
   }
 }
 
 const multiSubmit = (multiPayload: SiteOwnerFormData) => {
-  emit('multi-submit', multiPayload as unknown as SiteOwner)
+  emit('multi-submit', {
+    ...multiPayload,
+    date_of_birth: multiPayload.date_of_birth || null,
+  } as unknown as SiteOwner)
 }
 
 const deleteObject = () => {
   if (!props.owner?.pk || !props.owner?.project) return
   emit('on-delete', { pk: props.owner.pk, project: props.owner.project })
-  refDelModal.value.close()
+  refDelModal.value?.close()
 }
 
 const deleteConfirm = () => {
-  if (canSiteDelete.value) refDelModal.value.callModal()
-  else refAlertModal.value.callModal()
+  if (canSiteDelete.value) refDelModal.value?.callModal()
+  else refAlertModal.value?.callModal()
 }
 
 const dataSetup = () => {

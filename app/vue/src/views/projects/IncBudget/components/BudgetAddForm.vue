@@ -23,7 +23,7 @@ export interface UType {
 }
 
 const { can, PERM } = usePerms()
-const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE))
+const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE) || can(PERM.LEDGER_UPDATE) || can(PERM.LEDGER_MANAGE))
 
 const accountList = inject<AccItem[]>('accountList')
 const orderGroups = inject<OGroup[]>('orderGroups')

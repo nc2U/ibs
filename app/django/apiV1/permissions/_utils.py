@@ -19,13 +19,15 @@ def _parse_bounded_int(val):
 def get_project_pk_from_request(request, view):
     """요청으로부터 프로젝트 PK(정수)를 안전하게 추출합니다."""
     method = getattr(request, 'method', 'GET')
+    is_safe = method in ('GET', 'HEAD', 'OPTIONS')
     # SAFE_METHODS(GET/HEAD/OPTIONS)에서는 요청 본문(request.data)을 무시하여 쿼리-본문 불일치 IDOR 차단
-    if method in ('GET', 'HEAD', 'OPTIONS'):
+    if is_safe:
         data = {}
     else:
         raw_data = getattr(request, 'data', {}) if hasattr(request, 'data') else {}
         data = raw_data if isinstance(raw_data, dict) else {}
-    query_params = getattr(request, 'query_params', {}) if hasattr(request, 'query_params') else {}
+    # 쓰기 요청에서는 타 프로젝트 키 스푸핑을 막기 위해 query_params 폴백을 사용하지 않음
+    query_params = (getattr(request, 'query_params', {}) if is_safe and hasattr(request, 'query_params') else {}) or {}
     kwargs = getattr(view, 'kwargs', {}) or {}
 
     model = None
@@ -35,9 +37,14 @@ def get_project_pk_from_request(request, view):
     elif hasattr(view, 'serializer_class') and hasattr(getattr(view.serializer_class, 'Meta', None), 'model'):
         model = view.serializer_class.Meta.model
 
+    model_field_names = None
     has_direct_project_field = True
     if model is not None:
-        has_direct_project_field = any(f.name == 'project' for f in model._meta.fields)
+        model_field_names = {f.name for f in model._meta.fields}
+        has_direct_project_field = 'project' in model_field_names
+
+    def _has_field(field_name: str) -> bool:
+        return model_field_names is None or field_name in model_field_names
 
     pk = kwargs.get('project') or kwargs.get('project_id')
     if pk is None and has_direct_project_field:
@@ -45,7 +52,7 @@ def get_project_pk_from_request(request, view):
             (data.get('project') if isinstance(data, dict) else None)
             or query_params.get('project')
         )
-    if pk is None:
+    if pk is None and is_safe:
         pk = (
             query_params.get('building_unit__project')
             or query_params.get('sales_price__project')
@@ -54,6 +61,8 @@ def get_project_pk_from_request(request, view):
             or query_params.get('contract__project')
             or query_params.get('period__project')
             or query_params.get('sales_person__team__agency__project')
+            or query_params.get('site__project')
+            or query_params.get('site_owner__project')
         )
     if pk is None and (getattr(view, 'basename', None) == 'project' or view.__class__.__name__ == 'ProjectViewSet'):
         pk = kwargs.get('pk')
@@ -64,63 +73,63 @@ def get_project_pk_from_request(request, view):
             return parsed_pk
 
     # building_unit 기반 프로젝트 ID 역추적 (items.HouseUnit 등)
-    bldg_pk = (
+    bldg_pk = _parse_bounded_int(
         (data.get('building_unit') if isinstance(data, dict) else None)
         or query_params.get('building_unit')
-    )
+    ) if _has_field('building_unit') else None
     if bldg_pk is not None:
         try:
             from items.models import BuildingUnit
-            return BuildingUnit.objects.filter(pk=int(bldg_pk)).values_list('project_id', flat=True).first()
+            return BuildingUnit.objects.filter(pk=bldg_pk).values_list('project_id', flat=True).first()
         except Exception:
             pass
 
     # unit_type 기반 프로젝트 ID 역추적
-    ut_pk = (
+    ut_pk = _parse_bounded_int(
         (data.get('unit_type') if isinstance(data, dict) else None)
         or query_params.get('unit_type')
-    )
+    ) if _has_field('unit_type') else None
     if ut_pk is not None:
         try:
             from items.models import UnitType
-            return UnitType.objects.filter(pk=int(ut_pk)).values_list('project_id', flat=True).first()
+            return UnitType.objects.filter(pk=ut_pk).values_list('project_id', flat=True).first()
         except Exception:
             pass
 
     # contract 기반 프로젝트 ID 역추적
-    contract_pk = (
+    contract_pk = _parse_bounded_int(
         (data.get('contract') if isinstance(data, dict) else None)
         or query_params.get('contract')
-    )
+    ) if _has_field('contract') else None
     if contract_pk is not None:
         try:
             from contract.models import Contract
-            return Contract.objects.filter(pk=int(contract_pk)).values_list('project_id', flat=True).first()
+            return Contract.objects.filter(pk=contract_pk).values_list('project_id', flat=True).first()
         except Exception:
             pass
 
     # house_unit 기반 프로젝트 ID 역추적 (미계약 ContractPrice 등)
-    hu_pk = (
+    hu_pk = _parse_bounded_int(
         (data.get('house_unit') if isinstance(data, dict) else None)
         or query_params.get('house_unit')
-    )
+    ) if _has_field('house_unit') else None
     if hu_pk is not None:
         try:
             from items.models import HouseUnit
-            return HouseUnit.objects.filter(pk=int(hu_pk)).values_list('unit_type__project_id', flat=True).first()
+            return HouseUnit.objects.filter(pk=hu_pk).values_list('unit_type__project_id', flat=True).first()
         except Exception:
             pass
 
     # contractor 기반 프로젝트 ID 역추적 (ContractFile, ContractDocument, Address, Contact, ConsultationLogs 등)
-    contractor_pk = (
+    contractor_pk = _parse_bounded_int(
         view.kwargs.get('contractor_id')
         or (data.get('contractor') if isinstance(data, dict) else None)
         or query_params.get('contractor')
-    )
+    ) if (_has_field('contractor') or 'contractor_id' in view.kwargs) else None
     if contractor_pk is not None:
         try:
             from contract.models import Contractor
-            c_obj = Contractor.objects.select_related('contract', 'prev_contract').filter(pk=int(contractor_pk)).first()
+            c_obj = Contractor.objects.select_related('contract', 'prev_contract').filter(pk=contractor_pk).first()
             if c_obj:
                 if c_obj.contract_id and c_obj.contract:
                     return c_obj.contract.project_id
@@ -130,17 +139,17 @@ def get_project_pk_from_request(request, view):
             pass
 
     # contract_document 기반 프로젝트 ID 역추적 (ContractDocumentFile 등)
-    cd_pk = (
+    cd_pk = _parse_bounded_int(
         view.kwargs.get('contract_document_id')
         or (data.get('contract_document') if isinstance(data, dict) else None)
         or query_params.get('contract_document')
-    )
+    ) if (_has_field('contract_document') or 'contract_document_id' in view.kwargs) else None
     if cd_pk is not None:
         try:
             from contract.models import ContractDocument
             cd_obj = ContractDocument.objects.select_related(
                 'contractor__contract', 'contractor__prev_contract'
-            ).filter(pk=int(cd_pk)).first()
+            ).filter(pk=cd_pk).first()
             if cd_obj and cd_obj.contractor:
                 if cd_obj.contractor.contract_id and cd_obj.contractor.contract:
                     return cd_obj.contractor.contract.project_id
@@ -150,75 +159,76 @@ def get_project_pk_from_request(request, view):
             pass
 
     # sales.SalesAgency 기반 프로젝트 ID 역추적
-    agency_pk = (
+    agency_pk = _parse_bounded_int(
         (data.get('agency') if isinstance(data, dict) else None)
         or query_params.get('agency')
-    )
+    ) if _has_field('agency') else None
     if agency_pk is not None:
         try:
             from sales.models import SalesAgency
-            return SalesAgency.objects.filter(pk=int(agency_pk)).values_list('project_id', flat=True).first()
+            return SalesAgency.objects.filter(pk=agency_pk).values_list('project_id', flat=True).first()
         except Exception:
             pass
 
     # sales.SalesTeam 기반 프로젝트 ID 역추적
-    team_pk = (
+    team_pk = _parse_bounded_int(
         (data.get('team') if isinstance(data, dict) else None)
         or query_params.get('team')
-    )
+    ) if _has_field('team') else None
     if team_pk is not None:
         try:
             from sales.models import SalesTeam
-            return SalesTeam.objects.filter(pk=int(team_pk)).values_list('agency__project_id', flat=True).first()
+            return SalesTeam.objects.filter(pk=team_pk).values_list('agency__project_id', flat=True).first()
         except Exception:
             pass
 
     # sales.SalesPerson 기반 프로젝트 ID 역추적
-    sp_pk = (
+    sp_pk = _parse_bounded_int(
         (data.get('sales_person') if isinstance(data, dict) else None)
         or query_params.get('sales_person')
-    )
+    ) if _has_field('sales_person') else None
     if sp_pk is not None:
         try:
             from sales.models import SalesPerson
-            return SalesPerson.objects.filter(pk=int(sp_pk)).values_list('team__agency__project_id', flat=True).first()
+            return SalesPerson.objects.filter(pk=sp_pk).values_list('team__agency__project_id', flat=True).first()
         except Exception:
             pass
 
     # sales.SettlementPeriod 기반 프로젝트 ID 역추적
-    period_pk = (
+    period_pk = _parse_bounded_int(
         (data.get('period') if isinstance(data, dict) else None)
         or query_params.get('period')
-    )
+    ) if _has_field('period') else None
     if period_pk is not None:
         try:
             from sales.models import SettlementPeriod
-            return SettlementPeriod.objects.filter(pk=int(period_pk)).values_list('project_id', flat=True).first()
+            return SettlementPeriod.objects.filter(pk=period_pk).values_list('project_id', flat=True).first()
         except Exception:
             pass
 
     # project.Site 기반 프로젝트 ID 역추적 (SiteOwnshipRelationship 등)
-    site_pk = (
+    site_pk = _parse_bounded_int(
         (data.get('site') if isinstance(data, dict) else None)
         or query_params.get('site')
-    )
+    ) if _has_field('site') else None
     if site_pk is not None:
         try:
             from project.models import Site
-            return Site.objects.filter(pk=int(site_pk)).values_list('project_id', flat=True).first()
+            return Site.objects.filter(pk=site_pk).values_list('project_id', flat=True).first()
         except Exception:
             pass
 
     # project.SiteOwner 기반 프로젝트 ID 역추적 (SiteOwnshipRelationship, SiteOwnerConsultationLogs 등)
-    site_owner_pk = (
-        (data.get('site_owner') if isinstance(data, dict) else None)
-        or (data.get('owner') if isinstance(data, dict) else None)
-        or query_params.get('site_owner')
+    site_owner_pk = _parse_bounded_int(
+        (data.get('site_owner') if isinstance(data, dict) and _has_field('site_owner') else None)
+        or (data.get('owner') if isinstance(data, dict) and _has_field('owner') else None)
+        or (query_params.get('site_owner') if _has_field('site_owner') else None)
+        or (query_params.get('owner') if _has_field('owner') else None)
     )
     if site_owner_pk is not None:
         try:
             from project.models import SiteOwner
-            return SiteOwner.objects.filter(pk=int(site_owner_pk)).values_list('project_id', flat=True).first()
+            return SiteOwner.objects.filter(pk=site_owner_pk).values_list('project_id', flat=True).first()
         except Exception:
             pass
 
@@ -226,7 +236,7 @@ def get_project_pk_from_request(request, view):
     sp_price_pk = _parse_bounded_int(
         (data.get('sales_price') if isinstance(data, dict) else None)
         or query_params.get('sales_price')
-    )
+    ) if _has_field('sales_price') else None
     if sp_price_pk is not None:
         try:
             from payment.models import SalesPriceByGT
@@ -238,7 +248,7 @@ def get_project_pk_from_request(request, view):
     pay_order_pk = _parse_bounded_int(
         (data.get('pay_order') if isinstance(data, dict) else None)
         or query_params.get('pay_order')
-    )
+    ) if _has_field('pay_order') else None
     if pay_order_pk is not None:
         try:
             from payment.models import InstallmentPaymentOrder
@@ -247,7 +257,7 @@ def get_project_pk_from_request(request, view):
             pass
 
     # 직접 project 필드가 없는 모델의 안전한 목록 조회(GET/HEAD/OPTIONS, detail pk 없음) 시에만 ?project= 폴백
-    if not has_direct_project_field and method in ('GET', 'HEAD', 'OPTIONS') and 'pk' not in kwargs:
+    if not has_direct_project_field and is_safe and 'pk' not in kwargs:
         parsed_q_proj = _parse_bounded_int(query_params.get('project'))
         if parsed_q_proj is not None:
             return parsed_q_proj
@@ -347,6 +357,40 @@ def get_project_ids_with_permission(user, required_perm: str):
             pk__in=allowed_ip_ids,
             project__isnull=False,
         ).values_list('project__id', flat=True)
+    )
+
+
+def get_member_project_ids(user):
+    """사용자가 멤버십(상위 워크스페이스 상속 포함)을 보유한 비잠금(status != '9') IBS 프로젝트 PK 목록을 반환합니다."""
+    if not user or not user.is_authenticated:
+        return []
+
+    from work.models.project import IssueProject as _IssueProject
+    direct_ip_ids = set(
+        _IssueProject.objects.filter(members__user=user).values_list('pk', flat=True)
+    )
+    if not direct_ip_ids:
+        return []
+
+    candidate_ip_ids = set(direct_ip_ids)
+    frontier = list(direct_ip_ids)
+    while frontier:
+        child_ids = list(
+            _IssueProject.objects.filter(
+                parent_id__in=frontier,
+                is_inherit_members=True,
+            ).exclude(pk__in=candidate_ip_ids).values_list('pk', flat=True)
+        )
+        if not child_ids:
+            break
+        candidate_ip_ids.update(child_ids)
+        frontier = child_ids
+
+    return list(
+        _IssueProject.objects.filter(
+            pk__in=candidate_ip_ids,
+            project__isnull=False,
+        ).exclude(status='9').values_list('project__id', flat=True)
     )
 
 

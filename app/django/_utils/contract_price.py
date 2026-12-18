@@ -226,13 +226,17 @@ def get_contract_price(contract, houseunit=None, is_set=False):
         if budget and budget.average_price:
             return budget.average_price, 0, 0, 0
     else:
-        try:
-            budget = ProjectIncBudget.objects.get(project=contract.project, order_group=contract.order_group,
-                                                  unit_type=contract.unit_type)
-            if budget and budget.average_price:
-                return budget.average_price, 0, 0, 0
-        except (ProjectIncBudget.DoesNotExist, AttributeError) as e:
-            logger.debug("ProjectIncBudget 조회 실패 폴백: %s", e)
+        budget = (
+            ProjectIncBudget.objects.filter(
+                project=contract.project,
+                order_group=contract.order_group,
+                unit_type=contract.unit_type,
+            )
+            .order_by('id')
+            .first()
+        )
+        if budget and budget.average_price:
+            return budget.average_price, 0, 0, 0
     try:
         if contract.unit_type and contract.unit_type.average_price:
             return contract.unit_type.average_price, 0, 0, 0

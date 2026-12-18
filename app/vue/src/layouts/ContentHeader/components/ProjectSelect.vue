@@ -26,7 +26,9 @@ const loadProject = async () => {
   const targetId = urlId || projStore.currentProject
   const allowedIds = projSelectList.value.map(p => p.value)
 
-  if (targetId && allowedIds.includes(targetId)) await projStore.fetchProject(targetId)
+  if (targetId && allowedIds.includes(targetId) && projStore.project?.pk !== targetId) {
+    await projStore.fetchProject(targetId)
+  }
 }
 
 // 1. 초기 데이터 로드 및 초기 프로젝트 설정

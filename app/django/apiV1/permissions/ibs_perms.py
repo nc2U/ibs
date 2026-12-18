@@ -2,7 +2,9 @@ from django.db.utils import DataError
 from rest_framework import permissions, exceptions
 
 from apiV1.permissions._utils import (get_project_pk_from_request, resolve_issue_project,
-                                      is_project_locked, is_project_closed)
+                                      is_project_locked, is_project_closed,
+                                      _parse_bounded_int, get_issue_project_ids_with_permission,
+                                      get_member_project_ids)
 from apiV1.permissions.work_perms import ProjectPermission
 
 
@@ -284,6 +286,23 @@ class IbsModulePermission(ProjectPermission):
         project_pk = get_project_pk_from_request(request, view)
         issue_project = self._resolve_project_issue_project(project_pk, request) if project_pk else None
 
+        # 0. ProjectViewSet 생성 시 대상 issue_project 잠금/닫힘/HQ(type='1') 차단
+        if (
+            getattr(view, 'basename', None) == 'project' or view.__class__.__name__ == 'ProjectViewSet'
+        ) and request.method == 'POST':
+            raw_ip = request.data.get('issue_project') if isinstance(getattr(request, 'data', None), dict) else None
+            ip_pk = _parse_bounded_int(raw_ip) if '_parse_bounded_int' in globals() else None
+            if raw_ip is not None and ip_pk is None:
+                from ._utils import _parse_bounded_int as _pbi
+                ip_pk = _pbi(raw_ip)
+            if ip_pk is not None:
+                from work.models.project import IssueProject as _IssueProject
+                target_ip = _IssueProject.objects.filter(pk=ip_pk).first()
+                if is_project_locked(target_ip) or is_project_closed(target_ip):
+                    return False
+                if target_ip and target_ip.type == '1' and not request.user.is_superuser:
+                    return False
+
         # 1-A. 잠금보관(9) 워크스페이스는 슈퍼유저를 포함하여 비즈니스 데이터 접근 전면 차단
         if is_project_locked(issue_project):
             return False
@@ -309,6 +328,15 @@ class IbsModulePermission(ProjectPermission):
         # 5. list 또는 단일 객체 액션(detail=True 포함) / 안전 메서드 + project 미지정 → has_object_permission 또는 Row-Level Security 에서 필터링 및 검증
         action = getattr(view, 'action', None)
         if not project_pk:
+            if required_perm == 'project.create' and request.method == 'POST':
+                from work.models.project import IssueProject as _IssueProject, Member as _Member
+                has_direct = _Member.objects.filter(
+                    user=request.user,
+                    roles__permissions__code='project.create',
+                ).exclude(project__status__in=('2', '9')).exists()
+                if has_direct:
+                    return True
+                return bool(get_issue_project_ids_with_permission(request.user, 'project.create'))
             if (
                 getattr(view, 'detail', False)
                 or 'pk' in getattr(view, 'kwargs', {})
@@ -322,7 +350,11 @@ class IbsModulePermission(ProjectPermission):
         if not issue_project:
             return False
 
-        # 7. 권한 코드 검사
+        # 7. 멤버 전용 읽기 센티넬 또는 권한 코드 검사
+        if required_perm == 'project.member_read':
+            return issue_project.members.filter(user=request.user).exists() or (
+                project_pk in get_member_project_ids(request.user)
+            )
         user_perms = set(issue_project.get_user_permissions(request.user))
         return _has_required_perm(required_perm, user_perms)
 
@@ -507,9 +539,13 @@ class IbsModulePermission(ProjectPermission):
         if not issue_project:
             return False
 
-        user_perms = set(issue_project.get_user_permissions(request.user))
-
         if not required_perm:
             return request.method in permissions.SAFE_METHODS
 
+        if required_perm == 'project.member_read':
+            return issue_project.members.filter(user=request.user).exists() or (
+                project_pk is not None and project_pk in get_member_project_ids(request.user)
+            )
+
+        user_perms = set(issue_project.get_user_permissions(request.user))
         return _has_required_perm(required_perm, user_perms)

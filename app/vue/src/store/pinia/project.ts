@@ -22,13 +22,21 @@ export const useProject = defineStore('project', () => {
   // states & getters
   const projectList = ref<Project[]>([])
   const projectsCount = ref(0)
-  const allowed_projects = computed(() => {
-    return workStore.myProjects.map(mp => mp.pk)
-  })
+  const allowedIpIds = computed(() => new Set(workStore.myProjects.map(mp => mp.pk)))
+  const allowed_projects = computed(() =>
+    workStore.myProjects
+      .map(mp => mp.project)
+      .filter((pk): pk is number => pk !== null && pk !== undefined),
+  )
   const projSelect = computed(() => {
-    const getProject = accountStore.superAuth
-      ? projectList.value
-      : projectList.value.filter((p: Project) => allowed_projects.value.includes(p.pk || 0))
+    const getProject =
+      accountStore.superAuth || accountStore.workManager
+        ? projectList.value
+        : projectList.value.filter(
+            (p: Project) =>
+              (p.pk && allowed_projects.value.includes(p.pk)) ||
+              (p.issue_project && allowedIpIds.value.has(p.issue_project)),
+          )
 
     return getProject.map((p: Project) => ({ value: p.pk, label: p.name }))
   })
@@ -40,7 +48,7 @@ export const useProject = defineStore('project', () => {
   // actions
   const fetchProjectList = (status: '' | '1' | '9' = '1') =>
     api
-      .get(`/project/?issue_project__status=${status}`)
+      .get(`/project/?issue_project__status=${status}&limit=500`)
       .then(res => {
         projectList.value = res.data.results
         projectsCount.value = res.data.count
@@ -49,17 +57,22 @@ export const useProject = defineStore('project', () => {
 
   // states & getters
   const project = ref<Project | null>(null)
+  const isProjectClosed = computed(() => workStore.currentProject?.status === '2')
 
   const currentProject = computed(
     () => project.value?.pk || Number(localStorage.getItem('curr-project')),
   )
 
+  let pendingProjectFetch: { pk: number; promise: Promise<void> } | null = null
+
   // actions
-  const fetchProject = (pk: number) =>
-    api
+  const fetchProject = (pk: number) => {
+    if (pendingProjectFetch && pendingProjectFetch.pk === pk) {
+      return pendingProjectFetch.promise
+    }
+    const promise = api
       .get(`/project/${pk}/`)
       .then(async res => {
-        project.value = res.data
         if (res.data.issue_project_slug) {
           await workStore.fetchIssueProject(res.data.issue_project_slug)
         } else {
@@ -67,11 +80,26 @@ export const useProject = defineStore('project', () => {
           permStore.setProjectPermissions([])
           permStore.setProjectRole(null)
         }
+        project.value = res.data
       })
       .catch(err => errorHandle(err))
+      .finally(() => {
+        if (pendingProjectFetch?.pk === pk) {
+          pendingProjectFetch = null
+        }
+      })
+    pendingProjectFetch = { pk, promise }
+    return promise
+  }
 
   const removeProject = () => {
+    pendingProjectFetch = null
     project.value = null
+    proIncBudgetList.value = []
+    proOutBudgetList.value = []
+    statusOutBudgetList.value = []
+    execAmountList.value = []
+    ledgerExecAmountList.value = []
     workStore.removeIssueProject()
     permStore.setProjectPermissions([])
     permStore.setProjectRole(null)
@@ -223,7 +251,7 @@ export const useProject = defineStore('project', () => {
   // actions
   const fetchStatusOutBudgetList = (project: number, useLedger = false) =>
     api
-      .get(`/status-budget/?project=${project}&use_ledger=${useLedger}`)
+      .get(`/status-budget/?project=${project}&use_ledger=${useLedger}&limit=500`)
       .then(res => (statusOutBudgetList.value = res.data.results))
       .catch(err => errorHandle(err))
 
@@ -249,7 +277,7 @@ export const useProject = defineStore('project', () => {
   // actions
   const fetchExecAmountList = (project: number, date = '', useLedger = false) =>
     api
-      .get(`/exec-amount/?project=${project}&date=${date}&use_ledger=${useLedger}`)
+      .get(`/exec-amount/?project=${project}&date=${date}&use_ledger=${useLedger}&limit=500`)
       .then(res => {
         if (useLedger) {
           ledgerExecAmountList.value = res.data.results
@@ -268,6 +296,7 @@ export const useProject = defineStore('project', () => {
     fetchProjectList,
 
     project,
+    isProjectClosed,
     currentProject,
     fetchProject,
     removeProject,

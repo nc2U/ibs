@@ -182,8 +182,7 @@ const directBalance = async (val: boolean) => {
 
 const dataSetup = async (pk: number) => {
   if (!canAccessProject(pk)) return
-  await Promise.all([
-    fetchProject(pk),
+  const tasks: Promise<unknown>[] = [
     fetchStatusOutBudgetList(pk),
     fetchExecAmountList(pk, date.value),
     fetchProBankAccList(pk),
@@ -196,11 +195,14 @@ const dataSetup = async (pk: number) => {
     fetchDateLedgerTransactionList({ project: pk, date: date.value }),
     fetchProLedgerCalculation(pk),
     fetchProLedgerLastDealDate(pk),
-  ])
+  ]
+  if (projStore.project?.pk !== pk) {
+    tasks.unshift(fetchProject(pk))
+  }
+  await Promise.all(tasks)
 }
 
 const dataReset = () => {
-  projStore.removeProject()
   projStore.statusOutBudgetList = []
   projStore.execAmountList = []
   projStore.ledgerExecAmountList = []

@@ -1,10 +1,12 @@
 import logging
 
+from django.core.files.uploadedfile import UploadedFile
 from django.db import models, transaction
 from rest_framework import serializers
 
 logger = logging.getLogger(__name__)
 
+from apiV1.permissions._utils import _parse_bounded_int
 from apiV1.serializers.accounts import SimpleUserSerializer
 from company.models import Company
 from contract.models import DocumentType, RequiredDocument
@@ -42,9 +44,9 @@ class ProjectSerializer(serializers.ModelSerializer):
     salesbillissue = serializers.SerializerMethodField(read_only=True)
 
     # Write-only fields for unified IssueProject creation
-    sub_name = serializers.CharField(write_only=True, required=False, allow_blank=True)
-    slug = serializers.CharField(write_only=True, required=False, allow_blank=True)
-    desc = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    sub_name = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=100)
+    slug = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=100)
+    desc = serializers.CharField(write_only=True, required=False, allow_blank=True, max_length=5000)
     slack_notifications_enabled = serializers.BooleanField(write_only=True, required=False, default=False)
     company_id = serializers.IntegerField(write_only=True, required=False, allow_null=True)
 
@@ -59,6 +61,34 @@ class ProjectSerializer(serializers.ModelSerializer):
                   'num_legal_parking', 'num_planed_parking', 'salesbillissue',
                   'sub_name', 'slug', 'desc', 'slack_notifications_enabled', 'company_id')
 
+    def validate(self, attrs):
+        start_year = attrs.get('start_year')
+        if start_year not in (None, ''):
+            try:
+                year_int = int(start_year)
+            except (TypeError, ValueError):
+                raise serializers.ValidationError({'start_year': '사업개시년도는 YYYY 형식의 숫자여야 합니다.'})
+            if not (1900 <= year_int <= 2100):
+                raise serializers.ValidationError({'start_year': '사업개시년도는 1900년 이상 2100년 이하이어야 합니다.'})
+
+        cp_months = attrs.get('construction_period_months')
+        if cp_months is not None and not (1 <= cp_months <= 600):
+            raise serializers.ValidationError({'construction_period_months': '공사기간은 1개월 이상 600개월 이하이어야 합니다.'})
+
+        for field_name in (
+            'order', 'num_unit', 'buy_land_extent', 'scheme_land_extent', 'donation_land_extent',
+            'on_floor_area', 'under_floor_area', 'total_floor_area', 'build_area',
+            'floor_area_ratio', 'num_legal_parking', 'num_planed_parking',
+        ):
+            val = attrs.get(field_name)
+            if val is not None and val < 0:
+                raise serializers.ValidationError({field_name: '0 이상의 값만 입력할 수 있습니다.'})
+
+        btl = attrs.get('build_to_land_ratio')
+        if btl is not None and (btl < 0 or btl > 100):
+            raise serializers.ValidationError({'build_to_land_ratio': '건폐율은 0 이상 100 이하이어야 합니다.'})
+        return attrs
+
     def get_salesbillissue(self, obj):
         issue_proj = getattr(obj, 'issue_project', None)
         if issue_proj and issue_proj.status == '9':
@@ -68,7 +98,11 @@ class ProjectSerializer(serializers.ModelSerializer):
         if not user or not user.is_authenticated:
             return None
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
-            if not issue_proj or 'notice.read' not in issue_proj.get_user_permissions(user):
+            readable_ids = self.context.get('readable_notice_project_ids')
+            if readable_ids is not None:
+                if not issue_proj or issue_proj.pk not in readable_ids:
+                    return None
+            elif not issue_proj or 'notice.read' not in issue_proj.get_user_permissions(user):
                 return None
         bill = getattr(obj, 'salesbillissue', None)
         if bill is None:
@@ -113,46 +147,11 @@ class ProjectSerializer(serializers.ModelSerializer):
 
     def _sync_required_documents(self, project):
         """
-        프로젝트의 필요 서류를 DocumentType과 동기화
-
-        1. 기존 서류의 필드 업데이트 (sort, quantity, require_type, description)
-        2. 새로운 기본 서류 추가
-        3. 비활성화된 서류는 그대로 유지 (이미 제출된 서류가 있을 수 있음)
-
-        Args:
-            project: Project 인스턴스
+        프로젝트의 필요 서류를 DocumentType과 동기화 (insert-only: 기존 커스텀 서류 설정 유지)
         """
-        # 현재 프로젝트의 RequiredDocument 조회 (document_type과 함께)
-        existing_docs = RequiredDocument.objects.filter(project=project).select_related('document_type')
-
-        # 기존 문서들의 필드를 DocumentType과 동기화
-        request = self.context.get('request')
-        updator = request.user if request else None
-
-        docs_to_update = []
-        for req_doc in existing_docs:
-            doc_type = req_doc.document_type
-            # DocumentType의 필드가 변경되었는지 확인
-            if (req_doc.sort != doc_type.sort or
-                    req_doc.quantity != doc_type.default_quantity or
-                    req_doc.require_type != doc_type.require_type or
-                    req_doc.description != doc_type.description):
-                req_doc.sort = doc_type.sort
-                req_doc.quantity = doc_type.default_quantity
-                req_doc.require_type = doc_type.require_type
-                req_doc.description = doc_type.description
-                req_doc.updator = updator
-                docs_to_update.append(req_doc)
-
-        # 변경된 문서들 일괄 업데이트 (auto_now 필드인 'updated'는 제외)
-        if docs_to_update:
-            RequiredDocument.objects.bulk_update(
-                docs_to_update,
-                ['sort', 'quantity', 'require_type', 'description', 'updator']
-            )
-
-        # 현재 프로젝트에 등록된 서류 타입 ID들
-        existing_doc_types = set(doc.document_type_id for doc in existing_docs)
+        existing_doc_types = set(
+            RequiredDocument.objects.filter(project=project).values_list('document_type_id', flat=True)
+        )
 
         # 기본 서류 중 아직 없는 것들만 추가
         default_document_types = DocumentType.objects.filter(
@@ -190,8 +189,12 @@ class ProjectSerializer(serializers.ModelSerializer):
         company_id = validated_data.pop('company_id', None)
 
         if issue_project:
+            if issue_project.status in ('2', '9'):
+                raise serializers.ValidationError({'issue_project': '닫힘 또는 잠금 상태의 워크스페이스는 연결할 수 없습니다.'})
+            if issue_project.type == '1':
+                raise serializers.ValidationError({'issue_project': '본사 관리(HQ) 워크스페이스는 프로젝트로 연결할 수 없습니다.'})
             # 기존 워크스페이스와 매칭
-            if hasattr(issue_project, 'project') and issue_project.project:
+            if Project.objects.filter(issue_project=issue_project).exists():
                 raise serializers.ValidationError({"issue_project": "이미 다른 프로젝트와 연결된 워크스페이스입니다."})
             if issue_project.type != '2':
                 issue_project.type = '2'
@@ -199,12 +202,12 @@ class ProjectSerializer(serializers.ModelSerializer):
             # 기본 모듈(Module) 객체 연계 확인 및 생성
             Module.objects.get_or_create(project=issue_project)
         else:
-            # 1. 회사 결정 (전달되었거나 기본 회사 조회)
-            if company_id:
+            # 1. 회사 결정 (명시 전달 시 존재 검증, 미전달 시 기본 회사 조회)
+            if company_id is not None:
                 try:
                     company = Company.objects.get(pk=company_id)
                 except Company.DoesNotExist:
-                    company = Company.objects.filter(is_default=True).first() or Company.objects.order_by('id').first()
+                    raise serializers.ValidationError({'company_id': '존재하지 않는 회사입니다.'})
             else:
                 company = Company.objects.filter(is_default=True).first() or Company.objects.order_by('id').first()
 
@@ -290,6 +293,12 @@ class ProjectIncBudgetSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         project = attrs.get('project') or (self.instance.project if self.instance else None)
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '예산 항목의 프로젝트는 변경할 수 없습니다.'})
+
+        account = attrs.get('account') if 'account' in attrs else (self.instance.account if self.instance else None)
+        account_d2 = attrs.get('account_d2') if 'account_d2' in attrs else (self.instance.account_d2 if self.instance else None)
+        account_d3 = attrs.get('account_d3') if 'account_d3' in attrs else (self.instance.account_d3 if self.instance else None)
         order_group = attrs.get('order_group') if 'order_group' in attrs else (self.instance.order_group if self.instance else None)
         unit_type = attrs.get('unit_type') if 'unit_type' in attrs else (self.instance.unit_type if self.instance else None)
 
@@ -297,6 +306,29 @@ class ProjectIncBudgetSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({'order_group': '차수의 프로젝트가 예산의 프로젝트와 일치하지 않습니다.'})
         if project and unit_type and unit_type.project_id != project.pk:
             raise serializers.ValidationError({'unit_type': '타입의 프로젝트가 예산의 프로젝트와 일치하지 않습니다.'})
+        if account and (account.is_category_only or not account.is_active):
+            raise serializers.ValidationError({'account': '사용 가능한 실거래 계정을 선택해야 합니다.'})
+        if account_d2 and account_d3 and account_d3.d2_id != account_d2.pk:
+            raise serializers.ValidationError({'account_d3': '소분류가 선택한 대분류에 속하지 않습니다.'})
+
+        for field_name in ('average_price', 'budget', 'revised_budget'):
+            val = attrs.get(field_name)
+            if val is not None and val < 0:
+                raise serializers.ValidationError({field_name: '0 이상의 값만 입력할 수 있습니다.'})
+        qty = attrs.get('quantity', self.instance.quantity if self.instance else None)
+        if qty is not None and qty <= 0:
+            raise serializers.ValidationError({'quantity': '수량은 1 이상이어야 합니다.'})
+
+        if project and order_group and unit_type:
+            dup_qs = ProjectIncBudget.objects.filter(
+                project=project,
+                order_group=order_group,
+                unit_type=unit_type,
+            )
+            if self.instance:
+                dup_qs = dup_qs.exclude(pk=self.instance.pk)
+            if dup_qs.exists():
+                raise serializers.ValidationError('해당 프로젝트의 동일 차수 및 타입 수입예산이 이미 존재합니다.')
         return attrs
 
 
@@ -305,6 +337,36 @@ class ProjectOutBudgetSerializer(serializers.ModelSerializer):
         model = ProjectOutBudget
         fields = ('pk', 'project', 'order', 'account', 'account_d2', 'account_d3',
                   'account_opt', 'basis_calc', 'budget', 'revised_budget')
+
+    def validate(self, attrs):
+        project = attrs.get('project') or (self.instance.project if self.instance else None)
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '예산 항목의 프로젝트는 변경할 수 없습니다.'})
+
+        account = attrs.get('account') if 'account' in attrs else (self.instance.account if self.instance else None)
+        account_d2 = attrs.get('account_d2') if 'account_d2' in attrs else (self.instance.account_d2 if self.instance else None)
+        account_d3 = attrs.get('account_d3') if 'account_d3' in attrs else (self.instance.account_d3 if self.instance else None)
+
+        if account:
+            if account.is_category_only or not account.is_active:
+                raise serializers.ValidationError({'account': '사용 가능한 실거래 지출 계정을 선택해야 합니다.'})
+            if account.category != 'expense':
+                raise serializers.ValidationError({'account': '지출 예산에는 비용(expense) 계정만 선택할 수 있습니다.'})
+        if account_d2 and account_d3 and account_d3.d2_id != account_d2.pk:
+            raise serializers.ValidationError({'account_d3': '소분류가 선택한 대분류에 속하지 않습니다.'})
+
+        for field_name in ('order', 'budget', 'revised_budget'):
+            val = attrs.get(field_name)
+            if val is not None and val < 0:
+                raise serializers.ValidationError({field_name: '0 이상의 값만 입력할 수 있습니다.'})
+
+        if project and account:
+            dup_qs = ProjectOutBudget.objects.filter(project=project, account=account)
+            if self.instance:
+                dup_qs = dup_qs.exclude(pk=self.instance.pk)
+            if dup_qs.exists():
+                raise serializers.ValidationError({'account': '해당 프로젝트에 동일 계정 지출예산이 이미 존재합니다.'})
+        return attrs
 
 
 class ProAccountParentSerializer(serializers.ModelSerializer):
@@ -317,11 +379,8 @@ class ProAccountParentSerializer(serializers.ModelSerializer):
 
     @staticmethod
     def get_children_pks(obj):
-        """같은 parent 아래의 하위 계정 pk 목록 (pro_d3s 대체)"""
-        return list(obj.children.filter(
-            is_active=True,
-            is_category_only=False
-        ).values_list('pk', flat=True))
+        """같은 parent 아래의 활성 실거래 하위 계정 pk 목록 (prefetch 캐시 활용)"""
+        return [c.pk for c in obj.children.all() if c.is_active and not c.is_category_only]
 
 
 class ProAccountInBudgetSerializer(serializers.ModelSerializer):
@@ -346,21 +405,34 @@ class ProAccoD3InBudgetSerializer(serializers.ModelSerializer):
 
 
 class StatusOutBudgetSerializer(serializers.ModelSerializer):
-    account = ProAccountInBudgetSerializer()
-    account_d2 = ProAccoD2InBudgetSerializer()
-    account_d3 = ProAccoD3InBudgetSerializer()
+    account = ProAccountInBudgetSerializer(read_only=True)
+    account_d2 = ProAccoD2InBudgetSerializer(read_only=True)
+    account_d3 = ProAccoD3InBudgetSerializer(read_only=True)
 
     class Meta:
         model = ProjectOutBudget
         fields = ('pk', 'project', 'order', 'account', 'account_d2', 'account_d3',
                   'account_opt', 'basis_calc', 'budget', 'revised_budget')
 
+    def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '예산 항목의 프로젝트는 변경할 수 없습니다.'})
+        for field_name in ('order', 'budget', 'revised_budget'):
+            val = attrs.get(field_name)
+            if val is not None and val < 0:
+                raise serializers.ValidationError({field_name: '0 이상의 값만 입력할 수 있습니다.'})
+        return attrs
+
 
 class LedgerExecAmountToBudgetSerializer(serializers.Serializer):
     """ledger 기반 집행금액 Serializer (ProjectAccountingEntry 기반)"""
-    account = serializers.IntegerField()
+    account = serializers.SerializerMethodField()
     all_sum = serializers.IntegerField()
     month_sum = serializers.IntegerField()
+
+    @staticmethod
+    def get_account(obj):
+        return obj.get('budget_account', obj.get('account'))
 
 
 class TotalSiteAreaSerializer(serializers.ModelSerializer):
@@ -412,6 +484,14 @@ class SiteSerializer(serializers.ModelSerializer):
                   'creator', 'updator', 'created', 'updated')
 
     def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '부지의 프로젝트는 변경할 수 없습니다.'})
+
+        for field_name in ('order', 'official_area', 'returned_area', 'notice_price'):
+            val = attrs.get(field_name)
+            if val is not None and val < 0:
+                raise serializers.ValidationError({field_name: '0 이상의 값만 입력할 수 있습니다.'})
+
         official_area = attrs.get('official_area', getattr(self.instance, 'official_area', None))
         incorporated_area = attrs.get('incorporated_area', getattr(self.instance, 'incorporated_area', None))
         if incorporated_area is not None:
@@ -421,14 +501,21 @@ class SiteSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'incorporated_area': '편입면적은 공부상 면적(대지면적)보다 클 수 없습니다.'})
         return attrs
 
+    @staticmethod
+    def _parse_file_pk(raw_value, field_label):
+        pk = _parse_bounded_int(raw_value)
+        if pk is None:
+            raise serializers.ValidationError({field_label: f'유효하지 않은 파일 ID입니다: {raw_value}'})
+        return pk
+
     @transaction.atomic
     def create(self, validated_data):
         site = Site.objects.create(**validated_data)
 
         request = self.context.get('request')
-        if request:
-            new_file = request.data.get('newFile', None)
-            if new_file:
+        if request and hasattr(request, 'FILES'):
+            new_file = request.FILES.get('newFile') or request.FILES.get('file') or request.FILES.get('new_file')
+            if isinstance(new_file, UploadedFile):
                 info_file = SiteInfoFile(site=site, file=new_file, creator=request.user)
                 info_file.save()
         return site
@@ -446,33 +533,38 @@ class SiteSerializer(serializers.ModelSerializer):
 
         if request:
             data = request.data
+            files = getattr(request, 'FILES', {})
             user = request.user
 
-            new_file = data.get('newFile')
-            if new_file:
+            new_file = files.get('newFile') or files.get('file') or files.get('new_file')
+            if isinstance(new_file, UploadedFile):
                 SiteInfoFile.objects.create(site=instance, file=new_file, creator=user)
 
             edit_file = data.get('editFile', None)  # pk of a file to edit
-            cng_file = data.get('cngFile', None)  # new file to replace
+            cng_file = files.get('cngFile', None)  # new uploaded file to replace
 
-            if edit_file and cng_file:
+            if edit_file not in (None, '') and cng_file is not None:
+                if not isinstance(cng_file, UploadedFile):
+                    raise serializers.ValidationError({'cngFile': '유효한 업로드 파일이 아닙니다.'})
+                edit_file_pk = self._parse_file_pk(edit_file, 'editFile')
                 try:
-                    file_to_edit = SiteInfoFile.objects.get(pk=edit_file, site=instance)
+                    file_to_edit = SiteInfoFile.objects.get(pk=edit_file_pk, site=instance)
                     file_to_edit.file = cng_file  # Save new file (file_cleanup_signals will handle old file removal)
                     file_to_edit.save()
                 except SiteInfoFile.DoesNotExist:
-                    raise serializers.ValidationError(f"File with ID {edit_file} does not exist.")
+                    raise serializers.ValidationError(f"File with ID {edit_file_pk} does not exist.")
                 except Exception:
-                    logger.exception("사이트 파일 교체 중 오류 발생 (site=%s, edit_file=%s)", instance.pk, edit_file)
+                    logger.exception("사이트 파일 교체 중 오류 발생 (site=%s, edit_file=%s)", instance.pk, edit_file_pk)
                     raise serializers.ValidationError('An error occurred while replacing the file.')
 
             del_file = data.get('delFile', None)
-            if del_file:
+            if del_file not in (None, ''):
+                del_file_pk = self._parse_file_pk(del_file, 'delFile')
                 try:
-                    file_to_delete = SiteInfoFile.objects.get(pk=del_file, site=instance)
+                    file_to_delete = SiteInfoFile.objects.get(pk=del_file_pk, site=instance)
                     file_to_delete.delete()
                 except SiteInfoFile.DoesNotExist:
-                    raise serializers.ValidationError(f"File with ID {del_file} does not exist.")
+                    raise serializers.ValidationError(f"File with ID {del_file_pk} does not exist.")
 
         return instance
 
@@ -487,7 +579,7 @@ class AllSiteSerializer(serializers.ModelSerializer):
 
 class TotalOwnerAreaSerializer(serializers.ModelSerializer):
     project = serializers.IntegerField()
-    owned_area = serializers.DecimalField(max_digits=16, decimal_places=7)
+    owned_area = serializers.DecimalField(max_digits=16, decimal_places=7, allow_null=True)
 
     class Meta:
         model = SiteOwner
@@ -515,6 +607,21 @@ class SiteOwnerConsultationLogsSerializer(serializers.ModelSerializer):
                   'completion_date', 'created', 'updated')
         read_only_fields = ('created', 'updated')
 
+    def validate(self, attrs):
+        if self.instance and 'site_owner' in attrs and attrs['site_owner'].pk != self.instance.site_owner_id:
+            raise serializers.ValidationError({'site_owner': '상담 기록의 소유자는 변경할 수 없습니다.'})
+        consultation_date = attrs.get(
+            'consultation_date',
+            self.instance.consultation_date if self.instance else None,
+        )
+        completion_date = attrs.get(
+            'completion_date',
+            self.instance.completion_date if self.instance else None,
+        )
+        if consultation_date and completion_date and completion_date < consultation_date:
+            raise serializers.ValidationError({'completion_date': '처리완료일은 상담일자보다 빠를 수 없습니다.'})
+        return attrs
+
 
 class SiteOwnerSerializer(serializers.ModelSerializer):
     date_of_birth = serializers.DateField(
@@ -538,6 +645,11 @@ class SiteOwnerSerializer(serializers.ModelSerializer):
                   'own_sort', 'own_sort_desc', 'sites', 'consultation_logs', 'note',
                   'creator', 'updator', 'created', 'updated')
 
+    def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '소유자의 프로젝트는 변경할 수 없습니다.'})
+        return attrs
+
     @staticmethod
     def _extract_site_pks(initial_data):
         if hasattr(initial_data, 'getlist'):
@@ -545,28 +657,31 @@ class SiteOwnerSerializer(serializers.ModelSerializer):
         else:
             raw_sites = initial_data.get('sites', [])
         if not isinstance(raw_sites, (list, tuple, set)):
-            raw_sites = [raw_sites] if raw_sites else []
+            raw_sites = [raw_sites] if raw_sites not in (None, '') else []
         pks = []
         for s in raw_sites:
-            try:
-                pks.append(int(s))
-            except (ValueError, TypeError):
+            if s in (None, ''):
+                continue
+            parsed = _parse_bounded_int(s)
+            if parsed is None:
                 raise serializers.ValidationError({"sites": f"유효하지 않은 부지 ID 형식입니다: {s}"})
-        return pks
+            pks.append(parsed)
+        return list(dict.fromkeys(pks))
 
     @transaction.atomic
     def create(self, validated_data):
         sites = self._extract_site_pks(self.initial_data) if 'sites' in self.initial_data else []
         site_owner = SiteOwner.objects.create(**validated_data)
 
-        for site_pk in sites:
-            try:
-                site_instance = Site.objects.get(pk=site_pk)
-            except Site.DoesNotExist:
-                raise serializers.ValidationError({"sites": f"Site with ID {site_pk} does not exist."})
-            if site_instance.project_id != site_owner.project_id:
-                raise serializers.ValidationError({"sites": f"부지 #{site_pk}의 프로젝트가 소유자의 프로젝트와 일치하지 않습니다."})
-            SiteOwnshipRelationship.objects.create(site=site_instance, site_owner=site_owner)
+        if sites:
+            sites_by_pk = Site.objects.in_bulk(sites)
+            for site_pk in sites:
+                site_instance = sites_by_pk.get(site_pk)
+                if not site_instance:
+                    raise serializers.ValidationError({"sites": f"Site with ID {site_pk} does not exist."})
+                if site_instance.project_id != site_owner.project_id:
+                    raise serializers.ValidationError({"sites": f"부지 #{site_pk}의 프로젝트가 소유자의 프로젝트와 일치하지 않습니다."})
+                SiteOwnshipRelationship.objects.create(site=site_instance, site_owner=site_owner)
 
         return site_owner
 
@@ -574,9 +689,9 @@ class SiteOwnerSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         if 'sites' in self.initial_data:
             sites = self._extract_site_pks(self.initial_data)
-            existing_relations = SiteOwnshipRelationship.objects.filter(site_owner=instance)
+            existing_relations = list(SiteOwnshipRelationship.objects.filter(site_owner=instance))
 
-            existing_site_pks = set(r.site_id for r in existing_relations)
+            existing_site_pks = {r.site_id for r in existing_relations}
             incoming_site_pks = set(sites)
 
             # 삭제할 관계
@@ -585,19 +700,17 @@ class SiteOwnerSerializer(serializers.ModelSerializer):
                     relation.delete()
 
             # 새로 추가할 관계
-            target_project_id = (
-                validated_data.get('project', instance.project).pk
-                if hasattr(validated_data.get('project', instance.project), 'pk')
-                else (validated_data.get('project') or instance.project_id)
-            )
-            for site_pk in incoming_site_pks - existing_site_pks:
-                try:
-                    site = Site.objects.get(pk=site_pk)
-                except Site.DoesNotExist:
-                    raise serializers.ValidationError({"sites": f"Site with ID {site_pk} does not exist."})
-                if site.project_id != target_project_id:
-                    raise serializers.ValidationError({"sites": f"부지 #{site_pk}의 프로젝트가 소유자의 프로젝트와 일치하지 않습니다."})
-                SiteOwnshipRelationship.objects.create(site=site, site_owner=instance)
+            new_site_pks = [pk for pk in sites if pk not in existing_site_pks]
+            if new_site_pks:
+                target_project_id = instance.project_id
+                sites_by_pk = Site.objects.in_bulk(new_site_pks)
+                for site_pk in new_site_pks:
+                    site = sites_by_pk.get(site_pk)
+                    if not site:
+                        raise serializers.ValidationError({"sites": f"Site with ID {site_pk} does not exist."})
+                    if site.project_id != target_project_id:
+                        raise serializers.ValidationError({"sites": f"부지 #{site_pk}의 프로젝트가 소유자의 프로젝트와 일치하지 않습니다."})
+                    SiteOwnshipRelationship.objects.create(site=site, site_owner=instance)
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
@@ -622,20 +735,31 @@ class SiteOwnshipRelationshipSerializer(serializers.ModelSerializer):
         fields = ('pk', 'site', 'site_owner', 'ownership_ratio', 'owned_area', 'acquisition_date')
 
     def validate(self, attrs):
+        if self.instance:
+            if 'site' in attrs and attrs['site'].pk != self.instance.site_id:
+                raise serializers.ValidationError({'site': '소유관계의 부지는 변경할 수 없습니다.'})
+            if 'site_owner' in attrs and attrs['site_owner'].pk != self.instance.site_owner_id:
+                raise serializers.ValidationError({'site_owner': '소유관계의 소유자는 변경할 수 없습니다.'})
         site = attrs.get('site') or (self.instance.site if self.instance else None)
         site_owner = attrs.get('site_owner') or (self.instance.site_owner if self.instance else None)
         if site and site_owner and site.project_id != site_owner.project_id:
             raise serializers.ValidationError('부지의 프로젝트와 소유자의 프로젝트가 일치해야 합니다.')
+        ratio = attrs.get('ownership_ratio')
+        if ratio is not None and (ratio < 0 or ratio > 100):
+            raise serializers.ValidationError({'ownership_ratio': '소유지분율은 0 이상 100 이하이어야 합니다.'})
+        owned_area = attrs.get('owned_area')
+        if owned_area is not None and owned_area < 0:
+            raise serializers.ValidationError({'owned_area': '소유면적은 0 이상이어야 합니다.'})
         return attrs
 
 
 class TotalContractedAreaSerializer(serializers.ModelSerializer):
     project = serializers.IntegerField()
-    contracted_area = serializers.DecimalField(max_digits=12, decimal_places=7, allow_null=True)
+    contracted_area = serializers.DecimalField(max_digits=16, decimal_places=7, allow_null=True)
     total_price = serializers.IntegerField(allow_null=True, required=False)
 
     class Meta:
-        model = SiteOwner
+        model = SiteContract
         fields = ('project', 'contracted_area', 'total_price')
 
 
@@ -656,11 +780,43 @@ class SiteContractSerializer(serializers.ModelSerializer):
                   'creator', 'updator', 'created', 'updated')
 
     def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '계약의 프로젝트는 변경할 수 없습니다.'})
         project = attrs.get('project') or (self.instance.project if self.instance else None)
         owner = attrs.get('owner') or (self.instance.owner if self.instance else None)
         if project and owner and project.pk != owner.project_id:
             raise serializers.ValidationError({'owner': '계약의 프로젝트와 소유자의 프로젝트가 일치해야 합니다.'})
+
+        total_price = attrs.get('total_price', self.instance.total_price if self.instance else None)
+        if total_price is not None and total_price <= 0:
+            raise serializers.ValidationError({'total_price': '총 매매대금은 0보다 커야 합니다.'})
+
+        for field_name in ('contract_area', 'down_pay1', 'down_pay2', 'inter_pay1', 'inter_pay2', 'remain_pay'):
+            val = attrs.get(field_name)
+            if val is not None and val < 0:
+                raise serializers.ValidationError({field_name: '0 이상의 값만 입력할 수 있습니다.'})
         return attrs
+
+    @staticmethod
+    def _parse_file_pk(raw_value, field_label):
+        pk = _parse_bounded_int(raw_value)
+        if pk is None:
+            raise serializers.ValidationError({field_label: f'유효하지 않은 파일 ID입니다: {raw_value}'})
+        return pk
+
+    @staticmethod
+    def _collect_uploaded_files(request):
+        files = getattr(request, 'FILES', None)
+        if not files:
+            return []
+        uploaded_files = [
+            f for f in (files.getlist('new_files') or files.getlist('newFiles'))
+            if isinstance(f, UploadedFile)
+        ]
+        single_file = files.get('newFile') or files.get('file') or files.get('new_file')
+        if isinstance(single_file, UploadedFile) and single_file not in uploaded_files:
+            uploaded_files.append(single_file)
+        return uploaded_files
 
     @transaction.atomic
     def create(self, validated_data):
@@ -672,19 +828,9 @@ class SiteContractSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         user = request.user if request else None
 
-        # 1. 다중 파일 업로드 처리
-        uploaded_files = []
-        if request and hasattr(request, 'FILES'):
-            uploaded_files = request.FILES.getlist('new_files') or request.FILES.getlist('newFiles')
-            for f in uploaded_files:
+        if request:
+            for f in self._collect_uploaded_files(request):
                 SiteContractFile.objects.create(site_contract=site_contract, file=f, creator=user)
-
-        # 2. 단일 파일 업로드 하위 호환성
-        new_file = self.initial_data.get('newFile', None)
-        if not new_file and request and hasattr(request, 'FILES'):
-            new_file = request.FILES.get('file') or request.FILES.get('new_file')
-        if new_file and new_file not in uploaded_files:
-            SiteContractFile.objects.create(site_contract=site_contract, file=new_file, creator=user)
 
         return site_contract
 
@@ -701,60 +847,61 @@ class SiteContractSerializer(serializers.ModelSerializer):
 
         if request:
             data = request.data
+            files = getattr(request, 'FILES', {})
             user = request.user
 
-            # 1. 다중 파일 업로드 처리
-            uploaded_files = []
-            if hasattr(request, 'FILES'):
-                uploaded_files = request.FILES.getlist('new_files') or request.FILES.getlist('newFiles')
-                for f in uploaded_files:
-                    SiteContractFile.objects.create(site_contract=instance, file=f, creator=user)
+            for f in self._collect_uploaded_files(request):
+                SiteContractFile.objects.create(site_contract=instance, file=f, creator=user)
 
-            # 2. 단일 파일 업로드 하위 호환성
-            new_file = data.get('newFile')
-            if not new_file and hasattr(request, 'FILES'):
-                new_file = request.FILES.get('file') or request.FILES.get('new_file')
-            if new_file and new_file not in uploaded_files:
-                SiteContractFile.objects.create(site_contract=instance, file=new_file, creator=user)
+            # 단일 파일 교체 (editFile + cngFile)
+            edit_file = data.get('editFile', None)
+            cng_file = files.get('cngFile', None)
 
-            # 3. 단일 파일 교체 (editFile + cngFile)
-            edit_file = data.get('editFile', None)  # pk of file to edit
-            cng_file = data.get('cngFile', None)  # new file to replace
-
-            if edit_file and cng_file:
+            if edit_file not in (None, '') and cng_file is not None:
+                if not isinstance(cng_file, UploadedFile):
+                    raise serializers.ValidationError({'cngFile': '유효한 업로드 파일이 아닙니다.'})
+                edit_file_pk = self._parse_file_pk(edit_file, 'editFile')
                 try:
-                    file_to_edit = SiteContractFile.objects.get(pk=edit_file, site_contract=instance)
+                    file_to_edit = SiteContractFile.objects.get(pk=edit_file_pk, site_contract=instance)
                     file_to_edit.file = cng_file  # Save new file (file_cleanup_signals will handle old file removal)
                     file_to_edit.save()
                 except SiteContractFile.DoesNotExist:
-                    raise serializers.ValidationError(f"File with ID {edit_file} does not exist.")
+                    raise serializers.ValidationError(f"File with ID {edit_file_pk} does not exist.")
                 except Exception:
-                    logger.exception("계약 파일 교체 중 오류 발생 (contract=%s, edit_file=%s)", instance.pk, edit_file)
+                    logger.exception("계약 파일 교체 중 오류 발생 (contract=%s, edit_file=%s)", instance.pk, edit_file_pk)
                     raise serializers.ValidationError('An error occurred while replacing the file.')
 
-            # 4. 다중 파일 삭제 처리 (del_files, delFiles, files_del)
+            # 다중 파일 삭제 처리 (del_files, delFiles, files_del)
             def get_del_ids(d, key):
                 if hasattr(d, 'getlist'):
                     vals = d.getlist(key)
                 else:
                     vals = d.get(key, [])
                 if not isinstance(vals, list):
-                    vals = [vals] if vals else []
+                    vals = [vals] if vals not in (None, '') else []
                 res = []
                 for v in vals:
+                    if v in (None, ''):
+                        continue
                     if isinstance(v, str) and ',' in v:
-                        res.extend([int(p.strip()) for p in v.split(',') if p.strip().isdigit()])
-                    elif str(v).isdigit():
-                        res.append(int(v))
+                        for part in v.split(','):
+                            token = part.strip()
+                            if not token:
+                                continue
+                            res.append(self._parse_file_pk(token, key))
+                    else:
+                        res.append(self._parse_file_pk(v, key))
                 return res
 
             del_ids = get_del_ids(data, 'del_files') or get_del_ids(data, 'delFiles') or get_del_ids(data, 'files_del')
             if del_ids:
                 SiteContractFile.objects.filter(pk__in=del_ids, site_contract=instance).delete()
 
-            # 5. 단일 파일 삭제 하위 호환성 (delFile, del_file)
+            # 단일 파일 삭제 하위 호환성 (delFile, del_file)
             del_file = data.get('delFile', None) or data.get('del_file', None)
-            if del_file and str(del_file).isdigit() and int(del_file) not in del_ids:
-                SiteContractFile.objects.filter(pk=int(del_file), site_contract=instance).delete()
+            if del_file not in (None, ''):
+                del_file_pk = self._parse_file_pk(del_file, 'delFile')
+                if del_file_pk not in del_ids:
+                    SiteContractFile.objects.filter(pk=del_file_pk, site_contract=instance).delete()
 
         return instance

@@ -21,8 +21,8 @@ const canSiteUpdate = computed(() => can(PERM.SITE_UPDATE))
 type semiRel = {
   pk: number | null
   site: number | null
-  ownership_ratio: number | string
-  owned_area: number | string
+  ownership_ratio: number | string | null
+  owned_area: number | string | null
   acquisition_date: null | string
 }
 
@@ -60,7 +60,12 @@ const showDetail = () => emit('show-detail')
 const relationPatch = (payload: semiRel) => emit('relation-patch', payload)
 const relPatch = () => {
   if (!canSiteUpdate.value || formsCheck.value) return
-  relationPatch(form)
+  relationPatch({
+    ...form,
+    ownership_ratio: toNumOrNull(form.ownership_ratio),
+    owned_area: toNumOrNull(form.owned_area),
+    acquisition_date: form.acquisition_date || null,
+  })
 }
 
 const dataSetup = () => {

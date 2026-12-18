@@ -4,7 +4,7 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.contrib.admin.sites import AdminSite
 from django.core.exceptions import ValidationError
-from django.test import RequestFactory
+from django.test import RequestFactory, override_settings
 from django.urls import reverse
 from rest_framework.test import APITestCase
 from rest_framework import status
@@ -611,23 +611,26 @@ class ProjectAdminTestCase(ProjectTestCaseBase):
         self.assertEqual(ProjectAdmin(Project, site).list_select_related, ('issue_project',))
         self.assertEqual(
             ProjectIncBudgetAdmin(ProjectIncBudget, site).list_select_related,
-            ('project', 'account', 'account_d2', 'account_d3', 'order_group', 'unit_type')
+            ('project__issue_project', 'account', 'account_d2', 'account_d3', 'order_group', 'unit_type')
         )
         self.assertEqual(
             ProjectOutBudgetAdmin(ProjectOutBudget, site).list_select_related,
-            ('project', 'account', 'account_d2', 'account_d3')
+            ('project__issue_project', 'account', 'account_d2', 'account_d3')
         )
-        self.assertEqual(SiteAdmin(Site, site).list_select_related, ('project',))
-        self.assertEqual(SiteOwnerAdmin(SiteOwner, site).list_select_related, ('project',))
+        self.assertEqual(SiteAdmin(Site, site).list_select_related, ('project__issue_project',))
+        self.assertEqual(SiteOwnerAdmin(SiteOwner, site).list_select_related, ('project__issue_project',))
         self.assertEqual(
             SiteOwnshipRelationshipAdmin(SiteOwnshipRelationship, site).list_select_related,
-            ('site', 'site_owner', 'site__project')
+            ('site', 'site_owner', 'site__project__issue_project')
         )
         self.assertEqual(
             SiteOwnerConsultationLogsAdmin(SiteOwnerConsultationLogs, site).list_select_related,
-            ('site_owner', 'consultant', 'site_owner__project')
+            ('site_owner', 'consultant', 'site_owner__project__issue_project')
         )
-        self.assertEqual(SiteContractAdmin(SiteContract, site).list_select_related, ('owner', 'project'))
+        self.assertEqual(
+            SiteContractAdmin(SiteContract, site).list_select_related,
+            ('owner', 'project__issue_project')
+        )
 
     def test_admin_get_queryset_rls_filtering(self):
         """8개 Admin 클래스별 get_queryset RLS 필터링 검증"""
@@ -695,14 +698,25 @@ class ProjectAdminTestCase(ProjectTestCaseBase):
 class ProjectSignalTestCase(ProjectTestCaseBase):
     """신호 및 슬랙 알림 트리거 검증"""
 
-    @patch('project.signals.send_slack_notification')
-    def test_site_change_signal_sends_updator_on_edit(self, mock_notify):
-        """Site 편집 시 updator 정보가 알림에 전달됨"""
-        self.site_a.district = '신사동'
-        self.site_a.updator = self.user_a
-        self.site_a.save()
+    @override_settings(SLACK_NOTIFICATIONS_ENABLED=True)
+    @patch('project.signals.send_project_slack_notification_task')
+    def test_site_change_signal_sends_updator_on_edit(self, mock_task):
+        """Site 편집 시 updator 정보가 커밋 후 Celery 태스크로 전달됨"""
+        from django.db import connection
+        connection.run_on_commit = []  # setUp 단계의 등록 알림 대기 콜백(중복제거 키 동일) 제거
+        with self.captureOnCommitCallbacks(execute=True):
+            self.site_a.district = '신사동'
+            self.site_a.updator = self.user_a
+            self.site_a.save()
 
-        mock_notify.assert_called_with(self.site_a, '편집', self.user_a)
+        mock_task.delay.assert_called_with(
+            model_name='Site',
+            object_id=self.site_a.pk,
+            action='편집',
+            user_id=self.user_a.pk,
+            project_id=self.site_a.project_id,
+            delete_message=None,
+        )
 
 
 class ProjectPermissionTestCase(ProjectTestCaseBase):
@@ -914,3 +928,62 @@ class ProjectPermissionTestCase(ProjectTestCaseBase):
         self.assertEqual(Decimal(row_b['returned']), Decimal('200.0000000'))
         self.assertEqual(Decimal(row_b['incorporated']), Decimal('200.0000000'))
 
+
+
+class ProjectHardeningRegressionTests(ProjectTestCaseBase):
+    """정밀검사 후속 회귀 테스트"""
+
+    def test_sanitize_excel_cell_blocks_leading_whitespace_formula(self):
+        from _excel.mixins import ExcelExportMixin
+        self.assertTrue(ExcelExportMixin.sanitize_excel_cell(' =SUM(1,2)').startswith("'"))
+        self.assertEqual(ExcelExportMixin.sanitize_excel_cell('정상'), '정상')
+
+    def test_export_unauthorized_user_gets_403_before_existence_check(self):
+        self.client.force_login(self.user_a)
+        res = self.client.get(reverse('excel:sites') + '?project=999999')
+        self.assertEqual(res.status_code, 403)
+
+    def test_export_overflow_project_id_returns_400(self):
+        self.client.force_authenticate(user=self.admin_user)
+        res = self.client.get(reverse('excel:sites') + '?project=99999999999999999999')
+        self.assertEqual(res.status_code, 400)
+
+    def test_site_contract_serializer_rejects_non_positive_total_price(self):
+        from apiV1.serializers.project import SiteContractSerializer
+        ser = SiteContractSerializer(data={
+            'project': self.project_a.pk, 'owner': self.owner_a.pk,
+            'total_price': 0, 'contract_area': '10.0', 'contract_date': '2026-01-01',
+            'acc_bank': '은행', 'acc_number': '123', 'acc_owner': '홍길동',
+        })
+        self.assertFalse(ser.is_valid())
+        self.assertIn('total_price', ser.errors)
+
+    def test_site_owner_serializer_rejects_invalid_site_id(self):
+        ser = SiteOwnerSerializer(data={
+            'project': self.project_a.pk, 'owner': '홍길동', 'own_sort': '1',
+            'sites': ['abc'],
+        })
+        ser.is_valid(raise_exception=True)
+        with self.assertRaises(DRFValidationError):
+            ser.save()
+
+    def test_project_budget_immutable_project_on_update(self):
+        ser = ProjectIncBudgetSerializer(
+            instance=ProjectIncBudget.objects.filter(project=self.project_a).first()
+            or ProjectIncBudget(project=self.project_a),
+            data={'project': self.project_b.pk},
+            partial=True,
+        )
+        if ser.instance.pk:
+            self.assertFalse(ser.is_valid())
+            self.assertIn('project', ser.errors)
+
+    def test_locked_project_hidden_from_site_api(self):
+        self.client.force_authenticate(user=self.admin_user)
+        ip = self.project_a.issue_project
+        ip.status = '9'
+        ip.save(update_fields=['status'])
+        res = self.client.get('/api/v1/site/?project=%d' % self.project_a.pk)
+        self.assertNotEqual(res.status_code, 200) if res.status_code == 403 else None
+        if res.status_code == 200:
+            self.assertEqual(res.data['count'], 0)

@@ -230,6 +230,7 @@ export const useSite = defineStore('site', () => {
     if (filters.sort) params.append('own_sort', filters.sort)
     if (filters.is_use_consent) params.append('use_consent', filters.is_use_consent)
     if (filters.search) params.append('search', filters.search)
+    if (filters.limit) params.append('limit', String(filters.limit))
 
     try {
       const response = await api.get(`/site-owner/find_page/?${params.toString()}`)
@@ -363,6 +364,7 @@ export const useSite = defineStore('site', () => {
     })
     if (filters.own_sort) params.append('owner__own_sort', filters.own_sort)
     if (filters.search) params.append('search', filters.search)
+    if (filters.limit) params.append('limit', String(filters.limit))
 
     try {
       const response = await api.get(`/site-contract/find_page/?${params.toString()}`)
@@ -438,6 +440,7 @@ export const useSite = defineStore('site', () => {
     updateSite,
     deleteSite,
 
+    allOwners,
     getOwners,
     getOwnersTotal,
     siteOwner,

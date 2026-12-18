@@ -14,7 +14,7 @@ import BudgetAddForm from '@/views/projects/OutBudget/components/BudgetAddForm.v
 import BudgetFormList from '@/views/projects/OutBudget/components/BudgetFormList.vue'
 
 const { can, PERM } = usePerms()
-const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE))
+const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE) || can(PERM.LEDGER_UPDATE) || can(PERM.LEDGER_MANAGE))
 
 const projStore = useProject()
 const project = computed(() => (projStore.project as Project)?.pk)

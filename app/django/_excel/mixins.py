@@ -131,7 +131,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
     def sanitize_excel_cell(value):
         """엑셀 수식 인젝션 방어 (=, +, -, @, 탭, CR, LF 및 선행 공백 뒤 수식 기호 이스케이프)"""
         if isinstance(value, str):
-            stripped = value.lstrip(' \t\r\n')
+            stripped = value.lstrip()
             if value[:1] in ('=', '+', '-', '@', '\t', '\r', '\n') or stripped[:1] in ('=', '+', '-', '@'):
                 return f"'{value}"
         return value

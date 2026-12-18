@@ -144,8 +144,10 @@ const dataSetup = (pk: number) => {
 }
 
 const dataReset = () => {
+  dataFilter.value.page = 1
   siteStore.siteList = []
   siteStore.siteCount = 0
+  siteStore.getSitesTotal = undefined
 }
 
 // Query string 정리 함수
@@ -223,19 +225,22 @@ onBeforeRouteLeave(() => {
 
 const loading = ref(true)
 onBeforeMount(async () => {
-  if (
-    canSiteRead.value &&
-    project.value &&
-    (!urlProjectId.value || urlProjectId.value === project.value)
-  ) {
-    if (highlightId.value) {
-      await loadHighlightPage(project.value)
-      await scrollToHighlight()
-    } else {
-      await dataSetup(project.value)
+  try {
+    if (
+      canSiteRead.value &&
+      project.value &&
+      (!urlProjectId.value || urlProjectId.value === project.value)
+    ) {
+      if (highlightId.value) {
+        await loadHighlightPage(project.value)
+        await scrollToHighlight()
+      } else {
+        await dataSetup(project.value)
+      }
     }
+  } finally {
+    loading.value = false
   }
-  loading.value = false
 })
 </script>
 

@@ -1,6 +1,7 @@
 <script lang="ts" setup>
 import { computed, type PropType, ref } from 'vue'
 import { TableSecondary } from '@/utils/cssMixins'
+import { useProject } from '@/store/pinia/project'
 import { usePerms } from '@/composables/usePerms.ts'
 import { numFormat } from '@/utils/baseMixins'
 import { areaM2PyFormat, ratioFormat } from '@/utils/areaMixins'
@@ -16,20 +17,23 @@ const emit = defineEmits<{
   (e: 'update-form'): void
 }>()
 
+const projStore = useProject()
 const { can, PERM } = usePerms()
 const canProjectCreate = computed(() => can(PERM.PROJECT_CREATE))
-const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE))
+const canProjectUpdate = computed(
+  () => !projStore.isProjectClosed && can(PERM.PROJECT_UPDATE),
+)
 
 const refAlertModal = ref()
 
 const toCreate = () => {
   if (canProjectCreate.value) emit('create-form')
-  else refAlertModal.value.callModal()
+  else refAlertModal.value?.callModal()
 }
 
 const toUpdate = () => {
   if (canProjectUpdate.value) emit('update-form')
-  else refAlertModal.value.callModal()
+  else refAlertModal.value?.callModal()
 }
 </script>
 

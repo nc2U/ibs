@@ -309,16 +309,17 @@ class OverDueRuleViewSet(_PaymentModelViewSetHardeningMixin, viewsets.ModelViewS
 def get_commercial_fallback_amount(project_id, order_group_id, unit_type_id):
     """근린생활시설 전용 fallback 로직"""
     try:
-        try:
-            budget = ProjectIncBudget.objects.get(
+        budget = (
+            ProjectIncBudget.objects.filter(
                 project_id=project_id,
                 order_group_id=order_group_id,
                 unit_type_id=unit_type_id,
             )
-            if budget.budget and budget.budget > 0:
-                return budget.budget
-        except ProjectIncBudget.DoesNotExist:
-            pass
+            .order_by('id')
+            .first()
+        )
+        if budget and budget.budget and budget.budget > 0:
+            return budget.budget
 
         try:
             unit_type = UnitType.objects.get(pk=unit_type_id)

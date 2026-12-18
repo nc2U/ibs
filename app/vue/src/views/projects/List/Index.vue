@@ -35,10 +35,13 @@ watch(
 
 const loading = ref(true)
 onBeforeMount(async () => {
-  if (!projStore.project && projStore.currentProject) {
-    await projStore.fetchProject(projStore.currentProject)
+  try {
+    if (!projStore.project && projStore.currentProject) {
+      await projStore.fetchProject(projStore.currentProject)
+    }
+  } finally {
+    loading.value = false
   }
-  loading.value = false
 })
 </script>
 

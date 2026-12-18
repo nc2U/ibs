@@ -25,11 +25,14 @@ const emit = defineEmits<{
   (e: 'update-revised', isRevised: number): void
 }>()
 
-const { can, canGlobal, PERM } = usePerms()
+const { can, PERM } = usePerms()
 const canLedgerEdit = computed(() =>
+  !useProject().isProjectClosed &&
   (props.project
-    ? can(PERM.LEDGER_UPDATE, props.project) || can(PERM.LEDGER_MANAGE, props.project)
-    : can(PERM.LEDGER_UPDATE) || can(PERM.LEDGER_MANAGE)) || canGlobal(PERM.LEDGER_MANAGE),
+    ? can(PERM.PROJECT_UPDATE, props.project, { realEstate: true }) ||
+      can(PERM.LEDGER_UPDATE, props.project, { realEstate: true }) ||
+      can(PERM.LEDGER_MANAGE, props.project, { realEstate: true })
+    : can(PERM.PROJECT_UPDATE) || can(PERM.LEDGER_UPDATE) || can(PERM.LEDGER_MANAGE)),
 )
 
 const formNumber = ref<number | null>(null)

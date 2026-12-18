@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeMount, type PropType, reactive, ref, watch } from 'vue'
 import { useStore } from '@/store'
+import { isValidate } from '@/utils/helper'
+import { useProject } from '@/store/pinia/project'
 import { useWork } from '@/store/pinia/work_project.ts'
 import { usePerms } from '@/composables/usePerms.ts'
 import { type Project } from '@/store/types/project'
@@ -18,10 +20,12 @@ const emit = defineEmits<{
   (e: 'reset-form'): void
 }>()
 
+const projStore = useProject()
+const isClosed = computed(() => projStore.isProjectClosed)
 const { can, PERM } = usePerms()
 const canProjectCreate = computed(() => can(PERM.PROJECT_CREATE))
-const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE))
-const canProjectDelete = computed(() => can(PERM.PROJECT_DELETE))
+const canProjectUpdate = computed(() => !isClosed.value && can(PERM.PROJECT_UPDATE))
+const canProjectDelete = computed(() => !isClosed.value && can(PERM.PROJECT_DELETE))
 
 const workStore = useWork()
 const workspaceMode = ref<'create' | 'match'>('create')
@@ -144,30 +148,46 @@ const store = useStore()
 
 const validated = ref(false)
 
+const toNullableNumber = (val: unknown): number | null =>
+  val === null || val === undefined || val === '' ? null : Number(val)
+
 const onSubmit = (event: Event) => {
   const hasPerm = props.project ? canProjectUpdate.value : canProjectCreate.value
   if (hasPerm) {
-    const formEl = event.currentTarget as HTMLFormElement
     if (!props.project && workspaceMode.value === 'match' && !form.issue_project) {
       event.preventDefault()
       event.stopPropagation()
       validated.value = true
       return
     }
-    if (!formEl.checkValidity()) {
-      event.preventDefault()
-      event.stopPropagation()
+    if (isValidate(event)) {
       validated.value = true
     } else {
-      refConfirmModal.value.callModal()
+      refConfirmModal.value?.callModal()
     }
-  } else refAlertModal.value.callModal()
+  } else refAlertModal.value?.callModal()
 }
 
 const modalAction = () => {
   const submitData: Partial<Project> & typeof form = {
     ...form,
     order: form.order || 100,
+    start_year: form.start_year ? String(form.start_year) : '',
+    monthly_aggr_start_date: (form.monthly_aggr_start_date || null) as unknown as string,
+    construction_start_date: (form.construction_start_date || null) as unknown as string,
+    construction_period_months: toNullableNumber(form.construction_period_months),
+    num_unit: toNullableNumber(form.num_unit),
+    buy_land_extent: toNullableNumber(form.buy_land_extent),
+    scheme_land_extent: toNullableNumber(form.scheme_land_extent),
+    donation_land_extent: toNullableNumber(form.donation_land_extent),
+    on_floor_area: toNullableNumber(form.on_floor_area),
+    under_floor_area: toNullableNumber(form.under_floor_area),
+    total_floor_area: toNullableNumber(form.total_floor_area),
+    build_area: toNullableNumber(form.build_area),
+    floor_area_ratio: toNullableNumber(form.floor_area_ratio),
+    build_to_land_ratio: toNullableNumber(form.build_to_land_ratio),
+    num_legal_parking: toNullableNumber(form.num_legal_parking),
+    num_planed_parking: toNullableNumber(form.num_planed_parking),
   }
   if (props.project) {
     delete submitData.sub_name
@@ -187,12 +207,12 @@ const modalAction = () => {
   }
   emit('to-submit', submitData)
   validated.value = false
-  refConfirmModal.value.close()
+  refConfirmModal.value?.close()
 }
 
 const deleteProject = () => {
-  if (canProjectDelete.value) refDelModal.value.callModal()
-  else refAlertModal.value.callModal()
+  if (canProjectDelete.value) refDelModal.value?.callModal()
+  else refAlertModal.value?.callModal()
 }
 
 const formDataSetup = () => {

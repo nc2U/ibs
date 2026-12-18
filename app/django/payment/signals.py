@@ -2,7 +2,7 @@ from django.apps import apps
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
-from django.db.models.signals import m2m_changed, post_delete, post_save
+from django.db.models.signals import m2m_changed, post_delete, post_save, pre_save
 from django.dispatch import receiver
 
 from _utils.contract_price import bump_payment_summary_cache_version
@@ -90,8 +90,37 @@ def on_down_payment_changed(sender, instance, **kwargs):
     )
 
 
+@receiver(pre_save, sender=ProjectIncBudget)
+def cache_prev_project_inc_budget_keys(sender, instance, raw=False, **kwargs):
+    if raw or not instance.pk:
+        return
+    prev = (
+        ProjectIncBudget.objects.using('default')
+        .filter(pk=instance.pk)
+        .values_list('project_id', 'order_group_id', 'unit_type_id')
+        .first()
+    )
+    if prev:
+        instance._prev_cache_keys = prev
+
+
 @receiver([post_save, post_delete], sender=ProjectIncBudget)
 def on_project_inc_budget_changed(sender, instance, **kwargs):
+    if kwargs.get('raw'):
+        return
+    prev = getattr(instance, '_prev_cache_keys', None)
+    if prev:
+        old_proj_id, old_og_id, old_ut_id = prev
+        if (old_proj_id, old_og_id, old_ut_id) != (
+            instance.project_id,
+            instance.order_group_id,
+            instance.unit_type_id,
+        ):
+            invalidate_payment_pricing_cache(
+                old_proj_id,
+                order_group_id=old_og_id,
+                unit_type_id=old_ut_id,
+            )
     invalidate_payment_pricing_cache(
         instance.project_id,
         order_group_id=instance.order_group_id,

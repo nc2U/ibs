@@ -58,6 +58,7 @@ const excelUrl = computed(() => {
   const params = new URLSearchParams({ project: String(project.value ?? '') })
   const filter = dataFilter.value
   if (filter.sort) params.append('own_sort', filter.sort)
+  if (filter.is_use_consent) params.append('use_consent', filter.is_use_consent)
   if (filter.search) params.append('search', filter.search)
   return `/excel/sites-by-owner/?${params.toString()}`
 })
@@ -124,9 +125,9 @@ const onCreate = (payload: inputData) => siteStore.createSiteOwner(payload)
 const onUpdate = (payload: inputData) => siteStore.updateSiteOwner(payload)
 
 const relationPatch = (payload: Relation) => {
-  const { page, sort, is_use_consent, search } = dataFilter.value
+  const { limit, page, sort, is_use_consent, search } = dataFilter.value
   if (project.value) {
-    const data = { project: project.value, page, sort, is_use_consent, search, ...payload }
+    const data = { project: project.value, limit, page, sort, is_use_consent, search, ...payload }
     siteStore.patchRelation(data)
   }
 }
@@ -150,9 +151,12 @@ const dataSetup = (pk: number) => {
 }
 
 const dataReset = () => {
+  dataFilter.value.page = 1
+  siteStore.siteOwner = null
   siteStore.siteOwnerList = []
   siteStore.siteOwnerCount = 0
   siteStore.allSites = []
+  siteStore.getOwnersTotal = undefined
 }
 
 // Query string 정리 함수
@@ -195,19 +199,22 @@ onBeforeRouteLeave(() => {
 
 const loading = ref(true)
 onBeforeMount(async () => {
-  if (
-    canSiteRead.value &&
-    project.value &&
-    (!urlProjectId.value || urlProjectId.value === project.value)
-  ) {
-    if (highlightId.value) {
-      await loadHighlightPage(project.value)
-      await scrollToHighlight()
-    } else {
-      await dataSetup(project.value)
+  try {
+    if (
+      canSiteRead.value &&
+      project.value &&
+      (!urlProjectId.value || urlProjectId.value === project.value)
+    ) {
+      if (highlightId.value) {
+        await loadHighlightPage(project.value)
+        await scrollToHighlight()
+      } else {
+        await dataSetup(project.value)
+      }
     }
+  } finally {
+    loading.value = false
   }
-  loading.value = false
 })
 </script>
 

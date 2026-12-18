@@ -130,26 +130,15 @@ def get_contract_page_number(contract_instance):
 
 
 def get_site_page_number(site_instance):
-    """Site 인스턴스가 위치한 페이지 번호 계산 (프로젝트별 필터링 기준)"""
+    """Site 인스턴스가 위치한 페이지 번호 계산 (COUNT(*) 기반, 전체 PK 로드 방지)"""
     try:
-        # 프론트엔드에서 항상 프로젝트별로 필터링하므로 같은 프로젝트 내에서만 계산
-        # Site 모델의 기본 정렬 순서: ('-project', 'order', 'lot_number')
-        # 프로젝트별 필터링 후에는 ('order', 'lot_number') 순으로 정렬됨
-        queryset = Site.objects.filter(project=site_instance.project).order_by('order', 'lot_number')
-
-        # 해당 인스턴스의 위치를 찾기 위해 전체 목록에서 인덱스 확인
-        site_list = list(queryset.values_list('pk', flat=True))
-        try:
-            site_index = site_list.index(site_instance.pk)
-        except ValueError:
-            # 해당 Site가 목록에 없으면 첫 페이지
-            return 1
-
-        # 프론트엔드에서 사용하는 페이지 크기 (기본값 10)
+        items_before = Site.objects.filter(project=site_instance.project_id).filter(
+            Q(order__lt=site_instance.order) |
+            Q(order=site_instance.order, lot_number__lt=site_instance.lot_number) |
+            Q(order=site_instance.order, lot_number=site_instance.lot_number, id__lt=site_instance.id)
+        ).count()
         page_size = 10
-        page_number = (site_index // page_size) + 1
-
-        return page_number
+        return (items_before // page_size) + 1
     except Exception as e:
         logger.error(f"Site 페이지 계산 오류: {e}")
         return 1  # 오류 시 첫 페이지로
@@ -373,18 +362,20 @@ def get_authorized_members(issue_project, action_type='view'):
 
 
 def get_site_owners_info(site_instance):
-    """Site의 소유자 정보를 포맷팅하여 반환"""
+    """Site의 소유자 정보를 포맷팅하여 반환 (prefetched owners 활용)"""
     try:
-        owners = site_instance.owners.all()
-        owner_count = owners.count()
-
+        prefetched = getattr(site_instance, '_prefetched_objects_cache', {})
+        if 'owners' in prefetched:
+            owners = list(prefetched['owners'])
+        else:
+            owners = list(site_instance.owners.only('owner'))
+        owner_count = len(owners)
         if owner_count == 0:
             return ""
-        elif owner_count == 1:
-            return f" ({owners.first().owner})"
-        else:
-            first_owner = owners.first().owner
-            return f" ({first_owner} 외{owner_count - 1})"
+        first_owner = owners[0].owner
+        if owner_count == 1:
+            return f" ({first_owner})"
+        return f" ({first_owner} 외{owner_count - 1})"
     except Exception as e:
         logger.error(f"Site 소유자 정보 조회 오류: {e}")
         return ""
@@ -649,8 +640,8 @@ class SlackMessageBuilder:
         service_url = get_service_url(instance)
         color = 'good' if action == '등록' else '#ff9500' if action == '편집' else 'danger'
 
-        # 소유자 정보 조회
-        owners_info = get_site_owners_info(instance)
+        # 소유자 정보 조회 (삭제 스냅샷 시 M2M 정리 상태에서의 불필요한 쿼리 생략)
+        owners_info = "" if action == '삭제' else get_site_owners_info(instance)
 
         # 간소화된 제목: 프로젝트명 + 사업부지 + 지번주소 + 소유자 정보
         title = f"🏗️ [{instance.project.issue_project.name}]-[사업부지] - {instance.district} {instance.lot_number}{owners_info}"
@@ -826,11 +817,10 @@ def send_slack_notification(instance, action, user=None):
     # Slack 메시지 전송
     success = send_slack_message(slack_webhook_url, message_data)
 
-    if success:
-        # 권한 있는 멤버들 로그 (선택적)
+    if success and logger.isEnabledFor(logging.DEBUG):
         members = get_authorized_members(issue_project)
         member_names = [member.user.username for member in members if member.user]
-        logger.info(f"Slack 알림 전송 완료 - 프로젝트: {issue_project.name}, 멤버: {', '.join(member_names)}")
+        logger.debug(f"Slack 알림 전송 완료 - 프로젝트: {issue_project.name}, 멤버: {', '.join(member_names)}")
 
 
 def send_slack_delete_snapshot(project_id, message_data):

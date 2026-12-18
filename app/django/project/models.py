@@ -1,6 +1,10 @@
+from decimal import Decimal, InvalidOperation
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import F, Q
 
 from _utils.file_cleanup import file_cleanup_signals
 from _utils.file_upload import get_site_file_path, populate_file_meta
@@ -17,9 +21,31 @@ PROJECT_KIND_CHOICES = (
 )
 
 
+def _to_decimal(value, field_name: str, label: str) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValidationError({field_name: f'{label}은(는) 올바른 숫자여야 합니다.'})
+
+
+def _validate_project_immutable(instance):
+    """기존 레코드의 project 변경을 방지합니다."""
+    if instance.pk is not None and instance.project_id is not None:
+        orig_project_id = (
+            type(instance).objects.using('default')
+            .filter(pk=instance.pk)
+            .values_list('project_id', flat=True)
+            .first()
+        )
+        if orig_project_id is not None and orig_project_id != instance.project_id:
+            raise ValidationError({'project': '기존 데이터의 프로젝트는 변경할 수 없습니다.'})
+
+
 class Project(models.Model):
     issue_project = models.OneToOneField('work.IssueProject', on_delete=models.PROTECT, verbose_name="업무 프로젝트")
-    name = models.CharField('프로젝트명', max_length=30, unique=True, db_index=True)
+    name = models.CharField('프로젝트명', max_length=30, unique=True)
     order = models.PositiveSmallIntegerField('정렬순서', default=100)
     kind = models.CharField('프로젝트종류', max_length=1, choices=PROJECT_KIND_CHOICES)
     start_year = models.PositiveSmallIntegerField('사업개시년도')
@@ -36,29 +62,128 @@ class Project(models.Model):
     area_usage = models.CharField('용도지역지구', max_length=50, blank=True, default='')
     build_size = models.CharField('건축규모', max_length=50, blank=True, default='')
     num_unit = models.PositiveSmallIntegerField('세대(호/실)수', null=True, blank=True)
-    buy_land_extent = models.DecimalField('대지매입면적', max_digits=12, decimal_places=4, null=True, blank=True)
-    scheme_land_extent = models.DecimalField('계획대지면적', max_digits=12, decimal_places=4, null=True, blank=True)
-    donation_land_extent = models.DecimalField('기부채납면적', max_digits=11, decimal_places=4, null=True, blank=True)
-    on_floor_area = models.DecimalField('지상연면적', max_digits=12, decimal_places=4, null=True, blank=True)
-    under_floor_area = models.DecimalField('지하연면적', max_digits=11, decimal_places=4, null=True, blank=True)
-    total_floor_area = models.DecimalField('총 연면적', max_digits=12, decimal_places=4, null=True, blank=True)
-    build_area = models.DecimalField('건축면적', max_digits=11, decimal_places=4, null=True, blank=True)
-    floor_area_ratio = models.DecimalField('용적율', max_digits=7, decimal_places=4, null=True, blank=True)
-    build_to_land_ratio = models.DecimalField('건폐율', max_digits=6, decimal_places=4, null=True, blank=True)
+    buy_land_extent = models.DecimalField('대지매입면적', max_digits=12, decimal_places=4, null=True, blank=True,
+                                          validators=[MinValueValidator(Decimal('0'))])
+    scheme_land_extent = models.DecimalField('계획대지면적', max_digits=12, decimal_places=4, null=True, blank=True,
+                                             validators=[MinValueValidator(Decimal('0'))])
+    donation_land_extent = models.DecimalField('기부채납면적', max_digits=11, decimal_places=4, null=True, blank=True,
+                                               validators=[MinValueValidator(Decimal('0'))])
+    on_floor_area = models.DecimalField('지상연면적', max_digits=12, decimal_places=4, null=True, blank=True,
+                                        validators=[MinValueValidator(Decimal('0'))])
+    under_floor_area = models.DecimalField('지하연면적', max_digits=11, decimal_places=4, null=True, blank=True,
+                                           validators=[MinValueValidator(Decimal('0'))])
+    total_floor_area = models.DecimalField('총 연면적', max_digits=12, decimal_places=4, null=True, blank=True,
+                                           validators=[MinValueValidator(Decimal('0'))])
+    build_area = models.DecimalField('건축면적', max_digits=11, decimal_places=4, null=True, blank=True,
+                                     validators=[MinValueValidator(Decimal('0'))])
+    floor_area_ratio = models.DecimalField('용적율', max_digits=8, decimal_places=4, null=True, blank=True,
+                                           validators=[MinValueValidator(Decimal('0'))])
+    build_to_land_ratio = models.DecimalField(
+        '건폐율', max_digits=7, decimal_places=4, null=True, blank=True,
+        validators=[MinValueValidator(Decimal('0')), MaxValueValidator(Decimal('100'))],
+    )
     num_legal_parking = models.PositiveSmallIntegerField('법정주차대수', null=True, blank=True)
     num_planed_parking = models.PositiveSmallIntegerField('계획주차대수', null=True, blank=True)
 
     def __str__(self):
         return self.name
 
+    def clean(self):
+        super().clean()
+        if self.pk is not None and self.issue_project_id is not None:
+            orig_ip_id = (
+                Project.objects.using('default')
+                .filter(pk=self.pk)
+                .values_list('issue_project_id', flat=True)
+                .first()
+            )
+            if orig_ip_id is not None and orig_ip_id != self.issue_project_id:
+                raise ValidationError({'issue_project': '기존 프로젝트의 연결 워크스페이스는 변경할 수 없습니다.'})
+        if self.issue_project_id and getattr(self, 'issue_project', None):
+            if self.issue_project.type != '2':
+                raise ValidationError({'issue_project': '부동산 개발 유형(type=2)의 워크스페이스만 연결할 수 있습니다.'})
+        if self.start_year is not None and not (1900 <= int(self.start_year) <= 2100):
+            raise ValidationError({'start_year': '사업개시년도는 1900년 이상 2100년 이하이어야 합니다.'})
+        if self.construction_period_months is not None and not (1 <= int(self.construction_period_months) <= 600):
+            raise ValidationError({'construction_period_months': '공사기간은 1개월 이상 600개월 이하이어야 합니다.'})
+        for field_name, label in (
+            ('buy_land_extent', '대지매입면적'),
+            ('scheme_land_extent', '계획대지면적'),
+            ('donation_land_extent', '기부채납면적'),
+            ('on_floor_area', '지상연면적'),
+            ('under_floor_area', '지하연면적'),
+            ('total_floor_area', '총 연면적'),
+            ('build_area', '건축면적'),
+            ('floor_area_ratio', '용적율'),
+        ):
+            val = getattr(self, field_name)
+            if val is not None and _to_decimal(val, field_name, label) < Decimal('0'):
+                raise ValidationError({field_name: f'{label}은(는) 0 이상이어야 합니다.'})
+        if self.build_to_land_ratio is not None:
+            btl = _to_decimal(self.build_to_land_ratio, 'build_to_land_ratio', '건폐율')
+            if btl < Decimal('0') or btl > Decimal('100'):
+                raise ValidationError({'build_to_land_ratio': '건폐율은 0 이상 100 이하이어야 합니다.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
+
     class Meta:
         ordering = ['order', '-start_year', 'id']
         verbose_name = '01. 프로젝트'
         verbose_name_plural = '01. 프로젝트'
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(start_year__gte=1900) & Q(start_year__lte=2100),
+                name='project_start_year_range',
+            ),
+            models.CheckConstraint(
+                condition=Q(construction_period_months__gte=1) & Q(construction_period_months__lte=600),
+                name='project_construction_months_range',
+            ),
+            models.CheckConstraint(
+                condition=Q(buy_land_extent__isnull=True) | Q(buy_land_extent__gte=0),
+                name='project_buy_land_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(scheme_land_extent__isnull=True) | Q(scheme_land_extent__gte=0),
+                name='project_scheme_land_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(donation_land_extent__isnull=True) | Q(donation_land_extent__gte=0),
+                name='project_donation_land_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(on_floor_area__isnull=True) | Q(on_floor_area__gte=0),
+                name='project_on_floor_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(under_floor_area__isnull=True) | Q(under_floor_area__gte=0),
+                name='project_under_floor_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(total_floor_area__isnull=True) | Q(total_floor_area__gte=0),
+                name='project_total_floor_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(build_area__isnull=True) | Q(build_area__gte=0),
+                name='project_build_area_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(floor_area_ratio__isnull=True) | Q(floor_area_ratio__gte=0),
+                name='project_floor_area_ratio_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(build_to_land_ratio__isnull=True) | (
+                    Q(build_to_land_ratio__gte=0) & Q(build_to_land_ratio__lte=100)
+                ),
+                name='project_build_to_land_ratio_0_100',
+            ),
+        ]
 
 
 class ProjectIncBudget(models.Model):
-    project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
+    project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트')
     account = models.ForeignKey('ledger.ProjectAccount', on_delete=models.PROTECT, verbose_name='계정')
     account_d2 = models.ForeignKey('ibs.ProjectAccountD2', on_delete=models.SET_NULL, null=True, blank=True,
                                    verbose_name='대분류')
@@ -81,10 +206,19 @@ class ProjectIncBudget(models.Model):
 
     def clean(self):
         super().clean()
-        if self.order_group and self.order_group.project_id != self.project_id:
-            raise ValidationError({'order_group': '차수의 프로젝트가 예산의 프로젝트와 일치하지 않습니다.'})
-        if self.unit_type and self.unit_type.project_id != self.project_id:
-            raise ValidationError({'unit_type': '타입의 프로젝트가 예산의 프로젝트와 일치하지 않습니다.'})
+        _validate_project_immutable(self)
+        if self.project_id:
+            if self.order_group_id and self.order_group.project_id != self.project_id:
+                raise ValidationError({'order_group': '차수의 프로젝트가 예산의 프로젝트와 일치하지 않습니다.'})
+            if self.unit_type_id and self.unit_type.project_id != self.project_id:
+                raise ValidationError({'unit_type': '타입의 프로젝트가 예산의 프로젝트와 일치하지 않습니다.'})
+        if self.account_id and getattr(self, 'account', None):
+            if self.account.is_category_only or not self.account.is_active:
+                raise ValidationError({'account': '사용 가능한 실거래 계정을 선택해야 합니다.'})
+        if self.account_d2_id and self.account_d3_id and self.account_d3.d2_id != self.account_d2_id:
+            raise ValidationError({'account_d3': '소분류가 선택한 대분류에 속하지 않습니다.'})
+        if self.quantity is not None and self.quantity <= 0:
+            raise ValidationError({'quantity': '수량은 1 이상이어야 합니다.'})
 
     def save(self, *args, **kwargs):
         self.clean()
@@ -94,10 +228,21 @@ class ProjectIncBudget(models.Model):
         ordering = ('-project', 'id')
         verbose_name = '02. 프로젝트 수입예산'
         verbose_name_plural = '02. 프로젝트 수입예산'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'order_group', 'unit_type'],
+                condition=Q(order_group__isnull=False, unit_type__isnull=False),
+                name='uniq_proj_inc_budget_proj_og_ut',
+            ),
+            models.CheckConstraint(condition=Q(quantity__gt=0), name='project_inc_budget_qty_gt_0'),
+        ]
+        indexes = [
+            models.Index(fields=['project', 'order_group', 'unit_type']),
+        ]
 
 
 class ProjectOutBudget(models.Model):
-    project = models.ForeignKey('project.Project', on_delete=models.CASCADE, verbose_name='프로젝트')
+    project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트')
     order = models.PositiveSmallIntegerField('순서', blank=True, null=True)
     account = models.ForeignKey('ledger.ProjectAccount', on_delete=models.PROTECT, verbose_name='계정')
     account_d2 = models.ForeignKey('ibs.ProjectAccountD2', on_delete=models.SET_NULL, null=True, blank=True,
@@ -111,14 +256,38 @@ class ProjectOutBudget(models.Model):
     revised_budget = models.PositiveBigIntegerField(verbose_name='현황(변경) 지출 예산', null=True, blank=True)
 
     def __str__(self):
-        if self.account_d3:
+        if self.account_d3_id:
             return self.account_d3.name
         return self.account_opt or f'지출예산 #{self.pk}'
+
+    def clean(self):
+        super().clean()
+        _validate_project_immutable(self)
+        if self.account_id and getattr(self, 'account', None):
+            if self.account.is_category_only or not self.account.is_active:
+                raise ValidationError({'account': '사용 가능한 실거래 지출 계정을 선택해야 합니다.'})
+            if self.account.category != 'expense':
+                raise ValidationError({'account': '지출 예산에는 비용(expense) 계정만 선택할 수 있습니다.'})
+        if self.account_d2_id and self.account_d3_id and self.account_d3.d2_id != self.account_d2_id:
+            raise ValidationError({'account_d3': '소분류가 선택한 대분류에 속하지 않습니다.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
 
     class Meta:
         ordering = ('order', 'id', '-project')
         verbose_name = '03. 프로젝트 지출예산'
         verbose_name_plural = '03. 프로젝트 지출예산'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'account'],
+                name='uniq_proj_out_budget_proj_acc',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['project', 'order', 'id']),
+        ]
 
 
 class Site(models.Model):
@@ -127,15 +296,18 @@ class Site(models.Model):
     district = models.CharField('행정동', max_length=10)
     lot_number = models.CharField('지번', max_length=10, db_index=True)
     site_purpose = models.CharField('지목', max_length=10)
-    official_area = models.DecimalField('대지면적', max_digits=12, decimal_places=7)
-    returned_area = models.DecimalField('환지면적', max_digits=12, decimal_places=7, null=True, blank=True)
-    incorporated_area = models.DecimalField('편입면적', max_digits=12, decimal_places=7, null=True, blank=True)
-    notice_price = models.PositiveIntegerField('공시지가', null=True, blank=True)
+    official_area = models.DecimalField('대지면적', max_digits=12, decimal_places=7,
+                                        validators=[MinValueValidator(Decimal('0'))])
+    returned_area = models.DecimalField('환지면적', max_digits=12, decimal_places=7, null=True, blank=True,
+                                        validators=[MinValueValidator(Decimal('0'))])
+    incorporated_area = models.DecimalField('편입면적', max_digits=12, decimal_places=7, null=True, blank=True,
+                                            validators=[MinValueValidator(Decimal('0'))])
+    notice_price = models.PositiveBigIntegerField('공시지가', null=True, blank=True)
     dup_issue_date = models.DateField('등본발급일', null=True, blank=True)
     rights_a = models.TextField('갑구 권리 제한사항', blank=True, default='')
     rights_b = models.TextField('을구 권리 제한사항', blank=True, default='')
     note = models.TextField('비고', blank=True, default='')
-    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
+    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name='등록자')
     updator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
                                 related_name='updated_sites', verbose_name='편집자')
     created = models.DateTimeField('등록일시', auto_now_add=True)
@@ -151,11 +323,23 @@ class Site(models.Model):
 
     def clean(self):
         super().clean()
+        _validate_project_immutable(self)
+        if self.official_area is not None and _to_decimal(self.official_area, 'official_area', '대지면적') < Decimal('0'):
+            raise ValidationError({'official_area': '대지면적은 0보다 작을 수 없습니다.'})
+        if self.returned_area is not None and _to_decimal(self.returned_area, 'returned_area', '환지면적') < Decimal('0'):
+            raise ValidationError({'returned_area': '환지면적은 0보다 작을 수 없습니다.'})
         if self.incorporated_area is not None:
-            if self.incorporated_area < 0:
+            inc = _to_decimal(self.incorporated_area, 'incorporated_area', '편입면적')
+            if inc < Decimal('0'):
                 raise ValidationError({'incorporated_area': '편입면적은 0보다 작을 수 없습니다.'})
-            if self.official_area is not None and self.incorporated_area > self.official_area:
-                raise ValidationError({'incorporated_area': '편입면적은 공부상 면적(대지면적)보다 클 수 없습니다.'})
+            if self.official_area is not None:
+                off = _to_decimal(self.official_area, 'official_area', '대지면적')
+                if inc > off:
+                    raise ValidationError({'incorporated_area': '편입면적은 공부상 면적(대지면적)보다 클 수 없습니다.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f'{self.district} {self.lot_number}'
@@ -164,12 +348,32 @@ class Site(models.Model):
         ordering = ('-project', 'order', 'lot_number')
         verbose_name = '04. 사업부지 목록'
         verbose_name_plural = '04. 사업부지 목록'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'district', 'lot_number'],
+                name='uniq_site_proj_district_lot',
+            ),
+            models.CheckConstraint(condition=Q(official_area__gte=0), name='project_site_official_area_gte_0'),
+            models.CheckConstraint(
+                condition=Q(returned_area__isnull=True) | Q(returned_area__gte=0),
+                name='project_site_returned_area_gte_0',
+            ),
+            models.CheckConstraint(
+                condition=Q(incorporated_area__isnull=True) | (
+                    Q(incorporated_area__gte=0) & Q(incorporated_area__lte=F('official_area'))
+                ),
+                name='project_site_inc_area_valid',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['project', 'order', 'lot_number']),
+        ]
 
 
 class SiteInfoFile(models.Model):
-    site = models.ForeignKey(Site, on_delete=models.CASCADE, default=None, verbose_name='등기사항전부증명서',
+    site = models.ForeignKey(Site, on_delete=models.CASCADE, verbose_name='등기사항전부증명서',
                              related_name='site_info_files')
-    file = models.FileField(upload_to=get_site_file_path, verbose_name='파일경로')
+    file = models.FileField(upload_to=get_site_file_path, verbose_name='파일경로', max_length=255)
     file_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
     file_type = models.CharField('타입', max_length=80, blank=True)
     file_size = models.PositiveBigIntegerField('사이즈', blank=True, null=True)
@@ -178,11 +382,21 @@ class SiteInfoFile(models.Model):
                                 null=True, blank=True, verbose_name='사용자')
 
     def __str__(self):
-        return self.file_name
+        return self.file_name or f'부지파일 #{self.pk}'
 
     def save(self, *args, **kwargs):
-        populate_file_meta(self)
+        file_changed = not self.pk or not getattr(self.file, '_committed', True)
+        if not file_changed and self.pk:
+            old_name = SiteInfoFile.objects.using('default').filter(pk=self.pk).values_list('file', flat=True).first()
+            file_changed = old_name != (self.file.name if self.file else '')
+        if file_changed:
+            populate_file_meta(self)
         super().save(*args, **kwargs)
+
+    class Meta:
+        ordering = ('id',)
+        verbose_name = '04-1. 부지 첨부파일'
+        verbose_name_plural = '04-1. 부지 첨부파일'
 
 
 file_cleanup_signals(SiteInfoFile)  # 파일 인스턴스 직접 삭제시
@@ -204,7 +418,7 @@ class SiteOwner(models.Model):
     sites = models.ManyToManyField(Site, through='SiteOwnshipRelationship', through_fields=('site_owner', 'site'),
                                    related_name='owners', verbose_name='소유부지')
     note = models.TextField('특이사항', blank=True, default='')
-    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
+    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name='등록자')
     updator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
                                 related_name='updated_site_owners', verbose_name='편집자')
     created = models.DateTimeField('등록일시', auto_now_add=True)
@@ -213,27 +427,64 @@ class SiteOwner(models.Model):
     def __str__(self):
         return self.owner
 
+    def clean(self):
+        super().clean()
+        _validate_project_immutable(self)
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
+
     class Meta:
         ordering = ('-id',)
         verbose_name = '05. 사업부지 소유자'
         verbose_name_plural = '05. 사업부지 소유자'
+        indexes = [
+            models.Index(fields=['project', '-id']),
+        ]
 
 
 class SiteOwnshipRelationship(models.Model):
     site = models.ForeignKey(Site, on_delete=models.CASCADE)
     site_owner = models.ForeignKey(SiteOwner, on_delete=models.CASCADE, related_name='relations')
-    ownership_ratio = models.DecimalField('소유지분', max_digits=10, decimal_places=7, null=True, blank=True)
-    owned_area = models.DecimalField('소유면적', max_digits=12, decimal_places=7, null=True, blank=True)
+    ownership_ratio = models.DecimalField(
+        '소유지분', max_digits=10, decimal_places=7, null=True, blank=True,
+        validators=[MinValueValidator(Decimal('0')), MaxValueValidator(Decimal('100'))],
+    )
+    owned_area = models.DecimalField(
+        '소유면적', max_digits=12, decimal_places=7, null=True, blank=True,
+        validators=[MinValueValidator(Decimal('0'))],
+    )
     acquisition_date = models.DateField('취득일자', null=True, blank=True)
 
     def __str__(self):
-        return f'{self.site} {self.site_owner}'
+        return f'{self.site} {self.site_owner}' if (self.site_id and self.site_owner_id) else f'소유관계 #{self.pk}'
 
     def clean(self):
         super().clean()
-        if hasattr(self, 'site') and hasattr(self, 'site_owner'):
+        if self.site_id and self.site_owner_id:
             if self.site.project_id != self.site_owner.project_id:
                 raise ValidationError('부지의 프로젝트와 소유자의 프로젝트가 일치해야 합니다.')
+            if self.pk is not None:
+                orig_proj_id = (
+                    SiteOwnshipRelationship.objects.using('default')
+                    .filter(pk=self.pk)
+                    .values_list('site__project_id', flat=True)
+                    .first()
+                )
+                if orig_proj_id is not None and orig_proj_id != self.site.project_id:
+                    raise ValidationError('기존 소유관계의 프로젝트는 변경할 수 없습니다.')
+        if self.ownership_ratio is not None:
+            ratio = _to_decimal(self.ownership_ratio, 'ownership_ratio', '소유지분')
+            if ratio < Decimal('0') or ratio > Decimal('100'):
+                raise ValidationError({'ownership_ratio': '소유지분은 0 이상 100 이하이어야 합니다.'})
+        if self.owned_area is not None:
+            area = _to_decimal(self.owned_area, 'owned_area', '소유면적')
+            if area < Decimal('0'):
+                raise ValidationError({'owned_area': '소유면적은 0보다 작을 수 없습니다.'})
+            if self.site_id and getattr(self.site, 'official_area', None) is not None:
+                if area > _to_decimal(self.site.official_area, 'official_area', '대지면적'):
+                    raise ValidationError({'owned_area': '소유면적은 해당 부지의 대지면적보다 클 수 없습니다.'})
 
     def save(self, *args, **kwargs):
         self.clean()
@@ -243,6 +494,22 @@ class SiteOwnshipRelationship(models.Model):
         ordering = ('-id',)
         verbose_name = '06. 사업부지 소유관계'
         verbose_name_plural = '06. 사업부지 소유관계'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['site', 'site_owner'],
+                name='uniq_site_ownership_site_owner',
+            ),
+            models.CheckConstraint(
+                condition=Q(ownership_ratio__isnull=True) | (
+                    Q(ownership_ratio__gte=0) & Q(ownership_ratio__lte=100)
+                ),
+                name='project_rel_ownership_ratio_0_100',
+            ),
+            models.CheckConstraint(
+                condition=Q(owned_area__isnull=True) | Q(owned_area__gte=0),
+                name='project_rel_owned_area_gte_0',
+            ),
+        ]
 
 
 class SiteOwnerConsultationLogs(models.Model):
@@ -266,22 +533,42 @@ class SiteOwnerConsultationLogs(models.Model):
     created = models.DateTimeField('등록일시', auto_now_add=True)
     updated = models.DateTimeField('수정일시', auto_now=True)
     creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
-                                   related_name='created_site_consultations', verbose_name='등록자')
+                                related_name='created_site_consultations', verbose_name='등록자')
     updator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
                                 related_name='updated_site_consultations', verbose_name='수정자')
 
     def __str__(self):
-        return f'[{self.consultation_date}] {self.site_owner.owner} - {self.title}'
+        owner_name = self.site_owner.owner if self.site_owner_id else '미지정'
+        return f'[{self.consultation_date}] {owner_name} - {self.title}'
 
     def clean(self):
         super().clean()
+        if self.pk is not None and self.site_owner_id:
+            orig_proj_id = (
+                SiteOwnerConsultationLogs.objects.using('default')
+                .filter(pk=self.pk)
+                .values_list('site_owner__project_id', flat=True)
+                .first()
+            )
+            if orig_proj_id is not None and orig_proj_id != self.site_owner.project_id:
+                raise ValidationError({'site_owner': '기존 상담 기록의 프로젝트는 변경할 수 없습니다.'})
         if self.consultation_date and self.completion_date and self.completion_date < self.consultation_date:
             raise ValidationError({'completion_date': '처리완료일은 상담일자보다 빠를 수 없습니다.'})
+
+    def save(self, *args, **kwargs):
+        self.clean()
+        super().save(*args, **kwargs)
 
     class Meta:
         ordering = ['-consultation_date', '-created']
         verbose_name = '07. 소유자 상담 기록'
         verbose_name_plural = '07. 소유자 상담 기록'
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(completion_date__isnull=True) | Q(completion_date__gte=F('consultation_date')),
+                name='project_consult_completion_gte_date',
+            ),
+        ]
         indexes = [
             models.Index(fields=['site_owner', '-consultation_date']),
         ]
@@ -289,10 +576,11 @@ class SiteOwnerConsultationLogs(models.Model):
 
 class SiteContract(models.Model):
     project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트')
-    owner = models.ForeignKey(SiteOwner, on_delete=models.CASCADE, verbose_name='소유자')
+    owner = models.ForeignKey(SiteOwner, on_delete=models.PROTECT, verbose_name='소유자')
     contract_date = models.DateField('계약체결일')
     total_price = models.PositiveBigIntegerField('총매매대금')
-    contract_area = models.DecimalField('계약면적', max_digits=12, decimal_places=7, null=True, blank=True)
+    contract_area = models.DecimalField('계약면적', max_digits=12, decimal_places=7, null=True, blank=True,
+                                        validators=[MinValueValidator(Decimal('0'))])
     down_pay1 = models.PositiveBigIntegerField('계약금1', null=True, blank=True)
     down_pay1_date = models.DateField('계약금1 지급일', null=True, blank=True)
     down_pay1_is_paid = models.BooleanField('계약금1 지급여부', default=False)
@@ -313,20 +601,26 @@ class SiteContract(models.Model):
     acc_number = models.CharField('계좌번호', max_length=25)
     acc_owner = models.CharField('예금주', max_length=20)
     note = models.TextField('특이사항', blank=True, default='')
-    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, verbose_name='등록자')
+    creator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, verbose_name='등록자')
     updator = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
                                 related_name='updated_site_contracts', verbose_name='편집자')
     created = models.DateTimeField('등록일시', auto_now_add=True)
     updated = models.DateTimeField('편집일시', auto_now=True)
 
     def __str__(self):
-        return f'{self.owner.owner} - [{self.total_price}]'
+        owner_name = self.owner.owner if self.owner_id else '미지정'
+        return f'{owner_name} - [{self.total_price}]'
 
     def clean(self):
         super().clean()
-        if hasattr(self, 'owner') and hasattr(self, 'project'):
+        _validate_project_immutable(self)
+        if self.owner_id and self.project_id:
             if self.project_id != self.owner.project_id:
                 raise ValidationError({'owner': '계약의 프로젝트와 소유자의 프로젝트가 일치해야 합니다.'})
+        if self.contract_area is not None and _to_decimal(self.contract_area, 'contract_area', '계약면적') < Decimal('0'):
+            raise ValidationError({'contract_area': '계약면적은 0보다 작을 수 없습니다.'})
+        if self.total_price is not None and self.total_price <= 0:
+            raise ValidationError({'total_price': '총매매대금은 0보다 커야 합니다.'})
 
     def save(self, *args, **kwargs):
         self.clean()
@@ -336,10 +630,21 @@ class SiteContract(models.Model):
         ordering = ('-id',)
         verbose_name = '08. 사업부지 계약현황'
         verbose_name_plural = '08. 사업부지 계약현황'
+        constraints = [
+            models.CheckConstraint(condition=Q(total_price__gt=0), name='project_site_contract_total_price_gt_0'),
+            models.CheckConstraint(
+                condition=Q(contract_area__isnull=True) | Q(contract_area__gte=0),
+                name='project_site_contract_area_gte_0',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['project', '-id']),
+            models.Index(fields=['project', 'owner']),
+        ]
 
 
 class SiteContractFile(models.Model):
-    site_contract = models.ForeignKey(SiteContract, on_delete=models.CASCADE, default=None, verbose_name='계약서',
+    site_contract = models.ForeignKey(SiteContract, on_delete=models.CASCADE, verbose_name='계약서',
                                       related_name='site_cont_files')
     file = models.FileField(upload_to=get_site_file_path, verbose_name='파일경로', max_length=255)
     file_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
@@ -350,11 +655,21 @@ class SiteContractFile(models.Model):
                                 null=True, blank=True, verbose_name='등록자')
 
     def __str__(self):
-        return self.file_name
+        return self.file_name or f'계약파일 #{self.pk}'
 
     def save(self, *args, **kwargs):
-        populate_file_meta(self)
+        file_changed = not self.pk or not getattr(self.file, '_committed', True)
+        if not file_changed and self.pk:
+            old_name = SiteContractFile.objects.using('default').filter(pk=self.pk).values_list('file', flat=True).first()
+            file_changed = old_name != (self.file.name if self.file else '')
+        if file_changed:
+            populate_file_meta(self)
         super().save(*args, **kwargs)
+
+    class Meta:
+        ordering = ('id',)
+        verbose_name = '08-1. 계약 첨부파일'
+        verbose_name_plural = '08-1. 계약 첨부파일'
 
 
 file_cleanup_signals(SiteContractFile)  # 파일 인스턴스 직접 삭제시

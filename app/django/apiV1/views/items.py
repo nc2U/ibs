@@ -17,17 +17,26 @@ from ..serializers.items import (UnitTypeSerializer, UnitFloorTypeSerializer, Ke
                                  HouseUnitSummarySerializer, OptionItemSerializer)
 
 
-def get_accessible_project_ids(user, required_perm: str = 'contract.read'):
-    """[RLS] 사용자가 특정 권한(기본: contract.read)을 보유한 프로젝트 ID 목록 반환"""
-    return get_project_ids_with_permission(user, required_perm)
+_ITEMS_READ_PERMS = ('contract.read', 'project.read', 'project.update')
+_ITEMS_WRITE_PERMS = ('contract.update', 'project.update')
+_ITEMS_DELETE_PERMS = ('contract.delete', 'project.delete')
 
 
-def _check_items_project_access(user, project_obj_or_id, required_perm: str = 'contract.update'):
+def get_accessible_project_ids(user, required_perm: str | tuple[str, ...] = _ITEMS_READ_PERMS):
+    """[RLS] 사용자가 허용 권한을 보유한 프로젝트 ID 목록 반환"""
+    perms = (required_perm,) if isinstance(required_perm, str) else tuple(required_perm)
+    allowed = set()
+    for code in perms:
+        allowed.update(get_project_ids_with_permission(user, code))
+    return list(allowed)
+
+
+def _check_items_project_access(user, project_obj_or_id, required_perm: str | tuple[str, ...] = _ITEMS_WRITE_PERMS):
     """생성/수정 시 실제 대상 객체의 소속 프로젝트에 대한 권한(RLS)을 검증합니다."""
     if not project_obj_or_id or user.is_superuser or getattr(user, 'work_manager', False):
         return
     project_id = project_obj_or_id.pk if hasattr(project_obj_or_id, 'pk') else int(project_obj_or_id)
-    if project_id not in get_project_ids_with_permission(user, required_perm):
+    if project_id not in get_accessible_project_ids(user, required_perm):
         from rest_framework.exceptions import PermissionDenied
         raise PermissionDenied('해당 프로젝트에 대한 수정 권한이 없습니다.')
 
@@ -58,8 +67,8 @@ class UnitTypeViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return None
         if self.action == 'destroy':
-            return 'contract.delete'
-        return 'contract.update'
+            return _ITEMS_DELETE_PERMS
+        return _ITEMS_WRITE_PERMS
 
     def get_queryset(self):
         user = self.request.user
@@ -97,8 +106,8 @@ class UnitFloorTypeViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return None
         if self.action == 'destroy':
-            return 'contract.delete'
-        return 'contract.update'
+            return _ITEMS_DELETE_PERMS
+        return _ITEMS_WRITE_PERMS
 
     def get_queryset(self):
         user = self.request.user
@@ -154,8 +163,8 @@ class KeyUnitViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return None
         if self.action == 'destroy':
-            return 'contract.delete'
-        return 'contract.update'
+            return _ITEMS_DELETE_PERMS
+        return _ITEMS_WRITE_PERMS
 
     def get_queryset(self):
         user = self.request.user
@@ -195,8 +204,8 @@ class BuildingUnitViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return None
         if self.action == 'destroy':
-            return 'contract.delete'
-        return 'contract.update'
+            return _ITEMS_DELETE_PERMS
+        return _ITEMS_WRITE_PERMS
 
     def get_queryset(self):
         user = self.request.user
@@ -249,8 +258,8 @@ class HouseUnitViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return None
         if self.action == 'destroy':
-            return 'contract.delete'
-        return 'contract.update'
+            return _ITEMS_DELETE_PERMS
+        return _ITEMS_WRITE_PERMS
 
     def get_queryset(self):
         user = self.request.user
@@ -379,8 +388,8 @@ class OptionItemViewSet(viewsets.ModelViewSet):
         if self.action in ('list', 'retrieve'):
             return None
         if self.action == 'destroy':
-            return 'contract.delete'
-        return 'contract.update'
+            return _ITEMS_DELETE_PERMS
+        return _ITEMS_WRITE_PERMS
 
     def get_queryset(self):
         user = self.request.user

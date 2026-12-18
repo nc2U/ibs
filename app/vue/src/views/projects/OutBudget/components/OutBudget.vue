@@ -17,7 +17,7 @@ const emit = defineEmits<{
 }>()
 
 const { can, PERM } = usePerms()
-const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE))
+const canProjectUpdate = computed(() => can(PERM.PROJECT_UPDATE) || can(PERM.LEDGER_UPDATE) || can(PERM.LEDGER_MANAGE))
 const isSuperAuth = computed(() => useAccount().superAuth)
 
 const accountList = inject<AccItem[]>('accountList')
