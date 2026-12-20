@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:flutter_widget_from_html/flutter_widget_from_html.dart';
+import 'package:markdown/markdown.dart' as md;
 import '../../../../core/api/api_client.dart';
 import '../../../../core/utils/url_utils.dart';
 import '../../../../core/constants/app_text_styles.dart';
@@ -389,7 +390,7 @@ class _NoticeDetailSheetState extends ConsumerState<NoticeDetailSheet> {
                     const SizedBox(height: 16),
                   ],
 
-                  // 4. 공지 본문 (HTML 파싱 렌더링)
+                  // 4. 공지 본문 (마크다운 → HTML 변환 후 렌더링; 레거시 HTML 본문도 호환)
                   Container(
                     width: double.infinity,
                     padding: const EdgeInsets.all(14),
@@ -400,7 +401,10 @@ class _NoticeDetailSheetState extends ConsumerState<NoticeDetailSheet> {
                     ),
                     child: notice.content.isNotEmpty
                         ? HtmlWidget(
-                            notice.content,
+                            md.markdownToHtml(
+                              notice.content,
+                              extensionSet: md.ExtensionSet.gitHubFlavored,
+                            ),
                             baseUrl: Uri.tryParse(appBaseUrl),
                             onTapUrl: launchChannelHtmlUrl,
                             textStyle: AppTextStyles.bodyMd.copyWith(
