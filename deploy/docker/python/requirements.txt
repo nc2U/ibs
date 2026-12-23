@@ -23,7 +23,7 @@ drf-spectacular>=0.28.0
 psycopg2==2.9.11
 
 openpyxl==3.1.5
-Pillow==13.0.0
+Pillow==13.1.0
 
 python-decouple==3.8
 python-magic==0.4.27
