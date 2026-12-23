@@ -1,18 +1,36 @@
+import os
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.db import models
+from django.db.models import F, Q
 from django.db.models.signals import pre_delete
 from django.dispatch import receiver
 
 from _utils.file_cleanup import file_cleanup_signals
+from _utils.file_service import BLOCKED_UPLOAD_EXTENSIONS, MAX_UPLOAD_FILE_SIZE
 from _utils.file_upload import get_upload_path, populate_file_meta
+from _utils.rrn_crypto import decrypt_rrn, encrypt_rrn, hash_rrn, normalize_and_parse_rrn
+
+
+def validate_sales_document_file(file_obj):
+    """영업 인력 증빙 서류 파일 크기 및 확장자 보안 검증"""
+    if not file_obj:
+        return
+    file_size = getattr(file_obj, 'size', 0) or 0
+    if file_size > MAX_UPLOAD_FILE_SIZE:
+        raise ValidationError('업로드 파일 크기는 50MB를 초과할 수 없습니다.')
+    ext = os.path.splitext(getattr(file_obj, 'name', '') or '')[1].lower()
+    if ext in BLOCKED_UPLOAD_EXTENSIONS:
+        raise ValidationError(f'보안상 허용되지 않는 파일 확장자({ext})입니다.')
 
 
 class SalesAgency(models.Model):
     """분양 대행사 (직영 사업부 또는 외주 대행사)"""
 
     project = models.ForeignKey(
-        'project.Project', on_delete=models.CASCADE,
+        'project.Project', on_delete=models.PROTECT,
         related_name='sales_agencies', verbose_name='프로젝트'
     )
     name = models.CharField('대행사명', max_length=100)
@@ -30,6 +48,12 @@ class SalesAgency(models.Model):
 
     class Meta:
         ordering = ['project', 'order', 'id']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['project', 'name'],
+                name='sales_agency_unique_project_name',
+            ),
+        ]
         verbose_name = '01. 분양 대행사'
         verbose_name_plural = '01. 분양 대행사 목록'
 
@@ -42,7 +66,7 @@ class SalesTeam(models.Model):
     """영업 조직 (본부 / 팀)"""
 
     agency = models.ForeignKey(
-        SalesAgency, on_delete=models.CASCADE,
+        SalesAgency, on_delete=models.PROTECT,
         related_name='teams', verbose_name='분양 대행사'
     )
     parent = models.ForeignKey(
@@ -123,9 +147,11 @@ class SalesPerson(models.Model):
     status = models.CharField('상태', max_length=2, choices=STATUS_CHOICES, default='1')
     phone = models.CharField('연락처', max_length=20)
     id_number = models.CharField(
-        '주민등록번호', max_length=20, blank=True, default='',
-        help_text='원천세 신고용 (앞자리 또는 마스킹 식별번호)'
+        '주민등록번호 (마스킹)', max_length=20, blank=True, default='',
+        help_text='원천세 신고용 주민등록번호 마스킹 표시값 (원본은 암호화 저장)'
     )
+    encrypted_id_number = models.TextField('암호화된 주민등록번호', blank=True, default='')
+    id_number_hash = models.CharField('주민등록번호 해시', max_length=64, blank=True, default='', db_index=True)
     tax_type = models.CharField('소득 구분', max_length=2, choices=TAX_TYPE_CHOICES, default='1')
     bank_name = models.CharField('정산 은행', max_length=30, blank=True, default='')
     account_number = models.CharField('계좌번호', max_length=50, blank=True, default='')
@@ -137,21 +163,106 @@ class SalesPerson(models.Model):
     updated_at = models.DateTimeField('수정일시', auto_now=True)
 
     class Meta:
-        ordering = ['team', 'duty', 'name']
+        ordering = ['team', 'duty', 'name', 'id']
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(join_date__isnull=True) | Q(quit_date__isnull=True) | Q(join_date__lte=F('quit_date')),
+                name='sales_person_join_lte_quit',
+            ),
+        ]
         verbose_name = '03. 영업 인력'
         verbose_name_plural = '03. 영업 인력 목록'
 
     def __str__(self):
         return f'{self.name} ({self.get_duty_display()} / {self.team})'
 
+    @property
+    def has_id_number(self) -> bool:
+        return bool(self.encrypted_id_number)
+
+    def set_id_number(self, raw_rrn: str) -> None:
+        raw_val = str(raw_rrn or '').strip()
+        if not raw_val:
+            self.id_number = ''
+            self.encrypted_id_number = ''
+            self.id_number_hash = ''
+            return
+        digits, _, _, masked = normalize_and_parse_rrn(raw_val)
+        self.id_number = masked
+        self.encrypted_id_number = encrypt_rrn(digits)
+        self.id_number_hash = hash_rrn(digits)
+
+    def get_plain_id_number(self, formatted: bool = True) -> str:
+        if not self.encrypted_id_number:
+            return ''
+        return decrypt_rrn(self.encrypted_id_number, formatted=formatted)
+
     def clean(self):
         super().clean()
         if self.join_date and self.quit_date and self.join_date > self.quit_date:
             raise ValidationError({'quit_date': '해촉/퇴사일은 위촉/입사일보다 이전일 수 없습니다.'})
+        raw_id = str(self.id_number or '').strip()
+        if raw_id:
+            if '*' in raw_id:
+                if not self.encrypted_id_number:
+                    raise ValidationError({'id_number': '주민등록번호는 숫자 13자리여야 합니다.'})
+            else:
+                try:
+                    normalize_and_parse_rrn(raw_id)
+                except ValidationError as exc:
+                    raise ValidationError({'id_number': exc.messages})
 
     def save(self, *args, **kwargs):
+        update_fields = kwargs.get('update_fields')
+        touch_id = update_fields is None or 'id_number' in update_fields
         self.clean()
+        if touch_id:
+            raw_id = str(self.id_number or '').strip()
+            if not raw_id:
+                self.id_number = ''
+                self.encrypted_id_number = ''
+                self.id_number_hash = ''
+            elif '*' not in raw_id:
+                self.set_id_number(raw_id)
+            if update_fields is not None:
+                uf = set(update_fields)
+                uf.update({'id_number', 'encrypted_id_number', 'id_number_hash'})
+                kwargs['update_fields'] = list(uf)
         super().save(*args, **kwargs)
+
+
+class SalesPersonSensitiveAccessLog(models.Model):
+    """영업 인력 고유식별정보(주민등록번호) 열람·변경 감사 로그"""
+
+    ACTION_CHOICES = (
+        ('reveal', '원본 열람'),
+        ('update', '등록/수정'),
+        ('clear', '삭제'),
+    )
+
+    sales_person = models.ForeignKey(
+        SalesPerson, on_delete=models.CASCADE,
+        related_name='sensitive_access_logs', verbose_name='영업 인력'
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, verbose_name='처리자'
+    )
+    action = models.CharField('행위', max_length=20, choices=ACTION_CHOICES, default='reveal')
+    reason = models.CharField('사유', max_length=255, blank=True, default='')
+    ip_address = models.GenericIPAddressField('접속 IP', null=True, blank=True)
+    created_at = models.DateTimeField('기록일시', auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+        indexes = [
+            models.Index(fields=['sales_person', '-created_at']),
+        ]
+        verbose_name = '03-1. 영업 인력 민감정보 감사 로그'
+        verbose_name_plural = '03-1. 영업 인력 민감정보 감사 로그 목록'
+
+    def __str__(self):
+        return f'{self.sales_person.name} - {self.get_action_display()} ({self.actor})'
 
 
 class CommissionPolicy(models.Model):
@@ -165,7 +276,7 @@ class CommissionPolicy(models.Model):
     )
 
     project = models.ForeignKey(
-        'project.Project', on_delete=models.CASCADE,
+        'project.Project', on_delete=models.PROTECT,
         related_name='commission_policies', verbose_name='프로젝트'
     )
     order_group = models.ForeignKey(
@@ -191,6 +302,15 @@ class CommissionPolicy(models.Model):
 
     class Meta:
         ordering = ['project', '-start_date', 'id']
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(end_date__isnull=True) | Q(start_date__lte=F('end_date')),
+                name='sales_policy_start_lte_end',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['project', 'is_active', 'start_date']),
+        ]
         verbose_name = '04. 수수료 정책'
         verbose_name_plural = '04. 수수료 정책 목록'
 
@@ -263,6 +383,9 @@ class ContractSalesAgent(models.Model):
 
     class Meta:
         ordering = ['-contract_date', '-id']
+        indexes = [
+            models.Index(fields=['contract_date', 'is_settlement_approved']),
+        ]
         verbose_name = '05. 계약 영업 매핑'
         verbose_name_plural = '05. 계약 영업 매핑 목록'
 
@@ -324,7 +447,7 @@ class SettlementPeriod(models.Model):
     )
 
     project = models.ForeignKey(
-        'project.Project', on_delete=models.CASCADE,
+        'project.Project', on_delete=models.PROTECT,
         related_name='settlement_periods', verbose_name='프로젝트'
     )
     title = models.CharField('정산 회차명', max_length=100, help_text='예: 2026년 9월 1회차 수수료 정산')
@@ -337,6 +460,7 @@ class SettlementPeriod(models.Model):
     total_tax_amount = models.PositiveBigIntegerField('총 원천세 (3.3%)', default=0)
     total_net_amount = models.PositiveBigIntegerField('총 실지급액 (세후)', default=0)
     agency_fee_total = models.PositiveBigIntegerField('대행사 수수료(차지) 합계', default=0)
+    mgm_fee_total = models.PositiveBigIntegerField('MGM 수수료 합계', default=0)
     billing_supply_price = models.PositiveBigIntegerField('시행사 청구 공급가액 (VAT 별도)', default=0)
     billing_vat = models.PositiveBigIntegerField('시행사 청구 부가가치세 (10%)', default=0)
     billing_total_amount = models.PositiveBigIntegerField('시행사 총 청구금액 (VAT 포함)', default=0)
@@ -349,6 +473,12 @@ class SettlementPeriod(models.Model):
 
     class Meta:
         ordering = ['project', '-start_date', '-id']
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(start_date__lte=F('end_date')),
+                name='sales_period_start_lte_end',
+            ),
+        ]
         verbose_name = '06. 수수료 정산 회차'
         verbose_name_plural = '06. 수수료 정산 회차 목록'
 
@@ -383,19 +513,19 @@ class CommissionPayout(models.Model):
         SalesPerson, on_delete=models.PROTECT,
         related_name='payouts', verbose_name='영업 인력'
     )
-    base_pay = models.PositiveIntegerField('기본급/일비', default=0)
+    base_pay = models.PositiveBigIntegerField('기본급/일비', default=0)
     contract_count = models.PositiveIntegerField('계약 건수', default=0)
     commission_amount = models.PositiveBigIntegerField('계약 인센티브 합계', default=0)
-    bonus_amount = models.PositiveIntegerField('보너스/활동비', default=0)
-    deduction_amount = models.PositiveIntegerField('공제/환수액', default=0)
+    bonus_amount = models.PositiveBigIntegerField('보너스/활동비', default=0)
+    deduction_amount = models.PositiveBigIntegerField('공제/환수액', default=0)
     gross_amount = models.PositiveBigIntegerField(
         '총 지급액 (세전)', default=0,
         help_text='기본급 + 인센티브 + 보너스 - 공제액'
     )
     # 3.3% 원천징수 세금 필드
-    income_tax = models.PositiveIntegerField('사업소득세 (3%)', default=0)
-    local_income_tax = models.PositiveIntegerField('지방소득세 (0.3%)', default=0)
-    total_tax = models.PositiveIntegerField('원천징수 합계 (3.3%)', default=0)
+    income_tax = models.PositiveBigIntegerField('사업소득세 (3%)', default=0)
+    local_income_tax = models.PositiveBigIntegerField('지방소득세 (0.3%)', default=0)
+    total_tax = models.PositiveBigIntegerField('원천징수 합계 (3.3%)', default=0)
     net_amount = models.PositiveBigIntegerField('실지급액 (세후)', default=0)
     pay_status = models.CharField('지급 상태', max_length=2, choices=PAY_STATUS_CHOICES, default='1', db_index=True)
     paid_date = models.DateField('실제 지급일', null=True, blank=True)
@@ -420,10 +550,10 @@ class CommissionPayout(models.Model):
         self.gross_amount = max(0, self.base_pay + self.commission_amount + self.bonus_amount - self.deduction_amount)
 
         if self.sales_person.tax_type == '1':  # 3.3% 프리랜서 사업소득
-            # 소득세 3% (원 단위 절사)
-            self.income_tax = int(self.gross_amount * 0.03 // 10 * 10)
-            # 지방소득세 0.3% (소득세의 10%, 원 단위 절사)
-            self.local_income_tax = int(self.income_tax * 0.1 // 10 * 10)
+            # 소득세 3% (정수 연산, 원 단위 절사)
+            self.income_tax = (self.gross_amount * 3 // 1000) * 10
+            # 지방소득세 0.3% (소득세의 10%, 정수 연산, 원 단위 절사)
+            self.local_income_tax = (self.income_tax // 100) * 10
             self.total_tax = self.income_tax + self.local_income_tax
         else:
             self.income_tax = 0
@@ -473,6 +603,15 @@ class PayoutContractDetail(models.Model):
 
     class Meta:
         ordering = ['payout', 'contract']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['payout', 'contract', 'role_type'],
+                name='sales_payout_detail_unique_contract_role',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['contract']),
+        ]
         verbose_name = '08. 지급 대상 계약 상세'
         verbose_name_plural = '08. 지급 대상 계약 상세 목록'
 
@@ -501,18 +640,38 @@ class CommissionClawback(models.Model):
         SalesPerson, on_delete=models.PROTECT,
         related_name='clawbacks', verbose_name='환수 대상자'
     )
-    amount = models.PositiveIntegerField('환수 금액 (원)', default=0)
-    reason = models.CharField('환수 사유', max_length=200, default='계약 해지에 따른 수수료 환수')
+    amount = models.PositiveBigIntegerField('환수 금액 (원)', default=0)
+    reason = models.CharField('환수 사유', max_length=255, default='계약 해지에 따른 수수료 환수')
     is_settled = models.BooleanField('차기 정산 상계 완료 여부', default=False)
+    settled_amount = models.PositiveBigIntegerField('실제 상계액 (원)', default=0)
     settled_payout = models.ForeignKey(
         CommissionPayout, on_delete=models.SET_NULL,
         null=True, blank=True, related_name='settled_clawbacks',
         verbose_name='상계 처리된 정산 명세'
     )
+    parent_clawback = models.ForeignKey(
+        'self', on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='rollovers',
+        verbose_name='원본 환수 건'
+    )
+    origin_payout = models.ForeignKey(
+        CommissionPayout, on_delete=models.CASCADE,
+        null=True, blank=True, related_name='created_rollover_clawbacks',
+        verbose_name='이월 발생 지급 명세'
+    )
     created_at = models.DateTimeField('환수 등록일시', auto_now_add=True)
 
     class Meta:
         ordering = ['-created_at']
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(amount__gt=0),
+                name='sales_clawback_amount_gt_0',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['sales_person', 'is_settled']),
+        ]
         verbose_name = '09. 수수료 환수 관리'
         verbose_name_plural = '09. 수수료 환수 관리 목록'
 
@@ -522,6 +681,8 @@ class CommissionClawback(models.Model):
 
     def clean(self):
         super().clean()
+        if self.amount is not None and self.amount <= 0:
+            raise ValidationError({'amount': '환수 금액은 0보다 커야 합니다.'})
         if hasattr(self, 'contract') and hasattr(self, 'sales_person'):
             if hasattr(self.sales_person, 'team') and hasattr(self.sales_person.team, 'agency'):
                 if self.sales_person.team.agency.project_id != self.contract.project_id:
@@ -587,8 +748,8 @@ class AgencyPayout(models.Model):
         return f'[외주] {self.agency.name} - {self.total_amount:,}원 (VAT 포함)'
 
     def calculate_vat(self):
-        """VAT 10% 자동 계산"""
-        self.vat_amount = int(self.agency_fee_sum * 0.1 // 10 * 10)
+        """VAT 10% 자동 계산 (정수 연산, 원 단위 절사)"""
+        self.vat_amount = (self.agency_fee_sum // 100) * 10
         self.total_amount = self.agency_fee_sum + self.vat_amount
 
     def clean(self):
@@ -622,6 +783,15 @@ class AgencyPayoutContractDetail(models.Model):
 
     class Meta:
         ordering = ['payout', 'contract']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['payout', 'contract'],
+                name='sales_agency_payout_detail_unique_contract',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['contract']),
+        ]
         verbose_name = '11. 대행사 지급 대상 계약 상세'
         verbose_name_plural = '11. 대행사 지급 대상 계약 상세 목록'
 
@@ -664,7 +834,12 @@ class SalesPersonDocument(models.Model):
         '서류 세부 명칭', max_length=100, blank=True, default='',
         help_text='서류 세부 명칭 (예: 보안서약서, 청렴각서, 사업자등록증 등. 미입력 시 서류 구분이 기본 적용됩니다)'
     )
-    file = models.FileField(upload_to=get_sales_docs_upload_path, verbose_name='첨부 파일')
+    file = models.FileField(
+        upload_to=get_sales_docs_upload_path,
+        max_length=255,
+        validators=[validate_sales_document_file],
+        verbose_name='첨부 파일',
+    )
     file_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
     file_type = models.CharField('파일 타입', max_length=80, blank=True)
     file_size = models.PositiveBigIntegerField('파일 크기', null=True, blank=True)
@@ -695,7 +870,21 @@ class SalesPersonDocument(models.Model):
     def save(self, *args, **kwargs):
         if not self.title:
             self.title = self.get_doc_type_display()
-        populate_file_meta(self)
+        update_fields = kwargs.get('update_fields')
+        should_populate_meta = False
+        if self.file and (update_fields is None or 'file' in update_fields):
+            if self._state.adding or not self.file_name or isinstance(getattr(self.file, '_file', None), UploadedFile):
+                should_populate_meta = True
+            else:
+                prev_name = (
+                    SalesPersonDocument.objects.filter(pk=self.pk)
+                    .values_list('file', flat=True)
+                    .first()
+                )
+                if prev_name != self.file.name:
+                    should_populate_meta = True
+        if should_populate_meta:
+            populate_file_meta(self)
         super().save(*args, **kwargs)
 
 
@@ -708,5 +897,6 @@ def _restore_settled_clawbacks_on_payout_delete(sender, instance, **kwargs):
     CommissionClawback.objects.filter(settled_payout=instance).update(
         is_settled=False,
         settled_payout=None,
+        settled_amount=0,
     )
 

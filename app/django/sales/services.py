@@ -21,7 +21,7 @@ sales/services.py
 from __future__ import annotations
 
 from django.db import transaction
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, Exists, OuterRef, Q, Sum
 
 from sales.models import (
     CommissionClawback,
@@ -114,21 +114,37 @@ def _find_leader(team, leader_cache: dict[int, SalesPerson] | None = None) -> Sa
 
 def _find_director(team, director_cache: dict[int, SalesPerson] | None = None) -> SalesPerson | None:
     """
-    상위 조직(parent_team) 내 재직 중인 본부장(duty='3' or '4') 탐색.
-    상위 조직이 없으면 현재 팀에서도 탐색.
+    현재 팀 및 상위 조직(parent 체인 전체)을 순회하며 가장 가까운 재직 중 본부장(duty='3' or '4') 탐색.
+    (다단계 조직 및 순환 참조 방어 포함)
     """
-    parent = getattr(team, 'parent', None)
-    search_team = parent if parent else team
-    search_team_id = getattr(search_team, 'pk', None)
-    if director_cache is not None and search_team_id is not None:
-        return director_cache.get(search_team_id)
-    return (
-        SalesPerson.objects.filter(
-            team=search_team, duty__in=('3', '4'), status='1'
-        )
-        .order_by('duty', 'name')
-        .first()
-    )
+    if team is None:
+        return None
+    curr = team
+    visited: set[int] = set()
+    search_teams = []
+    while curr is not None and curr.pk not in visited:
+        visited.add(curr.pk)
+        search_teams.append(curr)
+        curr = getattr(curr, 'parent', None)
+
+    # 하위 팀보다 상위 본부(parent)의 본부장을 우선 탐색하되,
+    # 상위 조직이 없는 단일 팀이면 현재 팀에서 탐색
+    ordered_teams = search_teams[1:] if len(search_teams) > 1 else search_teams
+    for candidate in ordered_teams:
+        cid = getattr(candidate, 'pk', None)
+        if director_cache is not None and cid is not None:
+            found = director_cache.get(cid)
+            if found:
+                return found
+        elif cid is not None:
+            found = (
+                SalesPerson.objects.filter(team=candidate, duty__in=('3', '4'), status='1')
+                .order_by('duty', 'name')
+                .first()
+            )
+            if found:
+                return found
+    return None
 
 
 def _build_direct_targets(
@@ -225,18 +241,25 @@ def validate_org_health(project) -> dict:
     )
 
     for agency in direct_agencies:
-        # 하위 팀이 없는 최하위 팀(leaf team)만 검사
-        leaf_teams = list(SalesTeam.objects.filter(
-            agency=agency, is_active=True, sub_teams__isnull=True
-        ).select_related('parent'))
+        # 활성 하위 팀이 없는 최하위 활성 팀(leaf team)만 검사 (비활성 하위 팀만 가진 팀도 누락 없이 포함)
+        active_child_exists = SalesTeam.objects.filter(parent=OuterRef('pk'), is_active=True)
+        leaf_teams = list(
+            SalesTeam.objects.filter(agency=agency, is_active=True)
+            .annotate(has_active_child=Exists(active_child_exists))
+            .filter(has_active_child=False)
+            .select_related('parent')
+        )
 
         if not leaf_teams:
             continue
 
-        leaf_team_ids = [t.pk for t in leaf_teams]
+        # 다단계 상위 본부 탐색을 위한 팀 parent 매핑 로드
+        parent_map: dict[int, int | None] = dict(
+            SalesTeam.objects.filter(agency=agency).values_list('pk', 'parent_id')
+        )
 
         # ── N+1 제거: 팀별 duty 분포를 한 번에 집계 ──
-        # 자신 팀 + 상위 팀(parent)까지 한 번에 커버하기 위해 agency 전체 재직자 집계
+        # 자신 팀 + 모든 상위 본부까지 한 번에 커버하기 위해 agency 전체 재직자 집계
         duty_counts = (
             SalesPerson.objects
             .filter(team__agency=agency, status='1')
@@ -254,10 +277,17 @@ def validate_org_health(project) -> dict:
                 continue
 
             has_leader = bool(duty_map.get(team.pk, {}).get('2', 0))
-            search_team_id = team.parent_id if team.parent_id else team.pk
-            has_director = bool(
-                duty_map.get(search_team_id, {}).get('3', 0)
-                or duty_map.get(search_team_id, {}).get('4', 0)
+            ancestor_ids: list[int] = []
+            curr_id = parent_map.get(team.pk)
+            visited: set[int] = {team.pk}
+            while curr_id is not None and curr_id not in visited:
+                visited.add(curr_id)
+                ancestor_ids.append(curr_id)
+                curr_id = parent_map.get(curr_id)
+            search_ids = ancestor_ids if ancestor_ids else [team.pk]
+            has_director = any(
+                duty_map.get(sid, {}).get('3', 0) or duty_map.get(sid, {}).get('4', 0)
+                for sid in search_ids
             )
 
             if not has_leader and not has_director:
@@ -372,6 +402,15 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
         elif sp.duty in ('3', '4') and sp.team_id not in director_cache:
             director_cache[sp.team_id] = sp
 
+    # 다단계 조직 상위 탐색을 위한 팀 맵 캐싱 (루프 내 parent lazy load N+1 방지)
+    from sales.models import SalesTeam
+    team_map: dict[int, SalesTeam] = {
+        t.pk: t
+        for t in SalesTeam.objects.filter(agency__project=period.project)
+    }
+    for t in team_map.values():
+        t.parent = team_map.get(t.parent_id) if t.parent_id else None
+
     # ── 이중 정산 방지: 이미 다른 정산 회차에 포함된 계약건 제외 ──
     other_settled_contract_ids = set(
         PayoutContractDetail.objects.filter(
@@ -397,19 +436,23 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
         'contract__unit_type',
         'agency',
         'sales_person__team__agency',
-        'sales_person__team__parent',
         'team__agency',
-        'team__parent',
         'policy',
     )
 
     if other_settled_contract_ids:
         mappings = mappings.exclude(contract_id__in=other_settled_contract_ids)
 
-    # ── 재계산 시 기존 회차의 환수금 상계 초기화 ──
-    # 환수금 영구 유실 방지: 기존 회차 Payout에 상계되었던 clawback들을 미상계로 복원
+    # ── 재계산 시 기존 회차의 환수금 상계 및 미상계 이월 레코드 초기화 ──
+    # 환수금 영구 유실 방지: 이전 실행에서 생성된 미상계 이월건을 삭제하고,
+    # 기존 회차 Payout에 상계되었던 clawback들을 미상계로 복원한다.
+    prev_clawback_person_ids = set(
+        CommissionClawback.objects.filter(settled_payout__period=period)
+        .values_list('sales_person_id', flat=True)
+    )
+    CommissionClawback.objects.filter(origin_payout__period=period, is_settled=False).delete()
     CommissionClawback.objects.filter(settled_payout__period=period).update(
-        is_settled=False, settled_payout=None
+        is_settled=False, settled_payout=None, settled_amount=0
     )
 
     # ── 직영 매핑: person_id → {person, [(contract, fee, role_type)]} ──
@@ -421,7 +464,8 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
     direct_contract_count = 0
     agency_contract_count = 0
     direct_agency_fee_total = 0  # 직영 대행사 차지(agency_fee) 합계
-    direct_supply_price = 0      # 직영 계약 총 분양수수료 공급가액 (인력 수수료 + 대행사 차지)
+    direct_supply_price = 0      # 직영 계약 총 분양수수료 공급가액 (인력 수수료 + 대행사 차지 + MGM)
+    total_mgm_fee = 0            # 직영 + 외주 MGM 수수료 합계
 
     for m in mappings:
         agency = m.agency or (m.team.agency if m.team else None)
@@ -429,17 +473,19 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
             continue
         is_direct = agency.is_direct_managed
         policy = _resolve_policy(m, cached_policies)
+        mgm_fee = int(m.mgm_fee or 0)
+        total_mgm_fee += mgm_fee
 
-        if is_direct and m.sales_person:
+        if is_direct:
             direct_contract_count += 1
             agency_fee = policy.agency_fee if policy else 0
             direct_agency_fee_total += agency_fee
 
-            # 계약 건당 총 공급가액 (인력 수수료 + 대행사 수수료)
+            # 계약 건당 총 공급가액 (인력 수수료 + 대행사 수수료 + MGM 수수료)
             unit_total_fee = (
                 (policy.agent_fee + policy.leader_fee + policy.director_fee + policy.agency_fee)
                 if policy else 0
-            )
+            ) + mgm_fee
             direct_supply_price += unit_total_fee
 
             # 직영 대행사 청구 집계용
@@ -456,40 +502,47 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
                 'fee': unit_total_fee,
             })
 
-            # 직영 운영인력 계층별 타깃 (bubble-up 로직 적용)
-            if policy:
-                targets, unallocated = _build_direct_targets(
-                    m.sales_person, m.team, policy,
-                    leader_cache=leader_cache, director_cache=director_cache
-                )
-                # 귀속 fee를 직영 대행사에 누적
-                agency_map[aid]['unallocated_fee'] += unallocated
-            else:
-                targets = []
+            if m.sales_person:
+                resolved_team = team_map.get(m.team_id) or team_map.get(m.sales_person.team_id) or m.team or m.sales_person.team
+                # 직영 운영인력 계층별 타깃 (bubble-up 로직 적용)
+                if policy:
+                    targets, unallocated = _build_direct_targets(
+                        m.sales_person, resolved_team, policy,
+                        leader_cache=leader_cache, director_cache=director_cache
+                    )
+                    # 귀속 fee를 직영 대행사에 누적
+                    agency_map[aid]['unallocated_fee'] += unallocated
+                else:
+                    targets = []
 
-            for person, fee, role in targets:
-                pid = person.pk
-                if pid not in direct_map:
-                    direct_map[pid] = {
-                        'person': person,
-                        'contracts': [],
-                    }
-                direct_map[pid]['contracts'].append({
-                    'contract': m.contract,
-                    'fee': fee,
-                    'role_type': role,
-                })
+                if mgm_fee > 0:
+                    targets.append((m.sales_person, mgm_fee, 'mgm'))
+
+                for person, fee, role in targets:
+                    pid = person.pk
+                    if pid not in direct_map:
+                        direct_map[pid] = {
+                            'person': person,
+                            'contracts': [],
+                        }
+                    direct_map[pid]['contracts'].append({
+                        'contract': m.contract,
+                        'fee': fee,
+                        'role_type': role,
+                    })
+            else:
+                # 직영 대행사에 담당 영업직원이 미배정된 경우: 외주로 오분류하지 않고 귀속 이익으로 집계
+                agency_map[aid]['unallocated_fee'] += max(0, unit_total_fee - agency_fee)
         else:
             # 외주: 대행사 단위 집계
             # 외주 대행사가 소속 영업 인력에게 재정산하므로,
-            # 시행사는 (agent_fee + leader_fee + director_fee + agency_fee) 전액을 대행사에 일괄 지급.
+            # 시행사는 (agent_fee + leader_fee + director_fee + agency_fee + mgm_fee) 전액을 대행사에 일괄 지급.
             agency_contract_count += 1
             aid = agency.pk
-            # 전체 수수료 합산 = 정책 상 모든 fee 항목 합계
             total_policy_fee = (
                 (policy.agent_fee + policy.leader_fee + policy.director_fee + policy.agency_fee)
                 if policy else 0
-            )
+            ) + mgm_fee
             if aid not in agency_map:
                 agency_map[aid] = {
                     'agency': agency,
@@ -514,30 +567,56 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
         person: SalesPerson = data['person']
         c_list = data['contracts']
         comm_sum = sum(c['fee'] for c in c_list)
-        c_count = len(c_list)
+        # 동일 계약에 agent + mgm 등 복수 상세가 생성되더라도 계약 건수는 고유 계약 기준으로 산출
+        c_count = len({c['contract'].pk for c in c_list})
 
-        # 미상계 환수금
-        clawbacks = CommissionClawback.objects.filter(
-            sales_person=person, is_settled=False
-        )
-        clawback_sum = clawbacks.aggregate(total=Sum('amount'))['total'] or 0
+        existing_payout = CommissionPayout.objects.filter(period=period, sales_person=person).first()
+        existing_base = existing_payout.base_pay if existing_payout else 0
+        existing_bonus = existing_payout.bonus_amount if existing_payout else 0
+        available = existing_base + comm_sum + existing_bonus
 
-        payout, created = CommissionPayout.objects.get_or_create(
-            period=period,
-            sales_person=person,
-            defaults={
-                'contract_count': c_count,
-                'commission_amount': comm_sum,
-                'deduction_amount': clawback_sum,
-                'bank_name': person.bank_name,
-                'account_number': person.account_number,
-                'account_holder': person.account_holder,
-            },
+        # 프로젝트 범위 내 미상계 환수금 FIFO 부분 상계 및 잔액 자동 이월
+        clawbacks = list(
+            CommissionClawback.objects.filter(
+                sales_person=person,
+                contract__project=period.project,
+                is_settled=False,
+            ).order_by('created_at', 'id')
         )
-        if not created:
+        remaining = available
+        actual_deduction = 0
+        full_settle: list[CommissionClawback] = []
+        partial_settle: tuple[CommissionClawback, int, int] | None = None
+        for cb in clawbacks:
+            if remaining <= 0:
+                break
+            if cb.amount <= remaining:
+                full_settle.append(cb)
+                actual_deduction += cb.amount
+                remaining -= cb.amount
+            else:
+                partial_settle = (cb, remaining, cb.amount - remaining)
+                actual_deduction += remaining
+                remaining = 0
+                break
+
+        if existing_payout is None:
+            payout = CommissionPayout.objects.create(
+                period=period,
+                sales_person=person,
+                contract_count=c_count,
+                commission_amount=comm_sum,
+                deduction_amount=actual_deduction,
+                bank_name=person.bank_name,
+                account_number=person.account_number,
+                account_holder=person.account_holder,
+            )
+        else:
+            payout = existing_payout
             payout.contract_count = c_count
             payout.commission_amount = comm_sum
-            payout.deduction_amount = clawback_sum
+            if clawbacks or pid in prev_clawback_person_ids:
+                payout.deduction_amount = actual_deduction
             payout.save()
 
         payout.contract_details.all().delete()
@@ -551,8 +630,27 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
             for c in c_list
         ])
 
-        if clawback_sum > 0:
-            clawbacks.update(is_settled=True, settled_payout=payout)
+        for cb in full_settle:
+            cb.is_settled = True
+            cb.settled_payout = payout
+            cb.settled_amount = cb.amount
+            cb.save(update_fields=['is_settled', 'settled_payout', 'settled_amount'])
+
+        if partial_settle is not None:
+            cb, settled_amt, rollover_amt = partial_settle
+            cb.is_settled = True
+            cb.settled_payout = payout
+            cb.settled_amount = settled_amt
+            cb.save(update_fields=['is_settled', 'settled_payout', 'settled_amount'])
+            CommissionClawback.objects.create(
+                contract=cb.contract,
+                sales_person=cb.sales_person,
+                amount=rollover_amt,
+                reason=f'[잔액 이월] {cb.reason}'[:255],
+                is_settled=False,
+                parent_clawback=cb,
+                origin_payout=payout,
+            )
 
         direct_person_count += 1
 
@@ -590,7 +688,7 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
             ap.contract_count = c_count
             ap.agency_fee_sum = fee_sum
             ap.unallocated_fee = unallocated
-            if not ap.note:
+            if not ap.note or ap.note.startswith('[직영 대행 청구]') or ap.note.startswith('[외주 대행 정산]'):
                 ap.note = note_text
             ap.save()  # calculate_vat() called in save()
 
@@ -616,15 +714,16 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
     period.total_tax_amount = direct_payouts.aggregate(s=Sum('total_tax'))['s'] or 0
     period.total_net_amount = direct_payouts.aggregate(s=Sum('net_amount'))['s'] or 0
 
-    # 대행사 몫 및 시행사 청구 금액 (직영 + 외주)
+    # 대행사 몫 및 시행사 청구 금액 (직영 + 외주 + MGM)
     external_supply_price = sum(
         sum(c['fee'] for c in data['contracts'])
         for data in agency_map.values()
         if not data.get('is_direct', False)
     )
     period.agency_fee_total = direct_agency_fee_total
+    period.mgm_fee_total = total_mgm_fee
     period.billing_supply_price = direct_supply_price + external_supply_price
-    period.billing_vat = int(period.billing_supply_price * 0.1 // 10 * 10)
+    period.billing_vat = (period.billing_supply_price // 100) * 10
     period.billing_total_amount = period.billing_supply_price + period.billing_vat
     period.save()
 
@@ -642,6 +741,7 @@ def generate_period_payouts(period: SettlementPeriod) -> dict:
         'total_gross_amount': period.total_gross_amount,
         'total_agency_amount': total_agency_amount,
         'agency_fee_total': period.agency_fee_total,
+        'total_mgm_fee': total_mgm_fee,
         'billing_supply_price': period.billing_supply_price,
         'billing_vat': period.billing_vat,
         'billing_total_amount': period.billing_total_amount,
@@ -665,13 +765,44 @@ def recalculate_period_totals(period: SettlementPeriod) -> SettlementPeriod:
     period.total_tax_amount = direct_payouts.aggregate(s=Sum('total_tax'))['s'] or 0
     period.total_net_amount = direct_payouts.aggregate(s=Sum('net_amount'))['s'] or 0
 
+    direct_cids = set(
+        PayoutContractDetail.objects.filter(payout__period=period)
+        .values_list('contract_id', flat=True)
+    )
+    agency_cids = set(
+        AgencyPayoutContractDetail.objects.filter(payout__period=period)
+        .values_list('contract_id', flat=True)
+    )
+    if direct_cids or agency_cids:
+        period.total_contracts = len(direct_cids | agency_cids)
+        direct_mgm = (
+            PayoutContractDetail.objects.filter(payout__period=period, role_type='mgm')
+            .aggregate(s=Sum('unit_fee'))['s'] or 0
+        )
+        outsource_cids = set(
+            AgencyPayoutContractDetail.objects.filter(
+                payout__period=period, payout__agency__is_direct_managed=False
+            ).values_list('contract_id', flat=True)
+        )
+        outsource_mgm = (
+            ContractSalesAgent.objects.filter(contract_id__in=outsource_cids)
+            .aggregate(s=Sum('mgm_fee'))['s'] or 0
+            if outsource_cids else 0
+        )
+        period.mgm_fee_total = direct_mgm + outsource_mgm
+    elif not direct_payouts.exists() and not agency_payouts.exists():
+        period.total_contracts = 0
+        period.agency_fee_total = 0
+        period.mgm_fee_total = 0
+
     supply_sum = agency_payouts.aggregate(s=Sum('agency_fee_sum'))['s'] or 0
     period.billing_supply_price = supply_sum
-    period.billing_vat = int(period.billing_supply_price * 0.1 // 10 * 10)
+    period.billing_vat = (period.billing_supply_price // 100) * 10
     period.billing_total_amount = period.billing_supply_price + period.billing_vat
 
     period.save(update_fields=[
-        'total_gross_amount', 'total_tax_amount', 'total_net_amount',
+        'total_contracts', 'total_gross_amount', 'total_tax_amount', 'total_net_amount',
+        'agency_fee_total', 'mgm_fee_total',
         'billing_supply_price', 'billing_vat', 'billing_total_amount', 'updated_at',
     ])
     return period

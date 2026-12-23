@@ -1,8 +1,13 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 from rest_framework import serializers
+
+from _utils.rrn_crypto import normalize_and_parse_rrn
 from sales.models import (
     SalesAgency, SalesTeam, SalesPerson, SalesPersonDocument, CommissionPolicy,
     ContractSalesAgent, SettlementPeriod, CommissionPayout,
     PayoutContractDetail, CommissionClawback, AgencyPayout, AgencyPayoutContractDetail,
+    validate_sales_document_file,
 )
 
 
@@ -14,6 +19,11 @@ class SalesAgencySerializer(serializers.ModelSerializer):
             'business_number', 'ceo_name', 'phone', 'order',
             'is_active', 'created_at', 'updated_at'
         )
+
+    def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '대행사의 소속 프로젝트는 변경할 수 없습니다.'})
+        return attrs
 
 
 class SalesTeamSerializer(serializers.ModelSerializer):
@@ -31,6 +41,11 @@ class SalesTeamSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         agency = attrs.get('agency') or (self.instance.agency if self.instance else None)
         parent = attrs.get('parent') if 'parent' in attrs else (self.instance.parent if self.instance else None)
+        if self.instance and 'agency' in attrs and attrs['agency'].pk != self.instance.agency_id:
+            if attrs['agency'].project_id != self.instance.agency.project_id:
+                raise serializers.ValidationError({'agency': '조직을 다른 프로젝트의 대행사로 이동할 수 없습니다.'})
+            if self.instance.members.exists() or self.instance.contract_mappings.exists():
+                raise serializers.ValidationError({'agency': '소속 인력 또는 계약 매핑이 존재하는 조직은 대행사를 변경할 수 없습니다.'})
         if agency and parent:
             if parent.agency_id != agency.pk:
                 raise serializers.ValidationError({'parent': '상위 조직은 동일한 대행사 소속이어야 합니다.'})
@@ -66,7 +81,23 @@ class SalesPersonDocumentSerializer(serializers.ModelSerializer):
             'is_verified', 'verified_at', 'verified_by', 'verified_by_name',
             'uploader', 'uploader_name', 'created_at', 'updated_at'
         )
-        read_only_fields = ('file_name', 'file_type', 'file_size', 'uploader', 'created_at', 'updated_at')
+        read_only_fields = (
+            'file_name', 'file_type', 'file_size',
+            'is_verified', 'verified_at', 'verified_by',
+            'uploader', 'created_at', 'updated_at'
+        )
+
+    def validate_file(self, value):
+        try:
+            validate_sales_document_file(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'sales_person' in attrs and attrs['sales_person'].pk != self.instance.sales_person_id:
+            raise serializers.ValidationError({'sales_person': '서류의 소속 영업 인력은 변경할 수 없습니다.'})
+        return attrs
 
 
 class SalesPersonSerializer(serializers.ModelSerializer):
@@ -75,6 +106,7 @@ class SalesPersonSerializer(serializers.ModelSerializer):
     duty_display = serializers.CharField(source='get_duty_display', read_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
     tax_type_display = serializers.CharField(source='get_tax_type_display', read_only=True)
+    has_id_number = serializers.BooleanField(read_only=True)
     documents_count = serializers.SerializerMethodField()
     documents = SalesPersonDocumentSerializer(many=True, read_only=True)
 
@@ -83,25 +115,35 @@ class SalesPersonSerializer(serializers.ModelSerializer):
         fields = (
             'id', 'team', 'team_name', 'agency_name', 'user',
             'name', 'duty', 'duty_display', 'status', 'status_display',
-            'phone', 'id_number', 'tax_type', 'tax_type_display',
+            'phone', 'id_number', 'has_id_number', 'tax_type', 'tax_type_display',
             'bank_name', 'account_number', 'account_holder',
             'join_date', 'quit_date', 'notes', 'documents_count', 'documents',
             'created_at', 'updated_at'
         )
 
     def validate_id_number(self, value):
-        """원천세 신고용 주민등록번호 형식 및 유효성 검증"""
+        """원천세 신고용 주민등록번호 형식 검증 (마스킹 값 재전송 시 보존 허용)"""
         if not value:
             return ''
-        cleaned = value.strip().replace('-', '')
-        if cleaned and (len(cleaned) != 13 or not cleaned.isdigit()):
-            raise serializers.ValidationError('주민등록번호는 13자리 숫자(또는 생년월일 6자리-뒷자리 7자리) 형식이어야 합니다.')
-        # 7번째 자리(성별 코드) 기본 유효성 (1~8)
-        if cleaned and cleaned[6] not in '12345678':
-            raise serializers.ValidationError('올바르지 않은 주민등록번호 뒷자리 형식입니다.')
-        return value.strip()
+        raw = str(value).strip()
+        if not raw:
+            return ''
+        if '*' in raw:
+            if self.instance and raw == self.instance.id_number:
+                return raw
+            raise serializers.ValidationError('유효한 주민등록번호 13자리를 입력하세요.')
+        try:
+            normalize_and_parse_rrn(raw)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages)
+        return raw
 
     def validate(self, attrs):
+        if 'id_number' in attrs and attrs['id_number'] and '*' in str(attrs['id_number']):
+            attrs.pop('id_number')
+        if self.instance and 'team' in attrs and attrs['team'].pk != self.instance.team_id:
+            if attrs['team'].agency.project_id != self.instance.team.agency.project_id:
+                raise serializers.ValidationError({'team': '영업인력을 다른 프로젝트 소속 팀으로 이동할 수 없습니다.'})
         join_date = attrs.get('join_date') if 'join_date' in attrs else (self.instance.join_date if self.instance else None)
         quit_date = attrs.get('quit_date') if 'quit_date' in attrs else (self.instance.quit_date if self.instance else None)
         if join_date and quit_date and join_date > quit_date:
@@ -133,6 +175,8 @@ class CommissionPolicySerializer(serializers.ModelSerializer):
         )
 
     def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '수수료 정책의 소속 프로젝트는 변경할 수 없습니다.'})
         project = attrs.get('project') or (self.instance.project if self.instance else None)
         order_group = attrs.get('order_group') if 'order_group' in attrs else (self.instance.order_group if self.instance else None)
         unit_type = attrs.get('unit_type') if 'unit_type' in attrs else (self.instance.unit_type if self.instance else None)
@@ -181,6 +225,8 @@ class ContractSalesAgentSerializer(serializers.ModelSerializer):
         read_only_fields = ('approved_by', 'approved_at', 'created_at', 'updated_at')
 
     def validate(self, attrs):
+        if self.instance and 'contract' in attrs and attrs['contract'].pk != self.instance.contract_id:
+            raise serializers.ValidationError({'contract': '계약 영업 매핑의 대상 계약은 변경할 수 없습니다.'})
         contract = attrs['contract'] if 'contract' in attrs else (self.instance.contract if self.instance else None)
         agency = attrs['agency'] if 'agency' in attrs else (self.instance.agency if self.instance else None)
         sales_person = attrs['sales_person'] if 'sales_person' in attrs else (self.instance.sales_person if self.instance else None)
@@ -202,6 +248,31 @@ class ContractSalesAgentSerializer(serializers.ModelSerializer):
             if policy and policy.project_id != contract.project_id:
                 raise serializers.ValidationError({'policy': '수수료 정책의 프로젝트와 계약의 프로젝트가 일치해야 합니다.'})
         return attrs
+
+    def create(self, validated_data):
+        request = self.context.get('request')
+        user = request.user if (request and request.user and request.user.is_authenticated) else None
+        if validated_data.get('is_settlement_approved', True):
+            validated_data['approved_by'] = user
+            validated_data['approved_at'] = timezone.now()
+        else:
+            validated_data['approved_by'] = None
+            validated_data['approved_at'] = None
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        if 'is_settlement_approved' in validated_data:
+            new_state = validated_data['is_settlement_approved']
+            if new_state != instance.is_settlement_approved:
+                request = self.context.get('request')
+                user = request.user if (request and request.user and request.user.is_authenticated) else None
+                if new_state:
+                    validated_data['approved_by'] = user
+                    validated_data['approved_at'] = timezone.now()
+                else:
+                    validated_data['approved_by'] = None
+                    validated_data['approved_at'] = None
+        return super().update(instance, validated_data)
 
     def get_unit_info(self, obj):
         if obj.contract and obj.contract.key_unit and hasattr(obj.contract.key_unit, 'houseunit'):
@@ -271,10 +342,15 @@ class CommissionPayoutSerializer(serializers.ModelSerializer):
         )
         read_only_fields = (
             'gross_amount', 'income_tax', 'local_income_tax', 'total_tax',
-            'net_amount', 'created_at', 'updated_at'
+            'net_amount', 'pay_status', 'paid_date', 'created_at', 'updated_at'
         )
 
     def validate(self, attrs):
+        if self.instance:
+            if 'period' in attrs and attrs['period'].pk != self.instance.period_id:
+                raise serializers.ValidationError({'period': '지급 명세의 정산 회차는 변경할 수 없습니다.'})
+            if 'sales_person' in attrs and attrs['sales_person'].pk != self.instance.sales_person_id:
+                raise serializers.ValidationError({'sales_person': '지급 명세의 대상 영업인력은 변경할 수 없습니다.'})
         period = attrs.get('period') or (self.instance.period if self.instance else None)
         sales_person = attrs.get('sales_person') or (self.instance.sales_person if self.instance else None)
         if period and sales_person and hasattr(sales_person, 'team') and hasattr(sales_person.team, 'agency'):
@@ -296,16 +372,18 @@ class SettlementPeriodSerializer(serializers.ModelSerializer):
             'id', 'project', 'title', 'start_date', 'end_date', 'payout_date',
             'status', 'status_display', 'total_contracts',
             'total_gross_amount', 'total_tax_amount', 'total_net_amount',
-            'agency_fee_total', 'billing_supply_price', 'billing_vat', 'billing_total_amount',
+            'agency_fee_total', 'mgm_fee_total', 'billing_supply_price', 'billing_vat', 'billing_total_amount',
             'payout_count', 'agency_payout_count', 'created_by', 'created_at', 'updated_at'
         )
         read_only_fields = (
             'status', 'total_contracts', 'total_gross_amount', 'total_tax_amount',
-            'total_net_amount', 'agency_fee_total', 'billing_supply_price',
+            'total_net_amount', 'agency_fee_total', 'mgm_fee_total', 'billing_supply_price',
             'billing_vat', 'billing_total_amount', 'created_by', 'created_at', 'updated_at'
         )
 
     def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '정산 회차의 소속 프로젝트는 변경할 수 없습니다.'})
         start_date = attrs.get('start_date') if 'start_date' in attrs else (self.instance.start_date if self.instance else None)
         end_date = attrs.get('end_date') if 'end_date' in attrs else (self.instance.end_date if self.instance else None)
         if start_date and end_date and start_date > end_date:
@@ -331,10 +409,25 @@ class CommissionClawbackSerializer(serializers.ModelSerializer):
         model = CommissionClawback
         fields = (
             'id', 'contract', 'contract_serial', 'sales_person', 'sales_person_name',
-            'amount', 'reason', 'is_settled', 'settled_payout', 'created_at'
+            'amount', 'reason', 'is_settled', 'settled_amount', 'settled_payout',
+            'parent_clawback', 'origin_payout', 'created_at'
+        )
+        read_only_fields = (
+            'is_settled', 'settled_amount', 'settled_payout',
+            'parent_clawback', 'origin_payout', 'created_at'
         )
 
+    def validate_amount(self, value):
+        if value is None or value <= 0:
+            raise serializers.ValidationError('환수 금액은 0보다 커야 합니다.')
+        return value
+
     def validate(self, attrs):
+        if self.instance:
+            if 'contract' in attrs and attrs['contract'].pk != self.instance.contract_id:
+                raise serializers.ValidationError({'contract': '환수 내역의 대상 계약은 변경할 수 없습니다.'})
+            if 'sales_person' in attrs and attrs['sales_person'].pk != self.instance.sales_person_id:
+                raise serializers.ValidationError({'sales_person': '환수 내역의 대상 영업인력은 변경할 수 없습니다.'})
         contract = attrs.get('contract') or (self.instance.contract if self.instance else None)
         sales_person = attrs.get('sales_person') or (self.instance.sales_person if self.instance else None)
         if contract and sales_person and hasattr(sales_person, 'team') and hasattr(sales_person.team, 'agency'):
@@ -372,9 +465,14 @@ class AgencyPayoutSerializer(serializers.ModelSerializer):
             'business_number', 'bank_name', 'account_number', 'account_holder',
             'note', 'contract_details', 'created_at', 'updated_at'
         )
-        read_only_fields = ('vat_amount', 'total_amount', 'created_at', 'updated_at')
+        read_only_fields = ('vat_amount', 'total_amount', 'pay_status', 'paid_date', 'created_at', 'updated_at')
 
     def validate(self, attrs):
+        if self.instance:
+            if 'period' in attrs and attrs['period'].pk != self.instance.period_id:
+                raise serializers.ValidationError({'period': '대행사 지급 명세의 정산 회차는 변경할 수 없습니다.'})
+            if 'agency' in attrs and attrs['agency'].pk != self.instance.agency_id:
+                raise serializers.ValidationError({'agency': '대행사 지급 명세의 대상 대행사는 변경할 수 없습니다.'})
         period = attrs.get('period') or (self.instance.period if self.instance else None)
         agency = attrs.get('agency') or (self.instance.agency if self.instance else None)
         if period and agency and agency.project_id != period.project_id:

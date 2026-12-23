@@ -64,6 +64,7 @@ export interface SalesPerson {
   status_display?: string
   phone: string
   id_number: string
+  has_id_number?: boolean
   tax_type: TaxType
   tax_type_display?: string
   bank_name: string
@@ -187,6 +188,7 @@ export interface SettlementPeriod {
   total_tax_amount: number
   total_net_amount: number
   agency_fee_total?: number
+  mgm_fee_total?: number
   billing_supply_price?: number
   billing_vat?: number
   billing_total_amount?: number
@@ -255,6 +257,9 @@ export interface CommissionClawback {
   amount: number
   reason: string
   is_settled: boolean
+  settled_amount?: number
   settled_payout: number | null
+  parent_clawback?: number | null
+  origin_payout?: number | null
   created_at: string
 }

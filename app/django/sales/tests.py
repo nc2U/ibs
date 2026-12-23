@@ -672,7 +672,7 @@ class SalesAPITests(APITestCase):
         self.assertEqual(res.data['total_contracts'], 0)
 
     def test_confirm_settlement_action(self):
-        """정산 회차 확정 (상태: 정산 확정 '2') 액션 검증"""
+        """정산 회차 확정 (상태: 정산 확정 '2') 액션 검증 및 빈 회차 확정 400 차단"""
         period = SettlementPeriod.objects.create(
             project=self.project,
             title='2026년 9월 1회차 수수료 정산',
@@ -681,6 +681,15 @@ class SalesAPITests(APITestCase):
             status='1'  # 작성 중
         )
         url = f'/api/v1/sales-settlement-period/{period.id}/confirm-settlement/'
+        # 지급 명세가 없는 빈 회차는 확정 차단(400)
+        res_empty = self.client.post(url)
+        self.assertEqual(res_empty.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        CommissionPayout.objects.create(
+            period=period,
+            sales_person=self.counselor,
+            commission_amount=1000000,
+        )
         res = self.client.post(url)
         self.assertEqual(res.status_code, http_status.HTTP_200_OK)
 
@@ -688,12 +697,31 @@ class SalesAPITests(APITestCase):
         self.assertEqual(period.status, '2')  # 확정됨
 
     def test_update_payout_status_action(self):
-        """지급 명세 상태 변경 및 지급완료 시 지급일 자동 기록 검증"""
+        """지급 명세 상태 변경 및 작성 중 회차 409 차단 / 지급완료 시 지급일 자동 기록 검증"""
+        draft_period = SettlementPeriod.objects.create(
+            project=self.project,
+            title='2026년 9월 작성 중 회차',
+            start_date='2026-09-01',
+            end_date='2026-09-15',
+            status='1',
+        )
+        draft_payout = CommissionPayout.objects.create(
+            period=draft_period,
+            sales_person=self.counselor,
+            commission_amount=2000000,
+            pay_status='1',
+        )
+        res_draft = self.client.post(
+            f'/api/v1/sales-payout/{draft_payout.id}/update-pay-status/', {'pay_status': '2'}
+        )
+        self.assertEqual(res_draft.status_code, http_status.HTTP_409_CONFLICT)
+
         period = SettlementPeriod.objects.create(
             project=self.project,
             title='2026년 9월 1회차 수수료 정산',
             start_date='2026-09-01',
-            end_date='2026-09-15'
+            end_date='2026-09-15',
+            status='2',
         )
         payout = CommissionPayout.objects.create(
             period=period,
@@ -2209,6 +2237,414 @@ class SalesImprovementTests(APITestCase):
             self.client.delete(f'/api/v1/sales-contract-agent/{settled_mapping.id}/').status_code,
             http_status.HTTP_409_CONFLICT,
         )
+
+    def test_sales_person_id_number_encryption_masking_and_reveal_audit(self):
+        """상담사 주민등록번호 암호화 저장, 검색 차단, 마스킹 PATCH 보존 및 전용 열람 감사 로그 검증"""
+        from sales.models import SalesPersonSensitiveAccessLog
+
+        self.client.force_authenticate(user=self.admin_user)
+        res_create = self.client.post(
+            '/api/v1/sales-person/',
+            {
+                'team': self.team1.id,
+                'name': '김원천',
+                'duty': '1',
+                'phone': '010-5555-6666',
+                'id_number': '900512-1234567',
+            },
+            format='json',
+        )
+        self.assertEqual(res_create.status_code, http_status.HTTP_201_CREATED)
+        person_id = res_create.data['id']
+        self.assertEqual(res_create.data['id_number'], '900512-1******')
+        self.assertTrue(res_create.data['has_id_number'])
+
+        sp = SalesPerson.objects.get(pk=person_id)
+        self.assertEqual(sp.id_number, '900512-1******')
+        self.assertNotIn('1234567', sp.encrypted_id_number)
+        self.assertEqual(len(sp.id_number_hash), 64)
+        self.assertEqual(sp.get_plain_id_number(formatted=True), '900512-1234567')
+
+        # 등록 감사 로그 확인
+        self.assertTrue(
+            SalesPersonSensitiveAccessLog.objects.filter(sales_person=sp, action='update').exists()
+        )
+
+        # ?search=1234567 주민번호 대조 검색 차단 확인
+        res_search = self.client.get(f'/api/v1/sales-person/?team__agency__project={self.project1.id}&search=1234567')
+        self.assertEqual(res_search.status_code, http_status.HTTP_200_OK)
+        self.assertEqual(res_search.data['count'], 0)
+
+        # 마스킹 값 그대로 PATCH 시 기존 암호화 주민번호 보존
+        res_patch = self.client.patch(
+            f'/api/v1/sales-person/{person_id}/',
+            {'id_number': '900512-1******', 'phone': '010-7777-8888'},
+            format='json',
+        )
+        self.assertEqual(res_patch.status_code, http_status.HTTP_200_OK)
+        sp.refresh_from_db()
+        self.assertEqual(sp.phone, '010-7777-8888')
+        self.assertEqual(sp.get_plain_id_number(formatted=True), '900512-1234567')
+
+        # sales.read 전용 사용자는 reveal 차단(403)
+        read_only = User.objects.create_user(
+            username='rrn_reader', email='rrn_reader@test.com', password='password123'
+        )
+        role_ro = Role.objects.create(name='RRNReader', category='ibs_pr_manage', creator=self.admin_user)
+        role_ro.permissions.add(Permission.objects.get(code='sales.read'))
+        Member.objects.create(user=read_only, project=self.issue_project1).roles.add(role_ro)
+        self.client.force_authenticate(user=read_only)
+        res_forbidden = self.client.post(f'/api/v1/sales-person/{person_id}/reveal-id-number/')
+        self.assertEqual(res_forbidden.status_code, http_status.HTTP_403_FORBIDDEN)
+
+        # sales.settle 권한자는 원본 열람 가능(200, no-store, 감사 로그 기록)
+        settler = User.objects.create_user(
+            username='rrn_settler', email='rrn_settler@test.com', password='password123'
+        )
+        role_st = Role.objects.create(name='RRNSettler', category='ibs_pr_manage', creator=self.admin_user)
+        role_st.permissions.add(Permission.objects.get(code='sales.read'), Permission.objects.get(code='sales.settle'))
+        Member.objects.create(user=settler, project=self.issue_project1).roles.add(role_st)
+        self.client.force_authenticate(user=settler)
+        res_reveal = self.client.post(
+            f'/api/v1/sales-person/{person_id}/reveal-id-number/',
+            {'reason': '2026년 원천징수 신고'},
+            format='json',
+        )
+        self.assertEqual(res_reveal.status_code, http_status.HTTP_200_OK)
+        self.assertEqual(res_reveal.data['id_number'], '900512-1234567')
+        self.assertEqual(res_reveal['Cache-Control'], 'no-store')
+        self.assertTrue(
+            SalesPersonSensitiveAccessLog.objects.filter(
+                sales_person=sp, actor=settler, action='reveal', reason='2026년 원천징수 신고'
+            ).exists()
+        )
+
+    def test_mgm_fee_settlement_and_direct_unassigned_classification(self):
+        """직영/외주 MGM 수수료 정산 반영, 고유 계약 건수 유지, 직영 미배정 오분류 방지 검증"""
+        from sales.services import generate_period_payouts
+
+        CommissionPolicy.objects.create(
+            project=self.project1, name='MGM테스트정책',
+            agent_fee=1000000, leader_fee=0, director_fee=0, agency_fee=200000,
+            start_date=date(2026, 9, 1),
+        )
+        # 1. 직영 + MGM 500,000원
+        Contractor.objects.create(contract=self.contract1, name='직영MGM계약자', status='2', contract_date=date(2026, 9, 5))
+        ContractSalesAgent.objects.create(
+            contract=self.contract1, sales_person=self.person1,
+            contract_date=date(2026, 9, 5), mgm_name='중개인A', mgm_fee=500000,
+            is_settlement_approved=True,
+        )
+        # 2. 직영 대행사 + sales_person=None (외주로 오분류되면 안 됨)
+        ku_unassigned = KeyUnit.objects.create(project=self.project1, unit_type=self.unit_type1, unit_code='U50')
+        c_unassigned = Contract.objects.create(
+            project=self.project1, serial_number='CONT-UNASS',
+            order_group=self.order_group1, unit_type=self.unit_type1, key_unit=ku_unassigned,
+        )
+        Contractor.objects.create(contract=c_unassigned, name='직영미배정', status='2', contract_date=date(2026, 9, 6))
+        ContractSalesAgent.objects.create(
+            contract=c_unassigned, agency=self.agency1, sales_person=None,
+            contract_date=date(2026, 9, 6), is_settlement_approved=True,
+        )
+        # 3. 외주 + MGM 300,000원
+        outsource = SalesAgency.objects.create(project=self.project1, name='외주MGM대행사', is_direct_managed=False)
+        ku_out = KeyUnit.objects.create(project=self.project1, unit_type=self.unit_type1, unit_code='U51')
+        c_out = Contract.objects.create(
+            project=self.project1, serial_number='CONT-OUTMGM',
+            order_group=self.order_group1, unit_type=self.unit_type1, key_unit=ku_out,
+        )
+        Contractor.objects.create(contract=c_out, name='외주MGM계약자', status='2', contract_date=date(2026, 9, 7))
+        ContractSalesAgent.objects.create(
+            contract=c_out, agency=outsource, sales_person=None,
+            contract_date=date(2026, 9, 7), mgm_name='중개인B', mgm_fee=300000,
+            is_settlement_approved=True,
+        )
+
+        period = SettlementPeriod.objects.create(
+            project=self.project1, title='MGM정산회차',
+            start_date=date(2026, 9, 1), end_date=date(2026, 9, 30),
+        )
+        result = generate_period_payouts(period)
+        period.refresh_from_db()
+
+        payout = period.payouts.get(sales_person=self.person1)
+        # 고유 계약 건수는 1건 (agent + mgm 2줄이어도 중복 카운트 X)
+        self.assertEqual(payout.contract_count, 1)
+        self.assertEqual(payout.commission_amount, 1500000)
+        self.assertEqual(payout.contract_details.filter(role_type='mgm', unit_fee=500000).count(), 1)
+
+        # 직영 AgencyPayout: [직영 대행 청구]로 유지되고 unallocated_fee에 미배정 1,000,000원 귀속
+        ap_direct = period.agency_payouts.get(agency=self.agency1)
+        self.assertIn('[직영 대행 청구]', ap_direct.note)
+        self.assertEqual(ap_direct.unallocated_fee, 1000000)
+        # 공급가액: (1,000,000+200,000+500,000) + (1,000,000+200,000) = 2,900,000
+        self.assertEqual(ap_direct.agency_fee_sum, 2900000)
+
+        # 외주 AgencyPayout: 1,200,000 + MGM 300,000 = 1,500,000
+        ap_out = period.agency_payouts.get(agency=outsource)
+        self.assertEqual(ap_out.agency_fee_sum, 1500000)
+        self.assertEqual(result['total_mgm_fee'], 800000)
+        self.assertEqual(period.mgm_fee_total, 800000)
+        self.assertEqual(period.billing_supply_price, 4400000)
+
+    def test_clawback_rollover_idempotent_and_delete_restore(self):
+        """환수금 > 당월 수수료 시 부분 상계 및 잔액 자동 이월, 재계산 멱등성, 삭제 복원 및 차기 상계 검증"""
+        from sales.services import generate_period_payouts
+
+        CommissionPolicy.objects.create(
+            project=self.project1, name='이월정책', agent_fee=1000000, start_date=date(2026, 9, 1)
+        )
+        Contractor.objects.create(contract=self.contract1, name='계약자1', status='2', contract_date=date(2026, 9, 5))
+        ContractSalesAgent.objects.create(
+            contract=self.contract1, sales_person=self.person1,
+            contract_date=date(2026, 9, 5), is_settlement_approved=True,
+        )
+        orig_cb = CommissionClawback.objects.create(
+            contract=self.contract1, sales_person=self.person1,
+            amount=3000000, reason='대규모 해지 환수',
+        )
+
+        p1 = SettlementPeriod.objects.create(
+            project=self.project1, title='1회차', start_date=date(2026, 9, 1), end_date=date(2026, 9, 30)
+        )
+        generate_period_payouts(p1)
+        # 2회 재실행으로 멱등성 확인 (이월 레코드 중복 생성 X)
+        generate_period_payouts(p1)
+
+        payout1 = p1.payouts.get(sales_person=self.person1)
+        self.assertEqual(payout1.deduction_amount, 1000000)
+        self.assertEqual(payout1.gross_amount, 0)
+
+        orig_cb.refresh_from_db()
+        self.assertTrue(orig_cb.is_settled)
+        self.assertEqual(orig_cb.settled_amount, 1000000)
+        self.assertEqual(orig_cb.settled_payout_id, payout1.id)
+
+        rollovers = CommissionClawback.objects.filter(parent_clawback=orig_cb)
+        self.assertEqual(rollovers.count(), 1)
+        rollover = rollovers.first()
+        self.assertEqual(rollover.amount, 2000000)
+        self.assertFalse(rollover.is_settled)
+        self.assertEqual(rollover.origin_payout_id, payout1.id)
+
+        # 2회차에서 이월 200만 정상 상계 검증 (계약 2건 = 250만)
+        ku2 = KeyUnit.objects.create(project=self.project1, unit_type=self.unit_type1, unit_code='U60')
+        c2 = Contract.objects.create(
+            project=self.project1, serial_number='CONT-R2',
+            order_group=self.order_group1, unit_type=self.unit_type1, key_unit=ku2,
+        )
+        Contractor.objects.create(contract=c2, name='계약자2', status='2', contract_date=date(2026, 10, 5))
+        ContractSalesAgent.objects.create(
+            contract=c2, sales_person=self.person1,
+            contract_date=date(2026, 10, 5), is_settlement_approved=True,
+        )
+        CommissionPolicy.objects.create(
+            project=self.project1, name='2회차정책', agent_fee=2500000, start_date=date(2026, 10, 1)
+        )
+        p2 = SettlementPeriod.objects.create(
+            project=self.project1, title='2회차', start_date=date(2026, 10, 1), end_date=date(2026, 10, 31)
+        )
+        generate_period_payouts(p2)
+        payout2 = p2.payouts.get(sales_person=self.person1)
+        self.assertEqual(payout2.commission_amount, 2500000)
+        self.assertEqual(payout2.deduction_amount, 2000000)
+        self.assertEqual(payout2.gross_amount, 500000)
+        rollover.refresh_from_db()
+        self.assertTrue(rollover.is_settled)
+        self.assertEqual(rollover.settled_amount, 2000000)
+
+        # 2회차 삭제 -> 이월건 복원, 1회차 삭제 -> 이월건 자동 삭제 & 원본 복원
+        p2.delete()
+        rollover.refresh_from_db()
+        self.assertFalse(rollover.is_settled)
+        self.assertEqual(rollover.settled_amount, 0)
+
+        p1.delete()
+        self.assertFalse(CommissionClawback.objects.filter(parent_clawback=orig_cb).exists())
+        orig_cb.refresh_from_db()
+        self.assertFalse(orig_cb.is_settled)
+        self.assertEqual(orig_cb.settled_amount, 0)
+        self.assertIsNone(orig_cb.settled_payout)
+
+    def test_locked_closed_workspace_and_document_and_payout_hardening(self):
+        """잠금('9') 제외, 닫힘('2') 쓰기 차단, 서류 업로드/검증 위조 방어, payout 권한/기간 불변성, clawback 잠금, N+1, Admin 보안 검증"""
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from sales.admin import SalesAgencyAdmin, SalesPersonAdmin, SettlementPeriodAdmin
+        from sales.services import validate_org_health
+
+        # 1. 잠금('9') 워크스페이스는 superuser 포함 목록/validate-org 차단
+        self.issue_project2.status = '9'
+        self.issue_project2.save(update_fields=['status'])
+        self.client.force_authenticate(user=self.admin_user)
+        res_agencies = self.client.get('/api/v1/sales-agency/')
+        self.assertEqual(res_agencies.status_code, http_status.HTTP_200_OK)
+        self.assertFalse(any(a['id'] == self.agency2.id for a in res_agencies.data['results']))
+        res_val_locked = self.client.get(f'/api/v1/sales-settlement-period/validate-org/?project={self.project2.id}')
+        self.assertEqual(res_val_locked.status_code, http_status.HTTP_403_FORBIDDEN)
+        # 초대형 정수도 500 아닌 400
+        res_val_huge = self.client.get('/api/v1/sales-settlement-period/validate-org/?project=99999999999999999999999999')
+        self.assertEqual(res_val_huge.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 2. 닫힘('2') 워크스페이스 쓰기 차단 (superuser 포함)
+        self.issue_project2.status = '2'
+        self.issue_project2.save(update_fields=['status'])
+        res_closed_post = self.client.post(
+            '/api/v1/sales-agency/', {'project': self.project2.id, 'name': '닫힘생성시도'}, format='json'
+        )
+        self.assertEqual(res_closed_post.status_code, http_status.HTTP_403_FORBIDDEN)
+        self.issue_project2.status = '1'
+        self.issue_project2.save(update_fields=['status'])
+
+        # 3. SalesPersonDocument 위험 확장자 차단 및 is_verified/verified_by 위조 무시
+        evil_file = SimpleUploadedFile('xss.svg', b'<svg onload=alert(1)></svg>', content_type='image/svg+xml')
+        res_evil = self.client.post(
+            '/api/v1/sales-person-document/',
+            {'sales_person': self.person1.id, 'doc_type': '9', 'file': evil_file},
+            format='multipart',
+        )
+        self.assertEqual(res_evil.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        ok_file = SimpleUploadedFile('id_card.pdf', b'%PDF-1.4 ok', content_type='application/pdf')
+        res_spoof = self.client.post(
+            '/api/v1/sales-person-document/',
+            {
+                'sales_person': self.person1.id,
+                'doc_type': '3',
+                'file': ok_file,
+                'is_verified': True,
+                'verified_by': self.admin_user.id,
+            },
+            format='multipart',
+        )
+        self.assertEqual(res_spoof.status_code, http_status.HTTP_201_CREATED)
+        self.assertFalse(res_spoof.data['is_verified'])
+        self.assertIsNone(res_spoof.data['verified_by'])
+
+        # 4. CommissionPayout 비정수 period 400, pay_status/paid_date read-only, period 이동 차단
+        res_bad_period = self.client.post(
+            '/api/v1/sales-payout/',
+            {'period': 'abc', 'sales_person': self.person1.id, 'commission_amount': 100000},
+            format='json',
+        )
+        self.assertEqual(res_bad_period.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        p_draft = SettlementPeriod.objects.create(
+            project=self.project1, title='초안회차', start_date=date(2026, 9, 1), end_date=date(2026, 9, 30), status='1'
+        )
+        p_conf = SettlementPeriod.objects.create(
+            project=self.project1, title='확정회차', start_date=date(2026, 10, 1), end_date=date(2026, 10, 31), status='2'
+        )
+        payout = CommissionPayout.objects.create(period=p_draft, sales_person=self.person1, commission_amount=500000)
+
+        res_pay_spoof = self.client.patch(
+            f'/api/v1/sales-payout/{payout.id}/', {'pay_status': '3'}, format='json'
+        )
+        self.assertEqual(res_pay_spoof.status_code, http_status.HTTP_200_OK)
+        payout.refresh_from_db()
+        self.assertEqual(payout.pay_status, '1')
+
+        res_move_period = self.client.patch(
+            f'/api/v1/sales-payout/{payout.id}/', {'period': p_conf.id}, format='json'
+        )
+        self.assertIn(res_move_period.status_code, (http_status.HTTP_400_BAD_REQUEST, http_status.HTTP_409_CONFLICT))
+
+        # 5. CommissionClawback is_settled 위조 무시, 상계완료 건 수정/삭제 409, amount=0 차단
+        res_cb_zero = self.client.post(
+            '/api/v1/sales-clawback/',
+            {'contract': self.contract1.id, 'sales_person': self.person1.id, 'amount': 0},
+            format='json',
+        )
+        self.assertEqual(res_cb_zero.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        res_cb_spoof = self.client.post(
+            '/api/v1/sales-clawback/',
+            {
+                'contract': self.contract1.id,
+                'sales_person': self.person1.id,
+                'amount': 100000,
+                'is_settled': True,
+                'settled_payout': payout.id,
+            },
+            format='json',
+        )
+        self.assertEqual(res_cb_spoof.status_code, http_status.HTTP_201_CREATED)
+        self.assertFalse(res_cb_spoof.data['is_settled'])
+        self.assertIsNone(res_cb_spoof.data['settled_payout'])
+
+        cb_id = res_cb_spoof.data['id']
+        CommissionClawback.objects.filter(pk=cb_id).update(is_settled=True)
+        self.assertEqual(
+            self.client.patch(f'/api/v1/sales-clawback/{cb_id}/', {'amount': 99999}, format='json').status_code,
+            http_status.HTTP_409_CONFLICT,
+        )
+        self.assertEqual(
+            self.client.delete(f'/api/v1/sales-clawback/{cb_id}/').status_code,
+            http_status.HTTP_409_CONFLICT,
+        )
+
+        # 6. 교차 프로젝트 FK 이동 차단 (SalesAgency.project, SalesPerson.team, SettlementPeriod.project)
+        self.assertEqual(
+            self.client.patch(f'/api/v1/sales-agency/{self.agency1.id}/', {'project': self.project2.id}, format='json').status_code,
+            http_status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(f'/api/v1/sales-person/{self.person1.id}/', {'team': self.team2.id}, format='json').status_code,
+            http_status.HTTP_400_BAD_REQUEST,
+        )
+        self.assertEqual(
+            self.client.patch(f'/api/v1/sales-settlement-period/{p_draft.id}/', {'project': self.project2.id}, format='json').status_code,
+            http_status.HTTP_400_BAD_REQUEST,
+        )
+
+        # 7. 다단계(3단계) 조직 본부장 탐색 및 비활성 하위팀 보유 활성 팀 검사
+        hq_top = SalesTeam.objects.create(agency=self.agency1, name='총괄본부')
+        hq_mid = SalesTeam.objects.create(agency=self.agency1, parent=hq_top, name='영업1본부')
+        leaf_team = SalesTeam.objects.create(agency=self.agency1, parent=hq_mid, name='1팀')
+        SalesTeam.objects.create(agency=self.agency1, parent=leaf_team, name='폐지하위팀', is_active=False)
+        SalesPerson.objects.create(team=hq_top, name='총괄본부장', duty='4', phone='010-1000-0001')
+        SalesPerson.objects.create(team=leaf_team, name='팀원상담사', duty='1', phone='010-1000-0002')
+        health = validate_org_health(self.project1)
+        # leaf_team은 비활성 하위팀이 있어도 검사 대상에 포함되며, 상위 2단계(hq_top)에 본부장이 있으므로 NO_LEADER만 경고
+        leaf_warnings = [i for i in health['items'] if i.get('team') == str(leaf_team)]
+        self.assertEqual(len(leaf_warnings), 1)
+        self.assertEqual(leaf_warnings[0]['type'], 'NO_LEADER')
+
+        # 8. SalesPersonViewSet N+1 회귀 방지 (서류 3건 추가해도 verified_by/uploader 개별 쿼리 미발생)
+        for idx in range(3):
+            SalesPersonDocument.objects.create(
+                sales_person=self.person1,
+                doc_type='9',
+                title=f'서류{idx}',
+                file=SimpleUploadedFile(f'doc_{idx}.pdf', b'%PDF-1.4 x', content_type='application/pdf'),
+                uploader=self.admin_user,
+                verified_by=self.admin_user,
+            )
+        with self.assertNumQueries(5):
+            res_list = self.client.get(f'/api/v1/sales-person/?team__agency__project={self.project1.id}')
+            self.assertEqual(res_list.status_code, http_status.HTTP_200_OK)
+
+        # 9. Django Admin 보안 (잠금 제외, 확정 회차 변경/삭제 차단, encrypted_id_number 미노출)
+        rf = RequestFactory()
+        site = AdminSite()
+        self.issue_project2.status = '9'
+        self.issue_project2.save(update_fields=['status'])
+
+        req_admin = rf.get('/admin/')
+        req_admin.user = self.admin_user
+        sa_admin = SalesAgencyAdmin(SalesAgency, site)
+        self.assertNotIn(self.agency2, sa_admin.get_queryset(req_admin))
+
+        sp_admin = SalesPersonAdmin(SalesPerson, site)
+        self.assertIn('encrypted_id_number', sp_admin.exclude)
+        self.assertIn('id_number_hash', sp_admin.exclude)
+        self.assertNotIn('id_number', sp_admin.search_fields)
+
+        per_admin = SettlementPeriodAdmin(SettlementPeriod, site)
+        self.assertFalse(per_admin.has_change_permission(req_admin, p_conf))
+        self.assertFalse(per_admin.has_delete_permission(req_admin, p_conf))
+        self.assertTrue(per_admin.has_change_permission(req_admin, p_draft))
+
 
 
 
