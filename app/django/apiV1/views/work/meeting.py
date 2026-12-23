@@ -242,7 +242,8 @@ class MeetingViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
         except ValidationError:
             raise
         except ValueError as exc:
-            raise ValidationError({'audio': str(exc)})
+            logger.warning('AI 회의록 생성 입력 검증 오류: %s', exc)
+            raise ValidationError({'audio': '음성 파일 처리 중 오류가 발생했습니다. 파일 형식과 내용을 확인해주세요.'})
         except RuntimeError:
             logger.exception('AI 회의록 생성 중 외부 API 오류가 발생했습니다.')
             return Response(
