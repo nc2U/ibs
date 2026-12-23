@@ -7,7 +7,7 @@ export interface Project {
   order: number | null
   kind: string
   kind_desc?: string
-  start_year: string
+  start_year: number | string
   is_direct_manage: boolean
   is_returned_area: boolean
   is_unit_set: boolean
