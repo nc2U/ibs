@@ -130,9 +130,9 @@ def get_contract_page_number(contract_instance):
 
 
 def get_site_page_number(site_instance):
-    """Site 인스턴스가 위치한 페이지 번호 계산 (COUNT(*) 기반, 전체 PK 로드 방지)"""
+    """Site 인스턴스가 위치한 페이지 번호 계산 (COUNT(*) 기반, Master DB 조회로 Replica Lag 방지)"""
     try:
-        items_before = Site.objects.filter(project=site_instance.project_id).filter(
+        items_before = Site.objects.using('default').filter(project=site_instance.project_id).filter(
             Q(order__lt=site_instance.order) |
             Q(order=site_instance.order, lot_number__lt=site_instance.lot_number) |
             Q(order=site_instance.order, lot_number=site_instance.lot_number, id__lt=site_instance.id)
@@ -196,10 +196,10 @@ def get_contractor_release_page_number(contractor_release_instance):
 
 
 def get_site_owner_page_number(site_owner_instance):
-    """SiteOwner 인스턴스가 위치한 페이지 번호 계산 (프로젝트별 필터링 기준)"""
+    """SiteOwner 인스턴스가 위치한 페이지 번호 계산 (프로젝트별 필터링 기준, Master DB 조회)"""
     try:
         # SiteOwner 모델의 기본 정렬이 -id 순(최신순)이므로 해당 순서로 정렬
-        queryset = SiteOwner.objects.filter(project=site_owner_instance.project).order_by('-id')
+        queryset = SiteOwner.objects.using('default').filter(project=site_owner_instance.project).order_by('-id')
 
         # 해당 인스턴스보다 앞에 있는 항목 개수 계산 (-id 순이므로 id가 더 큰 항목들)
         items_before = queryset.filter(id__gt=site_owner_instance.id).count()
@@ -215,10 +215,10 @@ def get_site_owner_page_number(site_owner_instance):
 
 
 def get_site_contract_page_number(site_contract_instance):
-    """SiteContract 인스턴스가 위치한 페이지 번호 계산 (프로젝트별 필터링 기준)"""
+    """SiteContract 인스턴스가 위치한 페이지 번호 계산 (프로젝트별 필터링 기준, Master DB 조회)"""
     try:
         # SiteContract 모델의 기본 정렬이 -id 순(최신순)이므로 해당 순서로 정렬
-        queryset = SiteContract.objects.filter(project=site_contract_instance.project).order_by('-id')
+        queryset = SiteContract.objects.using('default').filter(project=site_contract_instance.project).order_by('-id')
 
         # 해당 인스턴스보다 앞에 있는 항목 개수 계산 (-id 순이므로 id가 더 큰 항목들)
         items_before = queryset.filter(id__gt=site_contract_instance.id).count()
@@ -635,119 +635,65 @@ class SlackMessageBuilder:
         }
 
     @staticmethod
-    def build_site_message(instance, action, user):
-        """Site 간소화된 메시지 등록"""
-        service_url = get_service_url(instance)
+    def _format_site_attachment(title, action, user, instance, extra_text=''):
+        is_delete = action == '삭제'
         color = 'good' if action == '등록' else '#ff9500' if action == '편집' else 'danger'
 
-        # 소유자 정보 조회 (삭제 스냅샷 시 M2M 정리 상태에서의 불필요한 쿼리 생략)
-        owners_info = "" if action == '삭제' else get_site_owners_info(instance)
-
-        # 간소화된 제목: 프로젝트명 + 사업부지 + 지번주소 + 소유자 정보
-        title = f"🏗️ [{instance.project.issue_project.name}]-[사업부지] - {instance.district} {instance.lot_number}{owners_info}"
-
-        # 편집 시 updator와 creator 정보 표시
-        if action == '편집' and hasattr(instance, 'updator') and instance.updator:
+        if is_delete:
+            user_text = f"삭제 처리 (최종 편집자: {user.username})" if user else "삭제 처리 (시스템)"
+        elif action == '편집' and hasattr(instance, 'updator') and instance.updator:
             user_text = f"편집자: {instance.updator.username}"
             if hasattr(instance, 'creator') and instance.creator:
                 user_text += f" (등록자: {instance.creator.username})"
         else:
-            # 등록 시나 updator가 없는 경우 기존 방식
             user_text = f"등록자: {user.username if user else '시스템'}"
 
-        return {
-            'attachments': [{
-                'color': color,
-                'title': f"{title} ({action})",
-                'title_link': service_url,
-                'text': user_text,
-                'actions': [{
-                    'type': 'button',
-                    'text': '상세보기',
-                    'url': service_url,
-                    'style': 'primary'
-                }],
-                'footer': f'{SYSTEM_NAME}',
-                'ts': int(instance.updated.timestamp())
-            }]
+        if extra_text:
+            user_text = f"{extra_text}\n{user_text}"
+
+        attachment = {
+            'color': color,
+            'title': f"{title} ({action})",
+            'text': user_text,
+            'footer': f'{SYSTEM_NAME}',
+            'ts': int(instance.updated.timestamp())
         }
+        if not is_delete:
+            service_url = get_service_url(instance)
+            attachment['title_link'] = service_url
+            attachment['actions'] = [{
+                'type': 'button',
+                'text': '상세보기',
+                'url': service_url,
+                'style': 'primary'
+            }]
+        return {'attachments': [attachment]}
+
+    @staticmethod
+    def build_site_message(instance, action, user):
+        """Site 간소화된 메시지 등록"""
+        owners_info = "" if action == '삭제' else get_site_owners_info(instance)
+        title = f"🏗️ [{instance.project.issue_project.name}]-[사업부지] - {instance.district} {instance.lot_number}{owners_info}"
+        return SlackMessageBuilder._format_site_attachment(title, action, user, instance)
 
     @staticmethod
     def build_site_owner_message(instance, action, user):
         """SiteOwner 간소화된 메시지 등록"""
-        service_url = get_service_url(instance)
-        color = 'good' if action == '등록' else '#ff9500' if action == '편집' else 'danger'
-
-        # 간소화된 제목: 프로젝트명 + 토지소유자 + 소유자명
         title = f"👤 [{instance.project.issue_project.name}]-[토지-소유자] - {instance.owner}"
-
-        # 편집 시 updator와 creator 정보 표시
-        if action == '편집' and hasattr(instance, 'updator') and instance.updator:
-            user_text = f"편집자: {instance.updator.username}"
-            if hasattr(instance, 'creator') and instance.creator:
-                user_text += f" (등록자: {instance.creator.username})"
-        else:
-            # 등록 시나 updator가 없는 경우 기존 방식
-            user_text = f"등록자: {user.username if user else '시스템'}"
-
-        return {
-            'attachments': [{
-                'color': color,
-                'title': f"{title} ({action})",
-                'title_link': service_url,
-                'text': user_text,
-                'actions': [{
-                    'type': 'button',
-                    'text': '상세보기',
-                    'url': service_url,
-                    'style': 'primary'
-                }],
-                'footer': f'{SYSTEM_NAME}',
-                'ts': int(instance.updated.timestamp())
-            }]
-        }
+        return SlackMessageBuilder._format_site_attachment(title, action, user, instance)
 
     @staticmethod
     def build_site_contract_message(instance, action, user):
         """SiteContract 간소화된 메시지 등록"""
-        service_url = get_service_url(instance)
-        color = 'good' if action == '등록' else '#ff9500' if action == '편집' else 'danger'
-
-        # 간소화된 제목: 프로젝트명 + 토지계약 + 소유자명 + 매매대금
         price_display = intcomma(instance.total_price) if instance.total_price else '미정'
         title = f"📋 [{instance.project.issue_project.name}]-[토지-계약] - {instance.owner.owner} - [{price_display}원]"
         contract_date_str = instance.contract_date.strftime('%Y-%m-%d') if instance.contract_date else '미정'
-
-        # 편집 시 updator와 creator 정보 표시
-        if action == '편집' and hasattr(instance, 'updator') and instance.updator:
-            user_text = f"편집자: {instance.updator.username}"
-            if hasattr(instance, 'creator') and instance.creator:
-                user_text += f" (등록자: {instance.creator.username})"
-        else:
-            # 등록 시나 updator가 없는 경우 기존 방식
-            user_text = f"등록자: {user.username if user else '시스템'}"
-        user_text = f"""계약일: {contract_date_str}
-{user_text}"""
-
-        return {
-            'attachments': [{
-                'color': color,
-                'title': f"{title} ({action})",
-                'title_link': service_url,
-                'text': user_text,
-                'actions': [{
-                    'type': 'button',
-                    'text': '상세보기',
-                    'url': service_url,
-                    'style': 'primary'
-                }],
-                'footer': f'{SYSTEM_NAME}',
-                'ts': int(instance.updated.timestamp())
-            }]
-        }
+        return SlackMessageBuilder._format_site_attachment(
+            title, action, user, instance, extra_text=f"계약일: {contract_date_str}"
+        )
 
 
-def send_slack_message(webhook_url, message_data):
+def send_slack_message(webhook_url, message_data, raise_on_error=False):
     """Slack 웹훅으로 메시지 전송"""
 
     try:
@@ -763,14 +709,18 @@ def send_slack_message(webhook_url, message_data):
             return True
         else:
             logger.error(f"Slack 메시지 전송 실패 ({response.status_code}): {response.text}")
+            if raise_on_error and response.status_code >= 500:
+                response.raise_for_status()
             return False
 
     except requests.exceptions.RequestException as e:
         logger.error(f"Slack 메시지 전송 중 오류: {str(e)}")
+        if raise_on_error:
+            raise
         return False
 
 
-def send_slack_notification(instance, action, user=None):
+def send_slack_notification(instance, action, user=None, raise_on_error=False):
     """통합 Slack 알림 전송 함수"""
 
     # Slack 알림이 비활성화된 경우 종료
@@ -815,7 +765,7 @@ def send_slack_notification(instance, action, user=None):
         return
 
     # Slack 메시지 전송
-    success = send_slack_message(slack_webhook_url, message_data)
+    success = send_slack_message(slack_webhook_url, message_data, raise_on_error=raise_on_error)
 
     if success and logger.isEnabledFor(logging.DEBUG):
         members = get_authorized_members(issue_project)
@@ -823,12 +773,12 @@ def send_slack_notification(instance, action, user=None):
         logger.debug(f"Slack 알림 전송 완료 - 프로젝트: {issue_project.name}, 멤버: {', '.join(member_names)}")
 
 
-def send_slack_delete_snapshot(project_id, message_data):
+def send_slack_delete_snapshot(project_id, message_data, raise_on_error=False):
     """삭제 시그널에서 미리 캡처한 스냅샷 페이로드로 Slack 알림을 전송합니다."""
     if not getattr(settings, 'SLACK_NOTIFICATIONS_ENABLED', True) or not project_id or not message_data:
         return
     issue_project = IssueProject.objects.using('default').filter(
-        project_id=project_id,
+        project__id=project_id,
         slack_notifications_enabled=True,
     ).first()
     if not issue_project:
@@ -836,4 +786,4 @@ def send_slack_delete_snapshot(project_id, message_data):
     slack_webhook_url = get_slack_webhook_url(issue_project)
     if not slack_webhook_url:
         return
-    send_slack_message(slack_webhook_url, message_data)
+    send_slack_message(slack_webhook_url, message_data, raise_on_error=raise_on_error)

@@ -1,10 +1,15 @@
 from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.contrib.humanize.templatetags.humanize import intcomma
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import transaction
+from import_export import resources
 from import_export.admin import ImportExportMixin
 
+from _excel.mixins import ExcelExportMixin
 from apiV1.permissions._utils import (
+    get_issue_project_ids_with_permission,
+    get_member_project_ids,
     get_project_ids_with_permission,
     is_project_closed,
     is_project_locked,
@@ -13,7 +18,7 @@ from contract.models import OrderGroup
 from items.models import UnitType
 from ledger.models import ProjectAccount
 from payment.signals import invalidate_payment_pricing_cache
-from work.models.project import IssueProject, Member
+from work.models.project import IssueProject
 from .models import (
     Project,
     ProjectIncBudget,
@@ -30,14 +35,135 @@ from .models import (
 User = get_user_model()
 
 
-def _get_allowed_projects_for_perms(user, perm_codes):
-    """복수 허용 권한 코드에 대해 사용자가 접근 가능한 프로젝트 ID 집합을 반환합니다."""
+def _get_allowed_projects_for_perms(user, perm_codes, request=None):
+    """복수 허용 권한 코드에 대해 사용자가 접근 가능한 프로젝트 ID 집합을 반환합니다 (요청 단위 캐시 지원)."""
     if not user or not user.is_authenticated:
         return set()
+    cache_key = (user.pk, tuple(sorted(perm_codes)))
+    cache = None
+    if request is not None:
+        cache = getattr(request, '_project_admin_perm_cache', None)
+        if cache is None:
+            cache = {}
+            request._project_admin_perm_cache = cache
+        if cache_key in cache:
+            return cache[cache_key]
     allowed = set()
     for code in perm_codes:
         allowed.update(get_project_ids_with_permission(user, code))
+    if cache is not None:
+        cache[cache_key] = allowed
     return allowed
+
+
+def _get_allowed_issue_projects_for_perms(user, perm_codes, request=None):
+    if not user or not user.is_authenticated:
+        return set()
+    cache_key = ('ip', user.pk, tuple(sorted(perm_codes)))
+    cache = None
+    if request is not None:
+        cache = getattr(request, '_project_admin_perm_cache', None)
+        if cache is None:
+            cache = {}
+            request._project_admin_perm_cache = cache
+        if cache_key in cache:
+            return cache[cache_key]
+    allowed = set()
+    for code in perm_codes:
+        allowed.update(get_issue_project_ids_with_permission(user, code))
+    if cache is not None:
+        cache[cache_key] = allowed
+    return allowed
+
+
+class _ProjectScopedModelResource(resources.ModelResource):
+    """Import 시 잠금/닫힘 프로젝트 차단 및 Export 시 엑셀 수식 인젝션 방어 공통 리소스"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._imported_project_ids = set()
+
+    def before_import(self, dataset, **kwargs):
+        self._imported_project_ids = set()
+        return super().before_import(dataset, **kwargs)
+
+    @staticmethod
+    def _extract_project_id(instance):
+        if isinstance(instance, Project):
+            return instance.pk
+        if getattr(instance, 'project_id', None) is not None:
+            return instance.project_id
+        if getattr(instance, 'site_id', None) is not None:
+            return Site.objects.using('default').filter(pk=instance.site_id).values_list('project_id', flat=True).first()
+        if getattr(instance, 'site_owner_id', None) is not None:
+            return SiteOwner.objects.using('default').filter(pk=instance.site_owner_id).values_list('project_id', flat=True).first()
+        if getattr(instance, 'owner_id', None) is not None:
+            return SiteOwner.objects.using('default').filter(pk=instance.owner_id).values_list('project_id', flat=True).first()
+        return None
+
+    def before_save_instance(self, instance, row, **kwargs):
+        if isinstance(instance, Project):
+            if not instance.issue_project_id:
+                raise ValidationError('워크스페이스(issue_project)가 필수입니다.')
+            ip = IssueProject.objects.using('default').filter(pk=instance.issue_project_id).first()
+            if ip is None or is_project_locked(ip) or is_project_closed(ip):
+                raise ValidationError('잠금 또는 닫힘 상태의 워크스페이스 프로젝트는 가져오기할 수 없습니다.')
+        else:
+            proj_id = self._extract_project_id(instance)
+            if not ProjectScopedAdminMixin._is_project_id_writable(proj_id):
+                raise ValidationError('잠금 또는 닫힘 상태의 프로젝트 데이터는 가져오기할 수 없습니다.')
+            if instance.pk:
+                existing = type(instance).objects.using('default').filter(pk=instance.pk).first()
+                if existing is not None:
+                    existing_proj_id = self._extract_project_id(existing)
+                    if existing_proj_id is not None and existing_proj_id != proj_id:
+                        raise ValidationError('다른 프로젝트의 기존 레코드 ID를 덮어쓸 수 없습니다.')
+        return super().before_save_instance(instance, row, **kwargs)
+
+    def after_save_instance(self, instance, row, **kwargs):
+        if not kwargs.get('dry_run', False):
+            proj_id = self._extract_project_id(instance)
+            if proj_id:
+                self._imported_project_ids.add(proj_id)
+        return super().after_save_instance(instance, row, **kwargs)
+
+    def after_delete_instance(self, instance, row, **kwargs):
+        if not kwargs.get('dry_run', False):
+            proj_id = self._extract_project_id(instance)
+            if proj_id:
+                self._imported_project_ids.add(proj_id)
+        return super().after_delete_instance(instance, row, **kwargs)
+
+    def export_field(self, field, obj):
+        val = super().export_field(field, obj)
+        if isinstance(val, str):
+            return ExcelExportMixin.sanitize_excel_cell(val)
+        return val
+
+
+def _make_scoped_resource(model_cls):
+    meta = type('Meta', (), {'model': model_cls})
+    return type(f'{model_cls.__name__}Resource', (_ProjectScopedModelResource,), {'Meta': meta})
+
+
+ProjectResource = _make_scoped_resource(Project)
+ProjectOutBudgetResource = _make_scoped_resource(ProjectOutBudget)
+SiteResource = _make_scoped_resource(Site)
+SiteOwnerResource = _make_scoped_resource(SiteOwner)
+SiteOwnshipRelationshipResource = _make_scoped_resource(SiteOwnshipRelationship)
+SiteOwnerConsultationLogsResource = _make_scoped_resource(SiteOwnerConsultationLogs)
+SiteContractResource = _make_scoped_resource(SiteContract)
+
+
+class ProjectIncBudgetResource(_ProjectScopedModelResource):
+    class Meta:
+        model = ProjectIncBudget
+
+    def after_import(self, dataset, result, **kwargs):
+        if not kwargs.get('dry_run', False):
+            for proj_id in self._imported_project_ids:
+                invalidate_payment_pricing_cache(proj_id)
+        return super().after_import(dataset, result, **kwargs)
 
 
 class ProjectScopedAdminMixin:
@@ -105,7 +231,7 @@ class ProjectScopedAdminMixin:
             issue_project = None
         return not (is_project_locked(issue_project) or is_project_closed(issue_project))
 
-    def _get_writable_project_ids(self, user, kind='update'):
+    def _get_writable_project_ids(self, user, kind='update', request=None):
         qs = Project.objects.exclude(issue_project__status__in=('2', '9'))
         if self._is_global_admin(user):
             return list(qs.values_list('pk', flat=True))
@@ -114,7 +240,7 @@ class ProjectScopedAdminMixin:
             'update': self.update_perms,
             'delete': self.delete_perms,
         }[kind]
-        allowed = _get_allowed_projects_for_perms(user, perm_codes)
+        allowed = _get_allowed_projects_for_perms(user, perm_codes, request=request)
         return list(qs.filter(pk__in=allowed).values_list('pk', flat=True))
 
     def get_queryset(self, request):
@@ -127,9 +253,8 @@ class ProjectScopedAdminMixin:
         if self._is_global_admin(request.user):
             return qs
 
-        allowed = _get_allowed_projects_for_perms(request.user, self.read_perms)
+        allowed = set(_get_allowed_projects_for_perms(request.user, self.read_perms, request=request))
         if self.allow_member_read:
-            from apiV1.permissions._utils import get_member_project_ids
             allowed |= set(get_member_project_ids(request.user))
 
         if self.project_lookup:
@@ -146,17 +271,16 @@ class ProjectScopedAdminMixin:
         if not super().has_add_permission(request):
             return False
         if isinstance(self, ProjectAdmin):
+            available_ips = IssueProject.objects.filter(type='2', project__isnull=True).exclude(
+                status__in=('2', '9')
+            )
             if self._is_global_admin(request.user):
-                return IssueProject.objects.filter(type='2', project__isnull=True).exclude(
-                    status__in=('2', '9')
-                ).exists()
-            return Member.objects.filter(
-                user=request.user,
-                roles__permissions__code__in=self.create_perms,
-            ).exclude(project__status__in=('2', '9')).exists()
+                return available_ips.exists()
+            allowed_ip_ids = _get_allowed_issue_projects_for_perms(request.user, self.create_perms, request=request)
+            return available_ips.filter(pk__in=allowed_ip_ids).exists()
         if self._is_global_admin(request.user):
             return Project.objects.exclude(issue_project__status__in=('2', '9')).exists()
-        return bool(self._get_writable_project_ids(request.user, 'create'))
+        return bool(self._get_writable_project_ids(request.user, 'create', request=request))
 
     def has_change_permission(self, request, obj=None):
         if not super().has_change_permission(request, obj=obj):
@@ -167,10 +291,10 @@ class ProjectScopedAdminMixin:
             if self._is_global_admin(request.user):
                 return True
             proj_id = self._get_obj_project_id(obj)
-            return bool(proj_id and proj_id in _get_allowed_projects_for_perms(request.user, self.update_perms))
+            return bool(proj_id and proj_id in _get_allowed_projects_for_perms(request.user, self.update_perms, request=request))
         if self._is_global_admin(request.user):
             return True
-        return bool(self._get_writable_project_ids(request.user, 'update'))
+        return bool(self._get_writable_project_ids(request.user, 'update', request=request))
 
     def has_delete_permission(self, request, obj=None):
         if not super().has_delete_permission(request, obj=obj):
@@ -181,10 +305,16 @@ class ProjectScopedAdminMixin:
             if self._is_global_admin(request.user):
                 return True
             proj_id = self._get_obj_project_id(obj)
-            return bool(proj_id and proj_id in _get_allowed_projects_for_perms(request.user, self.delete_perms))
+            return bool(proj_id and proj_id in _get_allowed_projects_for_perms(request.user, self.delete_perms, request=request))
         if self._is_global_admin(request.user):
             return True
-        return bool(self._get_writable_project_ids(request.user, 'delete'))
+        return bool(self._get_writable_project_ids(request.user, 'delete', request=request))
+
+    def changelist_view(self, request, extra_context=None):
+        if request.method == 'POST':
+            with transaction.atomic():
+                return super().changelist_view(request, extra_context=extra_context)
+        return super().changelist_view(request, extra_context=extra_context)
 
     def save_model(self, request, obj, form, change):
         if isinstance(obj, Project):
@@ -205,7 +335,7 @@ class ProjectScopedAdminMixin:
                 raise PermissionDenied('잠금 또는 닫힘 상태의 프로젝트 데이터는 변경할 수 없습니다.')
             if not self._is_global_admin(request.user):
                 perm_codes = self.update_perms if change else self.create_perms
-                if proj_id not in _get_allowed_projects_for_perms(request.user, perm_codes):
+                if proj_id not in _get_allowed_projects_for_perms(request.user, perm_codes, request=request):
                     raise PermissionDenied('해당 프로젝트에 대한 쓰기 권한이 없습니다.')
         super().save_model(request, obj, form, change)
 
@@ -215,16 +345,19 @@ class ProjectScopedAdminMixin:
         super().delete_model(request, obj)
 
     def delete_queryset(self, request, queryset):
-        for obj in queryset:
-            if not self.has_delete_permission(request, obj):
-                raise PermissionDenied('선택된 항목 중 삭제할 수 없는 프로젝트 데이터가 포함되어 있습니다.')
-        super().delete_queryset(request, queryset)
+        if not self._is_global_admin(request.user):
+            _get_allowed_projects_for_perms(request.user, self.delete_perms, request=request)
+        with transaction.atomic():
+            for obj in queryset:
+                if not self.has_delete_permission(request, obj):
+                    raise PermissionDenied('선택된 항목 중 삭제할 수 없는 프로젝트 데이터가 포함되어 있습니다.')
+            super().delete_queryset(request, queryset)
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
-        writable_ids = self._get_writable_project_ids(request.user, 'update')
+        writable_ids = self._get_writable_project_ids(request.user, 'update', request=request)
         if not self._is_global_admin(request.user):
             writable_ids = list(
-                set(writable_ids) | set(self._get_writable_project_ids(request.user, 'create'))
+                set(writable_ids) | set(self._get_writable_project_ids(request.user, 'create', request=request))
             )
 
         if db_field.name == 'issue_project':
@@ -232,10 +365,8 @@ class ProjectScopedAdminMixin:
                 status__in=('2', '9')
             )
             if not self._is_global_admin(request.user):
-                ip_qs = ip_qs.filter(
-                    members__user=request.user,
-                    members__roles__permissions__code__in=self.create_perms,
-                ).distinct()
+                allowed_ip_ids = _get_allowed_issue_projects_for_perms(request.user, self.create_perms, request=request)
+                ip_qs = ip_qs.filter(pk__in=allowed_ip_ids)
             kwargs['queryset'] = ip_qs
         elif db_field.name == 'project':
             kwargs['queryset'] = Project.objects.filter(pk__in=writable_ids)
@@ -250,7 +381,9 @@ class ProjectScopedAdminMixin:
         elif db_field.name == 'account':
             acct_qs = ProjectAccount.objects.filter(is_active=True, is_category_only=False)
             if isinstance(self, ProjectOutBudgetAdmin):
-                acct_qs = acct_qs.filter(category='expense')
+                acct_qs = acct_qs.filter(category='expense', depth=2)
+            elif isinstance(self, ProjectIncBudgetAdmin):
+                acct_qs = acct_qs.exclude(category__in=('expense', 'transfer', 'cancel')).exclude(direction='withdraw')
             kwargs['queryset'] = acct_qs
         elif db_field.name == 'consultant':
             if self._is_global_admin(request.user):
@@ -309,6 +442,7 @@ class _ScopedSiteFileInlineMixin:
 
 @admin.register(Project)
 class ProjectAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = ProjectResource
     project_lookup = ''
     read_perms = ('project.public',)
     create_perms = ('project.create',)
@@ -321,6 +455,7 @@ class ProjectAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin)
                     'construction_start_date', 'construction_period_months')
     list_display_links = ('name',)
     list_editable = ('order', 'kind', 'num_unit', 'build_size', 'area_usage')
+    search_fields = ('name', 'location', 'issue_project__slug')
     list_select_related = ('issue_project',)
 
     fieldsets = (
@@ -352,6 +487,7 @@ class ProjectAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin)
 
 @admin.register(ProjectIncBudget)
 class ProjectIncBudgetAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = ProjectIncBudgetResource
     read_perms = ('project.public', 'ledger.read')
     create_perms = ('project.update', 'ledger.update', 'ledger.manage')
     update_perms = ('project.update', 'ledger.update', 'ledger.manage')
@@ -361,6 +497,7 @@ class ProjectIncBudgetAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.Mo
                     'unit_type', 'item_name', 'average_price', 'quantity', 'budget', 'revised_budget')
     list_display_links = ('project',)
     list_editable = ('item_name', 'average_price', 'quantity', 'budget', 'revised_budget')
+    search_fields = ('item_name', 'account__name', 'project__name')
     list_filter = (
         ('project', admin.RelatedOnlyFieldListFilter),
         ('order_group', admin.RelatedOnlyFieldListFilter),
@@ -368,15 +505,10 @@ class ProjectIncBudgetAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.Mo
     )
     list_select_related = ('project__issue_project', 'account', 'account_d2', 'account_d3', 'order_group', 'unit_type')
 
-    def after_import(self, dataset, result, **kwargs):
-        if not kwargs.get('dry_run', False):
-            for proj_id in Project.objects.exclude(issue_project__status='9').values_list('pk', flat=True):
-                invalidate_payment_pricing_cache(proj_id)
-        return super().after_import(dataset, result, **kwargs)
-
 
 @admin.register(ProjectOutBudget)
 class ProjectOutBudgetAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = ProjectOutBudgetResource
     read_perms = ('project.public', 'ledger.read')
     create_perms = ('project.update', 'ledger.update', 'ledger.manage')
     update_perms = ('project.update', 'ledger.update', 'ledger.manage')
@@ -386,6 +518,7 @@ class ProjectOutBudgetAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.Mo
                     'account_opt', 'budget', 'revised_budget', 'basis_calc')
     list_display_links = ('project',)
     list_editable = ('order', 'account_opt', 'budget', 'revised_budget', 'basis_calc')
+    search_fields = ('account__name', 'account_opt', 'basis_calc', 'project__name')
     list_filter = (
         ('project', admin.RelatedOnlyFieldListFilter),
         ('account_d2', admin.RelatedOnlyFieldListFilter),
@@ -401,6 +534,7 @@ class InfoFileAdmin(_ScopedSiteFileInlineMixin, admin.TabularInline):
 
 @admin.register(Site)
 class SiteAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = SiteResource
     read_perms = ('site.read',)
     create_perms = ('site.create',)
     update_perms = ('site.update',)
@@ -424,10 +558,13 @@ class SiteAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
         super().save_model(request, obj, form, change)
 
     def save_formset(self, request, form, formset, change):
+        if not self._is_project_id_writable(getattr(form.instance, 'project_id', None)):
+            raise PermissionDenied('잠금 또는 닫힘 상태의 프로젝트 첨부파일은 변경할 수 없습니다.')
         instances = formset.save(commit=False)
         for inst in instances:
             if isinstance(inst, SiteInfoFile) and not inst.pk and not inst.creator_id:
                 inst.creator = request.user
+            inst.clean()
             inst.save()
         for deleted in formset.deleted_objects:
             deleted.delete()
@@ -436,6 +573,7 @@ class SiteAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
 
 @admin.register(SiteOwner)
 class SiteOwnerAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = SiteOwnerResource
     read_perms = ('site.read',)
     create_perms = ('site.create',)
     update_perms = ('site.update',)
@@ -458,6 +596,7 @@ class SiteOwnerAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmi
 
 @admin.register(SiteOwnshipRelationship)
 class SiteOwnshipRelationshipAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = SiteOwnshipRelationshipResource
     project_lookup = 'site__project'
     read_perms = ('site.read',)
     create_perms = ('site.create',)
@@ -473,6 +612,7 @@ class SiteOwnshipRelationshipAdmin(ProjectScopedAdminMixin, ImportExportMixin, a
 
 @admin.register(SiteOwnerConsultationLogs)
 class SiteOwnerConsultationLogsAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = SiteOwnerConsultationLogsResource
     project_lookup = 'site_owner__project'
     read_perms = ('site.read',)
     create_perms = ('site.create',)
@@ -518,16 +658,18 @@ class ContFileAdmin(_ScopedSiteFileInlineMixin, admin.TabularInline):
 
 @admin.register(SiteContract)
 class SiteContractAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelAdmin):
+    resource_class = SiteContractResource
     read_perms = ('site.read',)
     create_perms = ('site.create',)
     update_perms = ('site.update',)
     delete_perms = ('site.delete',)
 
-    list_display = ('id', 'owner', 'formatted_price', 'contract_date', 'acc_bank',
+    list_display = ('id', 'project', 'owner', 'formatted_price', 'contract_date', 'acc_bank',
                     'acc_number', 'acc_owner', 'remain_pay_is_paid',
                     'ownership_completion')
     list_display_links = ('owner',)
-    list_filter = (('owner__project', admin.RelatedOnlyFieldListFilter),)
+    search_fields = ('owner__owner', 'acc_owner', 'acc_bank', 'note')
+    list_filter = (('project', admin.RelatedOnlyFieldListFilter),)
     list_select_related = ('owner', 'project__issue_project')
     readonly_fields = ('created', 'updated', 'creator', 'updator')
     inlines = (ContFileAdmin,)
@@ -539,10 +681,13 @@ class SiteContractAdmin(ProjectScopedAdminMixin, ImportExportMixin, admin.ModelA
         super().save_model(request, obj, form, change)
 
     def save_formset(self, request, form, formset, change):
+        if not self._is_project_id_writable(getattr(form.instance, 'project_id', None)):
+            raise PermissionDenied('잠금 또는 닫힘 상태의 프로젝트 첨부파일은 변경할 수 없습니다.')
         instances = formset.save(commit=False)
         for inst in instances:
             if isinstance(inst, SiteContractFile) and not inst.pk and not inst.creator_id:
                 inst.creator = request.user
+            inst.clean()
             inst.save()
         for deleted in formset.deleted_objects:
             deleted.delete()

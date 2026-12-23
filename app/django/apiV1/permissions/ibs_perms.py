@@ -286,22 +286,26 @@ class IbsModulePermission(ProjectPermission):
         project_pk = get_project_pk_from_request(request, view)
         issue_project = self._resolve_project_issue_project(project_pk, request) if project_pk else None
 
-        # 0. ProjectViewSet 생성 시 대상 issue_project 잠금/닫힘/HQ(type='1') 차단
+        # 0. ProjectViewSet 생성 시 대상 issue_project 잠금/닫힘/HQ(type='1') 및 생성 권한 검증
         if (
             getattr(view, 'basename', None) == 'project' or view.__class__.__name__ == 'ProjectViewSet'
         ) and request.method == 'POST':
             raw_ip = request.data.get('issue_project') if isinstance(getattr(request, 'data', None), dict) else None
-            ip_pk = _parse_bounded_int(raw_ip) if '_parse_bounded_int' in globals() else None
-            if raw_ip is not None and ip_pk is None:
-                from ._utils import _parse_bounded_int as _pbi
-                ip_pk = _pbi(raw_ip)
-            if ip_pk is not None:
+            if raw_ip not in (None, ''):
+                ip_pk = _parse_bounded_int(raw_ip)
+                if ip_pk is None:
+                    return False
                 from work.models.project import IssueProject as _IssueProject
                 target_ip = _IssueProject.objects.filter(pk=ip_pk).first()
                 if is_project_locked(target_ip) or is_project_closed(target_ip):
                     return False
                 if target_ip and target_ip.type == '1' and not request.user.is_superuser:
                     return False
+                if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
+                    if target_ip is None:
+                        return False
+                    if 'project.create' not in set(target_ip.get_user_permissions(request.user)):
+                        return False
 
         # 1-A. 잠금보관(9) 워크스페이스는 슈퍼유저를 포함하여 비즈니스 데이터 접근 전면 차단
         if is_project_locked(issue_project):

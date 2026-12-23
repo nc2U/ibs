@@ -1,12 +1,14 @@
 from decimal import Decimal, InvalidOperation
+import os
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.db.models import F, Q
+from django.db.models import F, Q, Sum
 
 from _utils.file_cleanup import file_cleanup_signals
+from _utils.file_service import BLOCKED_UPLOAD_EXTENSIONS, MAX_UPLOAD_FILE_SIZE
 from _utils.file_upload import get_site_file_path, populate_file_meta
 
 PROJECT_KIND_CHOICES = (
@@ -30,8 +32,22 @@ def _to_decimal(value, field_name: str, label: str) -> Decimal:
         raise ValidationError({field_name: f'{label}은(는) 올바른 숫자여야 합니다.'})
 
 
-def _validate_project_immutable(instance):
+def validate_site_uploaded_file(upload_file):
+    """부지/계약 첨부파일 크기(50MB) 및 위험 확장자 공통 검증"""
+    if not upload_file:
+        return
+    file_size = getattr(upload_file, 'size', None)
+    if file_size is not None and file_size > MAX_UPLOAD_FILE_SIZE:
+        raise ValidationError('업로드 파일 크기는 50MB를 초과할 수 없습니다.')
+    ext = os.path.splitext(getattr(upload_file, 'name', '') or '')[1].lower()
+    if ext in BLOCKED_UPLOAD_EXTENSIONS:
+        raise ValidationError(f'보안상 허용되지 않는 파일 확장자({ext})입니다.')
+
+
+def _validate_project_immutable(instance, update_fields=None):
     """기존 레코드의 project 변경을 방지합니다."""
+    if update_fields is not None and 'project' not in update_fields and 'project_id' not in update_fields:
+        return
     if instance.pk is not None and instance.project_id is not None:
         orig_project_id = (
             type(instance).objects.using('default')
@@ -41,6 +57,15 @@ def _validate_project_immutable(instance):
         )
         if orig_project_id is not None and orig_project_id != instance.project_id:
             raise ValidationError({'project': '기존 데이터의 프로젝트는 변경할 수 없습니다.'})
+
+
+def _should_skip_clean_for_update_fields(instance, update_fields, relevant_fields):
+    if update_fields is None:
+        return False
+    update_set = set(update_fields)
+    if update_set.isdisjoint(relevant_fields):
+        return True
+    return bool(instance.get_deferred_fields())
 
 
 class Project(models.Model):
@@ -125,7 +150,15 @@ class Project(models.Model):
                 raise ValidationError({'build_to_land_ratio': '건폐율은 0 이상 100 이하이어야 합니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        relevant = {
+            'issue_project', 'issue_project_id', 'start_year', 'construction_period_months',
+            'buy_land_extent', 'scheme_land_extent', 'donation_land_extent',
+            'on_floor_area', 'under_floor_area', 'total_floor_area',
+            'build_area', 'floor_area_ratio', 'build_to_land_ratio',
+        }
+        if not _should_skip_clean_for_update_fields(self, update_fields, relevant):
+            self.clean()
         super().save(*args, **kwargs)
 
     class Meta:
@@ -204,9 +237,9 @@ class ProjectIncBudget(models.Model):
     def __str__(self):
         return self.item_name or f'수입예산 #{self.pk}'
 
-    def clean(self):
+    def clean(self, update_fields=None):
         super().clean()
-        _validate_project_immutable(self)
+        _validate_project_immutable(self, update_fields=update_fields)
         if self.project_id:
             if self.order_group_id and self.order_group.project_id != self.project_id:
                 raise ValidationError({'order_group': '차수의 프로젝트가 예산의 프로젝트와 일치하지 않습니다.'})
@@ -215,13 +248,30 @@ class ProjectIncBudget(models.Model):
         if self.account_id and getattr(self, 'account', None):
             if self.account.is_category_only or not self.account.is_active:
                 raise ValidationError({'account': '사용 가능한 실거래 계정을 선택해야 합니다.'})
+            if self.account.category in ('expense', 'transfer', 'cancel') or self.account.direction == 'withdraw':
+                raise ValidationError({'account': '수입 예산에는 수익/입금 계정을 선택해야 합니다.'})
+        if self.account_d3_id and not self.account_d2_id:
+            self.account_d2_id = self.account_d3.d2_id
         if self.account_d2_id and self.account_d3_id and self.account_d3.d2_id != self.account_d2_id:
             raise ValidationError({'account_d3': '소분류가 선택한 대분류에 속하지 않습니다.'})
+        if not self.order_group_id and not self.unit_type_id and not (self.item_name or '').strip():
+            raise ValidationError({'item_name': '차수와 타입을 선택하지 않은 경우 항목명칭을 입력해야 합니다.'})
         if self.quantity is not None and self.quantity <= 0:
             raise ValidationError({'quantity': '수량은 1 이상이어야 합니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        relevant = {
+            'project', 'project_id', 'account', 'account_id', 'account_d2', 'account_d2_id',
+            'account_d3', 'account_d3_id', 'order_group', 'order_group_id',
+            'unit_type', 'unit_type_id', 'item_name', 'quantity',
+        }
+        if not _should_skip_clean_for_update_fields(self, update_fields, relevant):
+            self.clean(update_fields=update_fields)
+        if self.average_price is None and self.quantity and self.quantity > 0 and self.budget is not None:
+            self.average_price = self.budget // self.quantity
+            if update_fields is not None and 'average_price' not in update_fields:
+                kwargs['update_fields'] = list(update_fields) + ['average_price']
         super().save(*args, **kwargs)
 
     class Meta:
@@ -256,23 +306,35 @@ class ProjectOutBudget(models.Model):
     revised_budget = models.PositiveBigIntegerField(verbose_name='현황(변경) 지출 예산', null=True, blank=True)
 
     def __str__(self):
-        if self.account_d3_id:
+        if self.account_id and getattr(self, 'account', None):
+            return self.account.name
+        if self.account_d3_id and getattr(self, 'account_d3', None):
             return self.account_d3.name
         return self.account_opt or f'지출예산 #{self.pk}'
 
-    def clean(self):
+    def clean(self, update_fields=None):
         super().clean()
-        _validate_project_immutable(self)
+        _validate_project_immutable(self, update_fields=update_fields)
         if self.account_id and getattr(self, 'account', None):
             if self.account.is_category_only or not self.account.is_active:
                 raise ValidationError({'account': '사용 가능한 실거래 지출 계정을 선택해야 합니다.'})
             if self.account.category != 'expense':
                 raise ValidationError({'account': '지출 예산에는 비용(expense) 계정만 선택할 수 있습니다.'})
+            if self.account.depth != 2:
+                raise ValidationError({'account': '지출 예산에는 2단계(depth=2) 비용 계정만 선택할 수 있습니다.'})
+        if self.account_d3_id and not self.account_d2_id:
+            self.account_d2_id = self.account_d3.d2_id
         if self.account_d2_id and self.account_d3_id and self.account_d3.d2_id != self.account_d2_id:
             raise ValidationError({'account_d3': '소분류가 선택한 대분류에 속하지 않습니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        relevant = {
+            'project', 'project_id', 'account', 'account_id',
+            'account_d2', 'account_d2_id', 'account_d3', 'account_d3_id',
+        }
+        if not _should_skip_clean_for_update_fields(self, update_fields, relevant):
+            self.clean(update_fields=update_fields)
         super().save(*args, **kwargs)
 
     class Meta:
@@ -293,8 +355,8 @@ class ProjectOutBudget(models.Model):
 class Site(models.Model):
     project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트')
     order = models.PositiveSmallIntegerField('순서')
-    district = models.CharField('행정동', max_length=10)
-    lot_number = models.CharField('지번', max_length=10, db_index=True)
+    district = models.CharField('행정동', max_length=30)
+    lot_number = models.CharField('지번', max_length=20, db_index=True)
     site_purpose = models.CharField('지목', max_length=10)
     official_area = models.DecimalField('대지면적', max_digits=12, decimal_places=7,
                                         validators=[MinValueValidator(Decimal('0'))])
@@ -314,6 +376,16 @@ class Site(models.Model):
     updated = models.DateTimeField('편집일시', auto_now=True)
 
     @property
+    def max_base_area(self):
+        off = _to_decimal(self.official_area, 'official_area', '대지면적') if self.official_area is not None else None
+        if self.project_id and self.project.is_returned_area and self.returned_area is not None:
+            ret = _to_decimal(self.returned_area, 'returned_area', '환지면적')
+            if off is None:
+                return ret
+            return max(off, ret)
+        return off
+
+    @property
     def effective_incorporated_area(self):
         if self.incorporated_area is not None:
             return self.incorporated_area
@@ -321,9 +393,9 @@ class Site(models.Model):
             return self.returned_area
         return self.official_area
 
-    def clean(self):
+    def clean(self, update_fields=None):
         super().clean()
-        _validate_project_immutable(self)
+        _validate_project_immutable(self, update_fields=update_fields)
         if self.official_area is not None and _to_decimal(self.official_area, 'official_area', '대지면적') < Decimal('0'):
             raise ValidationError({'official_area': '대지면적은 0보다 작을 수 없습니다.'})
         if self.returned_area is not None and _to_decimal(self.returned_area, 'returned_area', '환지면적') < Decimal('0'):
@@ -332,20 +404,25 @@ class Site(models.Model):
             inc = _to_decimal(self.incorporated_area, 'incorporated_area', '편입면적')
             if inc < Decimal('0'):
                 raise ValidationError({'incorporated_area': '편입면적은 0보다 작을 수 없습니다.'})
-            if self.official_area is not None:
-                off = _to_decimal(self.official_area, 'official_area', '대지면적')
-                if inc > off:
-                    raise ValidationError({'incorporated_area': '편입면적은 공부상 면적(대지면적)보다 클 수 없습니다.'})
+            base_area = self.max_base_area
+            if base_area is not None:
+                base_dec = _to_decimal(base_area, 'official_area', '기준면적')
+                if inc > base_dec:
+                    label = '기준면적(대지면적/환지면적)' if (self.project_id and self.project.is_returned_area and self.returned_area is not None) else '공부상 면적(대지면적)'
+                    raise ValidationError({'incorporated_area': f'편입면적은 {label}보다 클 수 없습니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        relevant = {'project', 'project_id', 'official_area', 'returned_area', 'incorporated_area'}
+        if not _should_skip_clean_for_update_fields(self, update_fields, relevant):
+            self.clean(update_fields=update_fields)
         super().save(*args, **kwargs)
 
     def __str__(self):
         return f'{self.district} {self.lot_number}'
 
     class Meta:
-        ordering = ('-project', 'order', 'lot_number')
+        ordering = ('-project', 'order', 'lot_number', 'id')
         verbose_name = '04. 사업부지 목록'
         verbose_name_plural = '04. 사업부지 목록'
         constraints = [
@@ -360,7 +437,10 @@ class Site(models.Model):
             ),
             models.CheckConstraint(
                 condition=Q(incorporated_area__isnull=True) | (
-                    Q(incorporated_area__gte=0) & Q(incorporated_area__lte=F('official_area'))
+                    Q(incorporated_area__gte=0) & (
+                        Q(incorporated_area__lte=F('official_area'))
+                        | (Q(returned_area__isnull=False) & Q(incorporated_area__lte=F('returned_area')))
+                    )
                 ),
                 name='project_site_inc_area_valid',
             ),
@@ -384,12 +464,21 @@ class SiteInfoFile(models.Model):
     def __str__(self):
         return self.file_name or f'부지파일 #{self.pk}'
 
+    def clean(self):
+        super().clean()
+        if self.file and (not self.pk or not getattr(self.file, '_committed', True)):
+            try:
+                validate_site_uploaded_file(self.file)
+            except ValidationError as exc:
+                raise ValidationError({'file': exc.messages})
+
     def save(self, *args, **kwargs):
         file_changed = not self.pk or not getattr(self.file, '_committed', True)
         if not file_changed and self.pk:
             old_name = SiteInfoFile.objects.using('default').filter(pk=self.pk).values_list('file', flat=True).first()
             file_changed = old_name != (self.file.name if self.file else '')
         if file_changed:
+            self.clean()
             populate_file_meta(self)
         super().save(*args, **kwargs)
 
@@ -404,15 +493,15 @@ file_cleanup_signals(SiteInfoFile)  # 파일 인스턴스 직접 삭제시
 
 class SiteOwner(models.Model):
     project = models.ForeignKey('project.Project', on_delete=models.PROTECT, verbose_name='프로젝트')
-    owner = models.CharField('소유자', max_length=20, db_index=True)
+    owner = models.CharField('소유자', max_length=50, db_index=True)
     use_consent = models.BooleanField('사용동의 여부', default=False)
     date_of_birth = models.DateField('생년월일', null=True, blank=True)
-    phone1 = models.CharField('주연락처', max_length=13, blank=True)
-    phone2 = models.CharField('비상연락처', max_length=13, blank=True)
+    phone1 = models.CharField('주연락처', max_length=20, blank=True)
+    phone2 = models.CharField('비상연락처', max_length=20, blank=True)
     zipcode = models.CharField('우편번호', max_length=5, blank=True)
-    address1 = models.CharField('주소', max_length=35, blank=True)
-    address2 = models.CharField('상세주소', max_length=50, blank=True)
-    address3 = models.CharField('참고항목', max_length=30, blank=True)
+    address1 = models.CharField('주소', max_length=100, blank=True)
+    address2 = models.CharField('상세주소', max_length=100, blank=True)
+    address3 = models.CharField('참고항목', max_length=50, blank=True)
     OWN_CHOICES = (('1', '개인'), ('2', '법인'), ('3', '국공유지'))
     own_sort = models.CharField('소유구분', max_length=1, choices=OWN_CHOICES, default='1')
     sites = models.ManyToManyField(Site, through='SiteOwnshipRelationship', through_fields=('site_owner', 'site'),
@@ -427,12 +516,14 @@ class SiteOwner(models.Model):
     def __str__(self):
         return self.owner
 
-    def clean(self):
+    def clean(self, update_fields=None):
         super().clean()
-        _validate_project_immutable(self)
+        _validate_project_immutable(self, update_fields=update_fields)
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        if not _should_skip_clean_for_update_fields(self, update_fields, {'project', 'project_id'}):
+            self.clean(update_fields=update_fields)
         super().save(*args, **kwargs)
 
     class Meta:
@@ -478,16 +569,31 @@ class SiteOwnshipRelationship(models.Model):
             ratio = _to_decimal(self.ownership_ratio, 'ownership_ratio', '소유지분')
             if ratio < Decimal('0') or ratio > Decimal('100'):
                 raise ValidationError({'ownership_ratio': '소유지분은 0 이상 100 이하이어야 합니다.'})
+            if self.site_id:
+                other_ratio = (
+                    SiteOwnshipRelationship.objects.using('default')
+                    .filter(site_id=self.site_id)
+                    .exclude(pk=self.pk)
+                    .aggregate(total=Sum('ownership_ratio'))['total']
+                    or Decimal('0')
+                )
+                if other_ratio + ratio > Decimal('100'):
+                    raise ValidationError({'ownership_ratio': '해당 부지의 총 소유지분 합계는 100%를 초과할 수 없습니다.'})
         if self.owned_area is not None:
             area = _to_decimal(self.owned_area, 'owned_area', '소유면적')
             if area < Decimal('0'):
                 raise ValidationError({'owned_area': '소유면적은 0보다 작을 수 없습니다.'})
-            if self.site_id and getattr(self.site, 'official_area', None) is not None:
-                if area > _to_decimal(self.site.official_area, 'official_area', '대지면적'):
-                    raise ValidationError({'owned_area': '소유면적은 해당 부지의 대지면적보다 클 수 없습니다.'})
+            if self.site_id and getattr(self, 'site', None) is not None:
+                base_area = self.site.max_base_area
+                if base_area is not None and area > _to_decimal(base_area, 'official_area', '기준면적'):
+                    label = '기준면적(대지면적/환지면적)' if (self.site.project_id and self.site.project.is_returned_area and self.site.returned_area is not None) else '대지면적'
+                    raise ValidationError({'owned_area': f'소유면적은 해당 부지의 {label}보다 클 수 없습니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        relevant = {'site', 'site_id', 'site_owner', 'site_owner_id', 'ownership_ratio', 'owned_area'}
+        if not _should_skip_clean_for_update_fields(self, update_fields, relevant):
+            self.clean()
         super().save(*args, **kwargs)
 
     class Meta:
@@ -556,7 +662,10 @@ class SiteOwnerConsultationLogs(models.Model):
             raise ValidationError({'completion_date': '처리완료일은 상담일자보다 빠를 수 없습니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        relevant = {'site_owner', 'site_owner_id', 'consultation_date', 'completion_date'}
+        if not _should_skip_clean_for_update_fields(self, update_fields, relevant):
+            self.clean()
         super().save(*args, **kwargs)
 
     class Meta:
@@ -611,9 +720,9 @@ class SiteContract(models.Model):
         owner_name = self.owner.owner if self.owner_id else '미지정'
         return f'{owner_name} - [{self.total_price}]'
 
-    def clean(self):
+    def clean(self, update_fields=None):
         super().clean()
-        _validate_project_immutable(self)
+        _validate_project_immutable(self, update_fields=update_fields)
         if self.owner_id and self.project_id:
             if self.project_id != self.owner.project_id:
                 raise ValidationError({'owner': '계약의 프로젝트와 소유자의 프로젝트가 일치해야 합니다.'})
@@ -621,9 +730,22 @@ class SiteContract(models.Model):
             raise ValidationError({'contract_area': '계약면적은 0보다 작을 수 없습니다.'})
         if self.total_price is not None and self.total_price <= 0:
             raise ValidationError({'total_price': '총매매대금은 0보다 커야 합니다.'})
+        if self.total_price is not None:
+            installment_sum = sum(
+                getattr(self, field) or 0
+                for field in ('down_pay1', 'down_pay2', 'inter_pay1', 'inter_pay2', 'remain_pay')
+            )
+            if installment_sum > self.total_price:
+                raise ValidationError({'total_price': '계약금·중도금·잔금 합계는 총매매대금을 초과할 수 없습니다.'})
 
     def save(self, *args, **kwargs):
-        self.clean()
+        update_fields = kwargs.get('update_fields')
+        relevant = {
+            'project', 'project_id', 'owner', 'owner_id', 'contract_area', 'total_price',
+            'down_pay1', 'down_pay2', 'inter_pay1', 'inter_pay2', 'remain_pay',
+        }
+        if not _should_skip_clean_for_update_fields(self, update_fields, relevant):
+            self.clean(update_fields=update_fields)
         super().save(*args, **kwargs)
 
     class Meta:
@@ -657,12 +779,21 @@ class SiteContractFile(models.Model):
     def __str__(self):
         return self.file_name or f'계약파일 #{self.pk}'
 
+    def clean(self):
+        super().clean()
+        if self.file and (not self.pk or not getattr(self.file, '_committed', True)):
+            try:
+                validate_site_uploaded_file(self.file)
+            except ValidationError as exc:
+                raise ValidationError({'file': exc.messages})
+
     def save(self, *args, **kwargs):
         file_changed = not self.pk or not getattr(self.file, '_committed', True)
         if not file_changed and self.pk:
             old_name = SiteContractFile.objects.using('default').filter(pk=self.pk).values_list('file', flat=True).first()
             file_changed = old_name != (self.file.name if self.file else '')
         if file_changed:
+            self.clean()
             populate_file_meta(self)
         super().save(*args, **kwargs)
 

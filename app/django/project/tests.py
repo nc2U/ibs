@@ -108,12 +108,31 @@ class ProjectTestCaseBase(APITestCase):
         member_b.roles.add(self.role_dev)
 
         # 5. 계정 과목 및 관련 기초 데이터
+        self.inc_account_parent = ProjectAccount.objects.create(
+            code='4000',
+            name='매출',
+            depth=1,
+            category='revenue',
+            direction='deposit',
+            is_category_only=True,
+            is_active=True
+        )
+        self.inc_account = ProjectAccount.objects.create(
+            parent=self.inc_account_parent,
+            code='4010',
+            name='분양매출금',
+            depth=2,
+            category='revenue',
+            direction='deposit',
+            is_active=True
+        )
         self.account_parent = ProjectAccount.objects.create(
             code='100',
             name='토지대',
             depth=1,
             category='expense',
             direction='withdraw',
+            is_category_only=True,
             is_active=True
         )
         self.account = ProjectAccount.objects.create(
@@ -231,7 +250,7 @@ class ProjectTestCaseBase(APITestCase):
         # 8. 예산 데이터
         self.inc_budget_a = ProjectIncBudget.objects.create(
             project=self.project_a,
-            account=self.account,
+            account=self.inc_account,
             order_group=self.order_group_a,
             unit_type=self.unit_type_a,
             quantity=10,
@@ -245,7 +264,7 @@ class ProjectTestCaseBase(APITestCase):
         )
         self.inc_budget_b = ProjectIncBudget.objects.create(
             project=self.project_b,
-            account=self.account,
+            account=self.inc_account,
             order_group=self.order_group_b,
             unit_type=self.unit_type_b,
             quantity=20,
@@ -266,7 +285,7 @@ class ProjectModelValidationTest(ProjectTestCaseBase):
         """수입예산과 동일 프로젝트의 order_group, unit_type은 검증 통과"""
         budget = ProjectIncBudget(
             project=self.project_a,
-            account=self.account,
+            account=self.inc_account,
             order_group=self.order_group_a,
             unit_type=self.unit_type_a,
             quantity=10,
@@ -281,7 +300,7 @@ class ProjectModelValidationTest(ProjectTestCaseBase):
         """수입예산과 차수의 프로젝트가 불일치하면 ValidationError 발생"""
         budget = ProjectIncBudget(
             project=self.project_a,
-            account=self.account,
+            account=self.inc_account,
             order_group=self.order_group_b,  # 다른 프로젝트의 차수
             unit_type=self.unit_type_a,
             quantity=10,
@@ -295,7 +314,7 @@ class ProjectModelValidationTest(ProjectTestCaseBase):
         """수입예산과 타입의 프로젝트가 불일치하면 ValidationError 발생"""
         budget = ProjectIncBudget(
             project=self.project_a,
-            account=self.account,
+            account=self.inc_account,
             order_group=self.order_group_a,
             unit_type=self.unit_type_b,  # 다른 프로젝트의 타입
             quantity=10,
@@ -334,7 +353,7 @@ class ProjectModelValidationTest(ProjectTestCaseBase):
         """수입예산 저장 시 clean()이 호출되어 불일치 차수일 때 ValidationError 발생"""
         budget = ProjectIncBudget(
             project=self.project_a,
-            account=self.account,
+            account=self.inc_account,
             order_group=self.order_group_b,  # 다른 프로젝트의 차수
             unit_type=self.unit_type_a,
             quantity=10,
@@ -399,7 +418,7 @@ class ProjectSerializerValidationTest(ProjectTestCaseBase):
         """ProjectIncBudgetSerializer validate에서 프로젝트 불일치 차수 전달 시 차단"""
         data = {
             'project': self.project_a.pk,
-            'account': self.account.pk,
+            'account': self.inc_account.pk,
             'order_group': self.order_group_b.pk,  # 프로젝트 B 차수
             'quantity': 10,
             'budget': 500000000
@@ -969,14 +988,12 @@ class ProjectHardeningRegressionTests(ProjectTestCaseBase):
 
     def test_project_budget_immutable_project_on_update(self):
         ser = ProjectIncBudgetSerializer(
-            instance=ProjectIncBudget.objects.filter(project=self.project_a).first()
-            or ProjectIncBudget(project=self.project_a),
+            instance=self.inc_budget_a,
             data={'project': self.project_b.pk},
             partial=True,
         )
-        if ser.instance.pk:
-            self.assertFalse(ser.is_valid())
-            self.assertIn('project', ser.errors)
+        self.assertFalse(ser.is_valid())
+        self.assertIn('project', ser.errors)
 
     def test_locked_project_hidden_from_site_api(self):
         self.client.force_authenticate(user=self.admin_user)
@@ -984,6 +1001,486 @@ class ProjectHardeningRegressionTests(ProjectTestCaseBase):
         ip.status = '9'
         ip.save(update_fields=['status'])
         res = self.client.get('/api/v1/site/?project=%d' % self.project_a.pk)
-        self.assertNotEqual(res.status_code, 200) if res.status_code == 403 else None
-        if res.status_code == 200:
-            self.assertEqual(res.data['count'], 0)
+        self.assertEqual(res.status_code, 403)
+
+
+class ProjectComprehensiveAuditTests(ProjectTestCaseBase):
+    """정밀검사 전면 수정 검증 테스트"""
+
+    def setUp(self):
+        super().setUp()
+        perm_create, _ = Permission.objects.get_or_create(
+            code='project.create', defaults={'name': 'project.create', 'module': 'project'}
+        )
+        self.role_creator = Role.objects.create(name='프로젝트생성자', is_for_dev_project=True, creator=self.admin_user)
+        self.role_creator.permissions.add(perm_create)
+        perm_read, _ = Permission.objects.get_or_create(
+            code='project.public', defaults={'name': 'project.public', 'module': 'project'}
+        )
+        self.role_creator.permissions.add(perm_read)
+        Member.objects.get(user=self.user_a, project=self.issue_project_a).roles.add(self.role_creator)
+
+    def test_post_project_blocks_unauthorized_issue_project_and_company(self):
+        """비관리자는 권한 없는 타 워크스페이스 연결 및 타 회사 지정 프로젝트 생성 불가"""
+        other_company = Company.objects.create(name='타회사건설')
+        other_ip = IssueProject.objects.create(
+            company=other_company,
+            name='비공개워크스페이스',
+            slug='private-other-ws',
+            type='3',
+            is_public=False,
+            creator=self.admin_user,
+        )
+        self.client.force_authenticate(user=self.user_a)
+
+        # 1. 권한 없는 issue_project 연결 차단 (403)
+        res_ip = self.client.post(
+            reverse('api:project-list'),
+            {
+                'issue_project': other_ip.pk,
+                'name': '무단연결프로젝트',
+                'kind': '1',
+                'start_year': 2026,
+                'monthly_aggr_start_date': '2026-01-01',
+                'construction_start_date': '2026-06-01',
+                'construction_period_months': 24,
+            },
+            format='json',
+        )
+        self.assertEqual(res_ip.status_code, status.HTTP_403_FORBIDDEN)
+        other_ip.refresh_from_db()
+        self.assertEqual(other_ip.type, '3')
+
+        # 2. 권한 없는 company_id 지정 차단 (400)
+        res_com = self.client.post(
+            reverse('api:project-list'),
+            {
+                'company_id': other_company.pk,
+                'name': '타회사프로젝트',
+                'kind': '1',
+                'start_year': 2026,
+                'monthly_aggr_start_date': '2026-01-01',
+                'construction_start_date': '2026-06-01',
+                'construction_period_months': 24,
+            },
+            format='json',
+        )
+        self.assertEqual(res_com.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('company_id', res_com.data)
+
+    def test_create_project_korean_name_auto_slug_member_and_sub_name_preserved(self):
+        """한글 프로젝트명 생성 시 ASCII slug 자동생성, sub_name 보존, 생성자 Member 자동등록 및 이름 수정 시에만 동기화"""
+        import re
+        self.client.force_authenticate(user=self.user_a)
+
+        # user_a가 self.company 소속임을 보완 (HQ 워크스페이스 멤버)
+        hq_ip = IssueProject.objects.create(
+            company=self.company, name='본사WS', slug='hq-ws-test', type='1', creator=self.admin_user
+        )
+        Member.objects.create(user=self.user_a, project=hq_ip)
+
+        res = self.client.post(
+            reverse('api:project-list'),
+            {
+                'company_id': self.company.pk,
+                'name': '신규한글프로젝트',
+                'sub_name': '별도워크스페이스명',
+                'kind': '1',
+                'start_year': 2026,
+                'monthly_aggr_start_date': '2026-01-01',
+                'construction_start_date': '2026-06-01',
+                'construction_period_months': 24,
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
+        new_proj = Project.objects.get(pk=res.data['pk'])
+        self.assertTrue(re.match(r'^[a-z0-9_-]+$', new_proj.issue_project.slug))
+        self.assertEqual(new_proj.issue_project.name, '별도워크스페이스명')
+        self.assertTrue(Member.objects.filter(project=new_proj.issue_project, user=self.user_a).exists())
+
+        # 생성 직후 본인 조회 200 OK
+        res_get = self.client.get(reverse('api:project-detail', args=[new_proj.pk]))
+        self.assertEqual(res_get.status_code, status.HTTP_200_OK)
+
+        # 이름 변경 시에만 IssueProject.name 동기화
+        new_proj.name = '변경된프로젝트명'
+        new_proj.save()
+        new_proj.issue_project.refresh_from_db()
+        self.assertEqual(new_proj.issue_project.name, '변경된프로젝트명')
+
+    def test_site_and_contract_file_upload_security_and_no_orphans(self):
+        """위험 확장자/대용량 파일 차단 및 잘못된 editFile/delFile 시 고아 파일 미생성 검증"""
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from project.models import SiteInfoFile, SiteContractFile
+
+        self.client.force_authenticate(user=self.admin_user)
+
+        for bad_name in ('evil.html', 'xss.svg', 'run.exe'):
+            bad_file = SimpleUploadedFile(bad_name, b'bad')
+            res_site = self.client.patch(
+                reverse('api:site-detail', args=[self.site_a.pk]),
+                {'newFile': bad_file},
+                format='multipart',
+            )
+            self.assertEqual(res_site.status_code, status.HTTP_400_BAD_REQUEST)
+
+            bad_file2 = SimpleUploadedFile(bad_name, b'bad')
+            res_cont = self.client.patch(
+                reverse('api:sitecontract-detail', args=[self.contract_a.pk]),
+                {'new_files': [bad_file2]},
+                format='multipart',
+            )
+            self.assertEqual(res_cont.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # >50MB 차단
+        oversized = SimpleUploadedFile('big.pdf', b'x')
+        oversized.size = 50 * 1024 * 1024 + 1
+        with self.assertRaises(ValidationError):
+            SiteInfoFile(site=self.site_a, file=oversized, creator=self.admin_user).clean()
+        with self.assertRaises(ValidationError):
+            SiteContractFile(site_contract=self.contract_a, file=oversized, creator=self.admin_user).clean()
+
+        # 유효한 newFile과 존재하지 않는 delFile 동시 전송 시 선검증으로 실패 & 파일 미생성
+        good_file = SimpleUploadedFile('ok.pdf', b'%PDF-1.4 ok')
+        before_count = SiteInfoFile.objects.filter(site=self.site_a).count()
+        res_bad_del = self.client.patch(
+            reverse('api:site-detail', args=[self.site_a.pk]),
+            {'newFile': good_file, 'delFile': '999999'},
+            format='multipart',
+        )
+        self.assertEqual(res_bad_del.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(SiteInfoFile.objects.filter(site=self.site_a).count(), before_count)
+
+    def test_returned_area_allows_larger_incorporated_and_owned_area_and_ratio_sum_cap(self):
+        """환지 증환지(returned_area > official_area) 시 편입/소유면적 허용 및 지분합계 100% 상한 검증"""
+        from decimal import Decimal
+
+        # 환지 프로젝트 설정
+        self.project_b.is_returned_area = True
+        self.project_b.save(update_fields=['is_returned_area'])
+        self.site_b.returned_area = Decimal('700.0000000')
+        self.site_b.incorporated_area = Decimal('650.0000000')
+        self.site_b.save()  # official=500 < 650 <= returned=700 허용
+
+        self.relation_b.owned_area = Decimal('650.0000000')
+        self.relation_b.save()  # 허용
+
+        # 비환지 프로젝트(project_a)는 여전히 official_area 초과 차단
+        self.site_a.incorporated_area = Decimal('400.0000000')
+        with self.assertRaises(ValidationError):
+            self.site_a.clean()
+
+        # 동일 부지 소유지분 합계 > 100% 차단 (site_a에는 이미 relation_a 100% 존재)
+        owner_a2 = SiteOwner.objects.create(project=self.project_a, owner='추가소유자', creator=self.admin_user)
+        with self.assertRaises(ValidationError) as ctx:
+            SiteOwnshipRelationship(
+                site=self.site_a, site_owner=owner_a2, ownership_ratio=Decimal('10.0000000')
+            ).clean()
+        self.assertIn('ownership_ratio', ctx.exception.message_dict)
+
+    def test_budget_category_item_name_avg_price_and_depth_validations(self):
+        """수입예산 비용계정 차단·항목명 필수·평균가격 자동계산 및 지출예산 depth=2 강제"""
+        # 1. 수입예산에 비용 계정 차단
+        with self.assertRaises(ValidationError) as ctx:
+            ProjectIncBudget(
+                project=self.project_a,
+                account=self.account,
+                order_group=self.order_group_a,
+                unit_type=self.unit_type_a,
+                quantity=10,
+                budget=100000000,
+            ).clean()
+        self.assertIn('account', ctx.exception.message_dict)
+
+        # 2. 차수/타입 모두 없으면 item_name 필수
+        with self.assertRaises(ValidationError) as ctx:
+            ProjectIncBudget(
+                project=self.project_a,
+                account=self.inc_account,
+                quantity=5,
+                budget=50000000,
+            ).clean()
+        self.assertIn('item_name', ctx.exception.message_dict)
+
+        # 3. average_price 미입력 시 자동 계산
+        inc_auto = ProjectIncBudget.objects.create(
+            project=self.project_a,
+            account=self.inc_account,
+            item_name='상가분양',
+            quantity=4,
+            budget=1000000000,
+        )
+        self.assertEqual(inc_auto.average_price, 250000000)
+
+        # 4. 지출예산 depth=3 계정 차단
+        acc_d3 = ProjectAccount.objects.create(
+            parent=self.account,
+            code='101-1',
+            name='세부용지비',
+            depth=3,
+            category='expense',
+            direction='withdraw',
+            is_active=True,
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            ProjectOutBudget(
+                project=self.project_a,
+                account=acc_d3,
+                budget=10000000,
+            ).clean()
+        self.assertIn('account', ctx.exception.message_dict)
+
+    def test_site_contract_installment_sum_and_use_consent_signal(self):
+        """분할지급 합계 > 총매매대금 차단 및 ORM/수정 시 SiteOwner.use_consent 자동 동기화"""
+        with self.assertRaises(ValidationError) as ctx:
+            SiteContract(
+                project=self.project_a,
+                owner=self.owner_a,
+                contract_date=date(2026, 3, 1),
+                total_price=100000000,
+                down_pay1=60000000,
+                remain_pay=50000000,
+                acc_bank='신한은행',
+                acc_number='111-222',
+                acc_owner='소유자A',
+            ).clean()
+        self.assertIn('total_price', ctx.exception.message_dict)
+
+        new_owner = SiteOwner.objects.create(
+            project=self.project_a, owner='신규토지주', use_consent=False, creator=self.admin_user
+        )
+        SiteContract.objects.create(
+            project=self.project_a,
+            owner=new_owner,
+            contract_date=date(2026, 3, 2),
+            total_price=100000000,
+            down_pay1=10000000,
+            remain_pay=90000000,
+            acc_bank='신한은행',
+            acc_number='111-333',
+            acc_owner='신규토지주',
+            creator=self.admin_user,
+        )
+        new_owner.refresh_from_db()
+        self.assertTrue(new_owner.use_consent)
+
+    def test_status_out_budget_methods_and_no_n_plus_one(self):
+        """StatusOutBudgetViewSet POST/DELETE 405 차단 및 use_ledger=false/true N+1 방지"""
+        self.client.force_authenticate(user=self.admin_user)
+
+        res_post = self.client.post(
+            reverse('api:status-budget-list'),
+            {'project': self.project_a.pk, 'budget': 100},
+            format='json',
+        )
+        self.assertEqual(res_post.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        res_del = self.client.delete(reverse('api:status-budget-detail', args=[self.out_budget_a.pk]))
+        self.assertEqual(res_del.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        # 추가 지출예산 생성 후 use_ledger=false/true 쿼리 수 동일 확인
+        extra_acc = ProjectAccount.objects.create(
+            parent=self.account_parent, code='102', name='측량비', depth=2,
+            category='expense', direction='withdraw', is_active=True,
+        )
+        ProjectOutBudget.objects.create(project=self.project_a, order=2, account=extra_acc, budget=20000000)
+
+        res_false = self.client.get(reverse('api:status-budget-list') + f'?project={self.project_a.pk}&use_ledger=false')
+        self.assertEqual(res_false.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_false.data['results']), 2)
+
+        res_true = self.client.get(reverse('api:status-budget-list') + f'?project={self.project_a.pk}&use_ledger=true')
+        self.assertEqual(res_true.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_true.data['results']), 2)
+
+    def test_exec_amount_validation_and_rollup_and_rls(self):
+        """ExecAmountToBudgetViewSet 잘못된 date 400 및 depth 3->2 롤업 + RLS 격리"""
+        from ibs.models import AccountSort
+        from ledger.models import BankCode, ProjectBankAccount, ProjectBankTransaction, ProjectAccountingEntry
+
+        self.client.force_authenticate(user=self.user_a)
+        res_bad = self.client.get(reverse('api:exec-amount-list') + '?date=not-a-date')
+        self.assertEqual(res_bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        acc_d3 = ProjectAccount.objects.create(
+            parent=self.account, code='101-1', name='감정평가비', depth=3,
+            category='expense', direction='withdraw', is_active=True,
+        )
+        sort_withdraw, _ = AccountSort.objects.get_or_create(name='출금')
+        bank_code = BankCode.objects.create(code='088', name='신한')
+        bank_acc_a = ProjectBankAccount.objects.create(
+            project=self.project_a, bankcode=bank_code, alias_name='A계좌', number='111'
+        )
+        bank_acc_b = ProjectBankAccount.objects.create(
+            project=self.project_b, bankcode=bank_code, alias_name='B계좌', number='222'
+        )
+        tx_a = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=bank_acc_a, sort=sort_withdraw,
+            deal_date=date(2026, 3, 15), amount=1000000, transaction_id=uuid.uuid4()
+        )
+        ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_a.transaction_id, account=acc_d3, amount=1000000
+        )
+        tx_b = ProjectBankTransaction.objects.create(
+            project=self.project_b, bank_account=bank_acc_b, sort=sort_withdraw,
+            deal_date=date(2026, 3, 15), amount=9999999, transaction_id=uuid.uuid4()
+        )
+        ProjectAccountingEntry.objects.create(
+            project=self.project_b, transaction_id=tx_b.transaction_id, account=self.account, amount=9999999
+        )
+
+        # user_a에게 project.public만 있으므로 exec-amount 조회 시 project_a만 롤업
+        res = self.client.get(reverse('api:exec-amount-list') + '?date=2026-03-31')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res.data['results']), 1)
+        self.assertEqual(res.data['results'][0]['account'], self.account.pk)
+        self.assertEqual(res.data['results'][0]['all_sum'], 1000000)
+
+    def test_site_owner_include_logs_false_and_find_page_and_ordering(self):
+        """include_logs=false 경량 응답, FindPageMixin 및 허용되지 않은 M2M ordering 차단"""
+        self.client.force_authenticate(user=self.user_a)
+        res_light = self.client.get(reverse('api:siteowner-list') + f'?project={self.project_a.pk}&include_logs=false')
+        self.assertEqual(res_light.status_code, status.HTTP_200_OK)
+        self.assertNotIn('consultation_logs', res_light.data['results'][0])
+
+        res_full = self.client.get(reverse('api:siteowner-list') + f'?project={self.project_a.pk}')
+        self.assertEqual(res_full.status_code, status.HTTP_200_OK)
+        self.assertIn('consultation_logs', res_full.data['results'][0])
+
+        # FindPageMixin 본인 프로젝트 200, 타 프로젝트 404
+        res_page = self.client.get(
+            reverse('api:siteowner-find-page') + f'?highlight_id={self.owner_a.pk}&project={self.project_a.pk}'
+        )
+        self.assertEqual(res_page.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_page.data['page'], 1)
+
+        res_page_404 = self.client.get(
+            reverse('api:siteowner-find-page') + f'?highlight_id={self.owner_b.pk}'
+        )
+        self.assertEqual(res_page_404.status_code, status.HTTP_404_NOT_FOUND)
+
+        # 두 소유자가 있는 부지에서 ?ordering=owners 해도 중복 없이 1건
+        owner_a2 = SiteOwner.objects.create(project=self.project_a, owner='공유소유자', creator=self.admin_user)
+        SiteOwnshipRelationship.objects.create(site=self.site_a, site_owner=owner_a2)
+        res_ord = self.client.get(reverse('api:site-list') + f'?project={self.project_a.pk}&ordering=owners')
+        self.assertEqual(res_ord.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(res_ord.data['results']), 1)
+
+    def test_closed_project_denies_write_and_allows_read(self):
+        """닫힘(status='2') 워크스페이스는 읽기 200 허용, 쓰기 403 차단"""
+        self.issue_project_a.status = '2'
+        self.issue_project_a.save(update_fields=['status'])
+
+        self.client.force_authenticate(user=self.admin_user)
+        res_get = self.client.get(reverse('api:site-detail', args=[self.site_a.pk]))
+        self.assertEqual(res_get.status_code, status.HTTP_200_OK)
+        res_patch = self.client.patch(
+            reverse('api:site-detail', args=[self.site_a.pk]), {'note': 'blocked'}, format='json'
+        )
+        self.assertEqual(res_patch.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_excel_exports_filters_and_returned_and_zero_area(self):
+        """ExportSites(search, rights, 환지), ExportSitesByOwner(다필지/use_consent 대소문자), ExportSitesContracts(area=0)"""
+        self.project_b.is_returned_area = True
+        self.project_b.save(update_fields=['is_returned_area'])
+        site2 = Site.objects.create(
+            project=self.project_a, order=2, district='역삼동', lot_number='100-9',
+            site_purpose='전', official_area='100.0000000', creator=self.admin_user,
+        )
+        SiteOwnshipRelationship.objects.create(site=site2, site_owner=self.owner_a)
+        SiteContract.objects.create(
+            project=self.project_a, owner=self.owner_a, contract_date=date(2026, 4, 1),
+            total_price=100000, contract_area='0.0000000',
+            acc_bank='국민', acc_number='1', acc_owner='소유자A', creator=self.admin_user,
+        )
+
+        self.client.force_login(self.admin_user)
+        self.assertEqual(self.client.get(reverse('excel:sites') + f'?project={self.project_a.pk}&search=역삼&rights=true').status_code, 200)
+        self.assertEqual(self.client.get(reverse('excel:sites') + f'?project={self.project_b.pk}').status_code, 200)
+        self.assertEqual(self.client.get(reverse('excel:sites-by-owner') + f'?project={self.project_a.pk}&use_consent=TRUE').status_code, 200)
+        self.assertEqual(self.client.get(reverse('excel:sites-contracts') + f'?project={self.project_a.pk}').status_code, 200)
+
+    def test_admin_resource_import_lock_block_export_sanitize_and_targeted_cache_invalidation(self):
+        """Admin Resource 잠금/닫힘 Import 차단, Export 수식 방어, 대상 프로젝트 한정 캐시 무효화"""
+        from project.admin import SiteResource, ProjectIncBudgetResource
+        from import_export.results import Result
+
+        # 1. 잠금 프로젝트 Import 차단
+        self.issue_project_b.status = '9'
+        self.issue_project_b.save(update_fields=['status'])
+        res_obj = SiteResource()
+        with self.assertRaises(ValidationError):
+            res_obj.before_save_instance(
+                Site(project=self.project_b, order=9, district='테스트', lot_number='9-9', site_purpose='대', official_area='10'),
+                {},
+            )
+
+        # 2. Export 수식 인젝션 방어
+        self.site_a.note = '=SUM(1,2)'
+        self.site_a.save(update_fields=['note'])
+        note_field = res_obj.fields['note']
+        self.assertTrue(res_obj.export_field(note_field, self.site_a).startswith("'"))
+
+        # 3. ProjectIncBudgetResource.after_import 대상 프로젝트 한정 무효화
+        inc_res = ProjectIncBudgetResource()
+        inc_res._imported_project_ids = {self.project_a.pk}
+        with patch('project.admin.invalidate_payment_pricing_cache') as mock_inv:
+            inc_res.after_import(None, Result(), dry_run=False)
+            mock_inv.assert_called_once_with(self.project_a.pk)
+
+    def test_admin_project_add_permission_supports_inherited_membership(self):
+        """ProjectAdmin.has_add_permission이 상위 워크스페이스 멤버 상속(is_inherit_members=True) 지원"""
+        parent_ip = IssueProject.objects.create(
+            company=self.company, name='상위WS', slug='parent-ws-test', type='2', creator=self.admin_user
+        )
+        child_ip = IssueProject.objects.create(
+            company=self.company, name='하위WS', slug='child-ws-test', type='2',
+            parent=parent_ip, is_inherit_members=True, creator=self.admin_user
+        )
+        child_user = User.objects.create_user(username='inherit_user', email='inh@test.com', password='pw')
+        from django.contrib.auth.models import Permission as AuthPermission
+        child_user.is_staff = True
+        child_user.save()
+        add_perm = AuthPermission.objects.get(content_type__app_label='project', codename='add_project')
+        child_user.user_permissions.add(add_perm)
+        m = Member.objects.create(user=child_user, project=parent_ip)
+        m.roles.add(self.role_creator)
+
+        req = RequestFactory().get('/admin/project/project/add/')
+        req.user = child_user
+        p_admin = ProjectAdmin(Project, AdminSite())
+        self.assertTrue(p_admin.has_add_permission(req))
+        # child_ip는 아직 project 미연결이므로 허용
+        self.assertTrue(child_ip.pk in [ip.pk for ip in IssueProject.objects.filter(type='2', project__isnull=True)])
+
+    @override_settings(SLACK_NOTIFICATIONS_ENABLED=True)
+    @patch('project.signals.send_project_slack_notification_task')
+    def test_delete_signal_skips_disabled_project_and_formats_message_properly(self, mock_task):
+        """Slack 비활성 프로젝트 삭제 시 미큐잉 및 삭제 스냅샷 메시지 오표시/버튼 제거 검증"""
+        from _utils.slack_notifications import SlackMessageBuilder
+
+        self.issue_project_a.slack_notifications_enabled = False
+        self.issue_project_a.save(update_fields=['slack_notifications_enabled'])
+        site_tmp = Site.objects.create(
+            project=self.project_a, order=99, district='임시동', lot_number='999-1',
+            site_purpose='대', official_area='10.0000000', creator=self.admin_user, updator=self.user_a,
+        )
+        with self.captureOnCommitCallbacks(execute=True):
+            site_tmp.delete()
+        mock_task.delay.assert_not_called()
+
+        msg = SlackMessageBuilder.build_site_message(self.site_a, '삭제', self.user_a)
+        att = msg['attachments'][0]
+        self.assertNotIn('등록자:', att['text'])
+        self.assertIn('삭제 처리', att['text'])
+        self.assertNotIn('actions', att)
+        self.assertNotIn('title_link', att)
+
+    @patch('project.tasks.send_slack_notification')
+    def test_slack_task_calls_send_slack_notification(self, mock_send):
+        """send_project_slack_notification_task가 Master DB에서 인스턴스를 조회해 발송 호출"""
+        from project.tasks import send_project_slack_notification_task
+
+        send_project_slack_notification_task('Site', self.site_a.pk, '등록', self.admin_user.pk, self.project_a.pk)
+        mock_send.assert_called_once()

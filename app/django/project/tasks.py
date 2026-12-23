@@ -1,5 +1,6 @@
 import logging
 
+import requests
 from celery import shared_task
 from django.contrib.auth import get_user_model
 
@@ -12,6 +13,11 @@ logger = logging.getLogger(__name__)
 @shared_task(
     name='project.send_slack_notification',
     ignore_result=True,
+    autoretry_for=(requests.RequestException,),
+    retry_backoff=True,
+    retry_jitter=True,
+    max_retries=3,
+    default_retry_delay=30,
 )
 def send_project_slack_notification_task(
     model_name: str,
@@ -24,7 +30,7 @@ def send_project_slack_notification_task(
     """사업부지 도메인 변경/삭제 Slack 알림 비동기 태스크 (Master DB 조회로 Replica Lag 방지)"""
     try:
         if action == '삭제' and delete_message is not None:
-            send_slack_delete_snapshot(project_id, delete_message)
+            send_slack_delete_snapshot(project_id, delete_message, raise_on_error=True)
             return
 
         if not object_id:
@@ -50,7 +56,9 @@ def send_project_slack_notification_task(
         instance = qs.filter(pk=object_id).first()
         if not instance:
             return
-        send_slack_notification(instance, action, user)
+        send_slack_notification(instance, action, user, raise_on_error=True)
+    except requests.RequestException:
+        raise
     except Exception:
         logger.warning(
             '사업부지 Slack 알림 태스크 처리 실패 (model=%s, id=%s, action=%s)',

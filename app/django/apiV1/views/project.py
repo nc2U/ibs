@@ -3,7 +3,7 @@ from datetime import datetime
 
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import DataError, IntegrityError, transaction
-from django.db.models import Sum, F, Case, When, DecimalField, IntegerField, Prefetch, Q, ProtectedError
+from django.db.models import Sum, F, Case, When, DecimalField, BigIntegerField, Prefetch, Q, ProtectedError
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django_filters.rest_framework import FilterSet
@@ -30,7 +30,7 @@ from ..pagination import PageNumberPaginationFifty, PageNumberPaginationOneHundr
     PageNumberPaginationFiveHundred, PageNumberPaginationOneThousand
 from ..serializers.project import ProjectSerializer, ProjectIncBudgetSerializer, ProjectOutBudgetSerializer, \
     StatusOutBudgetSerializer, LedgerExecAmountToBudgetSerializer, TotalSiteAreaSerializer, SiteSerializer, \
-    AllSiteSerializer, TotalOwnerAreaSerializer, SiteOwnerSerializer, AllOwnerSerializer, \
+    AllSiteSerializer, TotalOwnerAreaSerializer, SiteOwnerSerializer, SiteOwnerListSerializer, AllOwnerSerializer, \
     SiteOwnshipRelationshipSerializer, TotalContractedAreaSerializer, SiteContractSerializer, \
     SiteOwnerConsultationLogsSerializer
 
@@ -57,23 +57,21 @@ def _check_project_write_access(issue_project):
 class _ProjectModelErrorMixin:
     """모델/DB 예외(ValidationError, DataError, IntegrityError, ProtectedError)를 400 응답으로 변환"""
 
-    def perform_create(self, serializer):
+    @staticmethod
+    def _save_with_error_handling(serializer, **kwargs):
         try:
             with transaction.atomic():
-                return super().perform_create(serializer)
+                return serializer.save(**kwargs)
         except DjangoValidationError as exc:
             raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
         except (DataError, IntegrityError):
             raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
 
+    def perform_create(self, serializer):
+        return self._save_with_error_handling(serializer)
+
     def perform_update(self, serializer):
-        try:
-            with transaction.atomic():
-                return super().perform_update(serializer)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer)
 
     def perform_destroy(self, instance):
         try:
@@ -145,6 +143,7 @@ class ProjectViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
     pagination_class = PageNumberPaginationFiveHundred
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     filterset_class = ProjectFilterSet
+    ordering_fields = ('id', 'order', 'start_year', 'name', 'kind')
 
     @property
     def required_permission(self):
@@ -183,6 +182,7 @@ class ProjectIncBudgetViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
     pagination_class = PageNumberPaginationFifty
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     filterset_fields = ('project', 'unit_type__sort')
+    ordering_fields = ('id', 'project', 'account', 'order_group', 'unit_type', 'quantity', 'budget', 'revised_budget')
 
     @property
     def required_permission(self):
@@ -217,6 +217,7 @@ class ProjectOutBudgetViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
     pagination_class = PageNumberPaginationFifty
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     filterset_fields = ('project',)
+    ordering_fields = ('id', 'project', 'order', 'account', 'budget', 'revised_budget')
 
     @property
     def required_permission(self):
@@ -246,19 +247,20 @@ class ProjectOutBudgetViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
 class StatusOutBudgetViewSet(ProjectOutBudgetViewSet):
     serializer_class = StatusOutBudgetSerializer
     pagination_class = PageNumberPaginationFiveHundred
+    http_method_names = ['get', 'put', 'patch', 'head', 'options']
 
     def get_queryset(self):
-        queryset = super().get_queryset().prefetch_related('account_d2__pro_d3s')
+        queryset = super().get_queryset().select_related(
+            'account', 'account__parent', 'account_d2', 'account_d3'
+        ).prefetch_related(
+            'account__parent__children',
+            'account_d2__pro_d3s',
+        )
         use_ledger = self.request.query_params.get('use_ledger', 'false').lower() == 'true'
 
         if use_ledger:
             # ledger 기반: account가 있고, depth=2, is_category_only=False인 예산만
-            queryset = queryset.select_related(
-                'account', 'account__parent', 'account_d2', 'account_d3'
-            ).prefetch_related(
-                'account__parent__children',
-                'account_d2__pro_d3s',
-            ).filter(
+            queryset = queryset.filter(
                 account__isnull=False,
                 account__depth=2,
                 account__category='expense',
@@ -293,7 +295,7 @@ class ExecAmountToBudgetViewSet(_ProjectModelErrorMixin, mixins.ListModelMixin, 
             When(account__depth=2, then=F('account_id')),
             When(account__depth=3, account__parent__depth=2, then=F('account__parent_id')),
             When(account__depth=4, account__parent__parent__depth=2, then=F('account__parent__parent_id')),
-            output_field=IntegerField(),
+            output_field=BigIntegerField(),
         )
         queryset = ProjectAccountingEntry.objects.filter(
             Q(account__depth=2)
@@ -393,6 +395,9 @@ class SiteViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
     pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('project',)
     search_fields = ('district', 'lot_number', 'site_purpose', 'owners__owner')
+    ordering_fields = ('id', 'project', 'order', 'district', 'lot_number', 'site_purpose',
+                       'official_area', 'returned_area', 'incorporated_area', 'notice_price',
+                       'dup_issue_date', 'created', 'updated')
 
     def get_queryset(self):
         user = self.request.user
@@ -411,23 +416,11 @@ class SiteViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
     def perform_create(self, serializer):
         project = serializer.validated_data.get('project')
         _check_project_write_access(getattr(project, 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(creator=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer, creator=self.request.user)
 
     def perform_update(self, serializer):
         _check_project_write_access(getattr(serializer.instance.project, 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(updator=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer, updator=self.request.user)
 
     def perform_destroy(self, instance):
         _check_project_write_access(getattr(instance.project, 'issue_project', None))
@@ -435,12 +428,13 @@ class SiteViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
 
 
 class AllSiteViewSet(_ProjectModelErrorMixin, mixins.ListModelMixin, viewsets.GenericViewSet):
-    queryset = Site.objects.exclude(project__issue_project__status='9').select_related('project').order_by('order', 'id')
+    queryset = Site.objects.exclude(project__issue_project__status='9').select_related('project').order_by('order', 'lot_number', 'id')
     serializer_class = AllSiteSerializer
     pagination_class = PageNumberPaginationOneThousand
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     required_permission = 'site.read'
     filterset_fields = ('project',)
+    ordering_fields = ('id', 'order', 'lot_number')
 
     def get_queryset(self):
         user = self.request.user
@@ -492,9 +486,10 @@ class FindPageMixin:
         # 기본 정렬이 -id 순(최신순)이므로 해당 항목보다 id가 큰 고유 항목 개수 계산
         items_before = queryset.filter(id__gt=highlight_id).values('id').distinct().count()
 
-        # 페이지 크기 파라미터 읽기 (기본값: 10, 최대 1000 제한)
+        # 페이지 크기 파라미터 읽기 (기본값: 10, ViewSet max_page_size 제한)
+        max_limit = getattr(self.pagination_class, 'max_page_size', 500) or 500
         parsed_limit = _parse_bounded_int(request.query_params.get('limit'))
-        page_size = min(parsed_limit, 1000) if parsed_limit else 10
+        page_size = min(parsed_limit, max_limit) if parsed_limit else 10
 
         return Response({'page': (items_before // page_size) + 1})
 
@@ -505,9 +500,6 @@ class SiteOwnerViewSet(_ProjectModelErrorMixin, FindPageMixin, viewsets.ModelVie
         'creator__profile', 'updator__profile', 'project__issue_project'
     ).prefetch_related(
         'relations__site',
-        'consultation_logs__consultant__profile',
-        'consultation_logs__creator__profile',
-        'consultation_logs__updator__profile',
     ).all()
     serializer_class = SiteOwnerSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
@@ -517,12 +509,30 @@ class SiteOwnerViewSet(_ProjectModelErrorMixin, FindPageMixin, viewsets.ModelVie
     def required_permission(self):
         return _SITE_ACTION_PERMISSION_MAP.get(self.action, 'site.read')
 
+    def _should_include_logs(self):
+        if self.action != 'list':
+            return True
+        raw = self.request.query_params.get('include_logs', 'true')
+        return str(raw).strip().lower() not in ('false', '0', 'no')
+
+    def get_serializer_class(self):
+        if not self._should_include_logs():
+            return SiteOwnerListSerializer
+        return SiteOwnerSerializer
+
     filterset_fields = ('project', 'own_sort', 'use_consent')
     search_fields = ('owner', 'phone1', 'phone2', 'sites__lot_number', 'note')
+    ordering_fields = ('id', 'project', 'owner', 'own_sort', 'use_consent', 'date_of_birth', 'created', 'updated')
 
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset()
+        if self._should_include_logs():
+            queryset = queryset.prefetch_related(
+                'consultation_logs__consultant__profile',
+                'consultation_logs__creator__profile',
+                'consultation_logs__updator__profile',
+            )
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
             queryset = queryset.filter(project_id__in=get_accessible_project_ids(user, 'site.read'))
         if self.request.query_params.get('search'):
@@ -532,23 +542,11 @@ class SiteOwnerViewSet(_ProjectModelErrorMixin, FindPageMixin, viewsets.ModelVie
     def perform_create(self, serializer):
         project = serializer.validated_data.get('project')
         _check_project_write_access(getattr(project, 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(creator=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer, creator=self.request.user)
 
     def perform_update(self, serializer):
         _check_project_write_access(getattr(serializer.instance.project, 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(updator=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer, updator=self.request.user)
 
     def perform_destroy(self, instance):
         _check_project_write_access(getattr(instance.project, 'issue_project', None))
@@ -563,6 +561,7 @@ class AllOwnerViewSet(_ProjectModelErrorMixin, mixins.ListModelMixin, viewsets.G
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     required_permission = 'site.read'
     filterset_fields = ('project',)
+    ordering_fields = ('id', 'owner')
 
     def get_queryset(self):
         user = self.request.user
@@ -580,6 +579,7 @@ class SiteRelationViewSet(_ProjectModelErrorMixin, viewsets.ModelViewSet):
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('site', 'site_owner', 'site__project')
+    ordering_fields = ('id', 'site', 'site_owner', 'ownership_ratio', 'owned_area', 'acquisition_date')
 
     @property
     def required_permission(self):
@@ -642,6 +642,8 @@ class SiteContractViewSet(_ProjectModelErrorMixin, FindPageMixin, viewsets.Model
 
     filterset_fields = ('project', 'owner__own_sort')
     search_fields = ('owner__owner', 'owner__phone1', 'acc_bank', 'acc_owner', 'note')
+    ordering_fields = ('id', 'project', 'owner', 'contract_date', 'total_price', 'contract_area',
+                       'ownership_completion', 'remain_pay_is_paid', 'created', 'updated')
 
     def get_queryset(self):
         user = self.request.user
@@ -655,23 +657,11 @@ class SiteContractViewSet(_ProjectModelErrorMixin, FindPageMixin, viewsets.Model
     def perform_create(self, serializer):
         project = serializer.validated_data.get('project')
         _check_project_write_access(getattr(project, 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(creator=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer, creator=self.request.user)
 
     def perform_update(self, serializer):
         _check_project_write_access(getattr(serializer.instance.project, 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(updator=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer, updator=self.request.user)
 
     def perform_destroy(self, instance):
         _check_project_write_access(getattr(instance.project, 'issue_project', None))
@@ -688,7 +678,9 @@ class SiteOwnerConsultationLogsViewSet(_ProjectModelErrorMixin, viewsets.ModelVi
     serializer_class = SiteOwnerConsultationLogsSerializer
     permission_classes = (permissions.IsAuthenticated, IsProjectStaffOrReadOnly, IbsModulePermission)
     pagination_class = PageNumberPaginationOneHundred
-    filterset_fields = ('site_owner', 'channel')
+    filterset_fields = ('site_owner', 'site_owner__project', 'channel', 'follow_up_required')
+    search_fields = ('title', 'content', 'follow_up_note', 'site_owner__owner')
+    ordering_fields = ('id', 'consultation_date', 'completion_date', 'channel', 'follow_up_required', 'created', 'updated')
     ordering = ['-consultation_date', '-created']
 
     @property
@@ -705,23 +697,14 @@ class SiteOwnerConsultationLogsViewSet(_ProjectModelErrorMixin, viewsets.ModelVi
     def perform_create(self, serializer):
         site_owner = serializer.validated_data.get('site_owner')
         _check_project_write_access(getattr(getattr(site_owner, 'project', None), 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(creator=self.request.user, consultant=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        save_kwargs = {'creator': self.request.user}
+        if 'consultant' not in serializer.validated_data:
+            save_kwargs['consultant'] = self.request.user
+        return self._save_with_error_handling(serializer, **save_kwargs)
 
     def perform_update(self, serializer):
         _check_project_write_access(getattr(serializer.instance.site_owner.project, 'issue_project', None))
-        try:
-            with transaction.atomic():
-                serializer.save(updator=self.request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
-        except (DataError, IntegrityError):
-            raise ValidationError({'detail': '요청 데이터가 유효하지 않거나 중복되었습니다.'})
+        return self._save_with_error_handling(serializer, updator=self.request.user)
 
     def perform_destroy(self, instance):
         _check_project_write_access(getattr(instance.site_owner.project, 'issue_project', None))

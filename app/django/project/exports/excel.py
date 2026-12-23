@@ -72,7 +72,11 @@ def _authorize_site_excel(request):
     if project is None:
         return None, HttpResponseBadRequest('유효하지 않은 프로젝트 ID입니다.')
 
-    if is_project_locked(project.issue_project):
+    try:
+        issue_project = project.issue_project
+    except Project.issue_project.RelatedObjectDoesNotExist:
+        issue_project = None
+    if is_project_locked(issue_project):
         return None, HttpResponse(
             '잠금 보관된 프로젝트의 데이터는 열람할 수 없습니다.',
             status=403,
@@ -121,7 +125,7 @@ class ExportSites(_SiteExcelBase):
         # -------------------- get_queryset start -------------------- #
         search = (request.GET.get('search') or '').strip()
         rights = _parse_bool_flag(request.GET.get('rights'))
-        obj_list = Site.objects.filter(project=project).order_by('order', 'id')
+        obj_list = Site.objects.filter(project=project).order_by('order', 'lot_number', 'id')
         if search:
             obj_list = obj_list.filter(
                 Q(district__icontains=search) |
@@ -310,9 +314,10 @@ class ExportSitesByOwner(_SiteExcelBase):
                 obj_list = obj_list.none()
             else:
                 obj_list = obj_list.filter(own_sort=own_sort)
-        if use_consent in ('true', 'True', '1'):
+        normalized_consent = (use_consent or '').strip().lower()
+        if normalized_consent in ('true', '1', 'yes', 'on'):
             obj_list = obj_list.filter(use_consent=True)
-        elif use_consent in ('false', 'False', '0'):
+        elif normalized_consent in ('false', '0', 'no', 'off'):
             obj_list = obj_list.filter(use_consent=False)
         if search:
             obj_list = obj_list.filter(
@@ -413,13 +418,16 @@ class ExportSitesByOwner(_SiteExcelBase):
                 worksheet.write(curr_row, 6, owned_area, area_fmt)
                 worksheet.write(curr_row, 7, _to_pyeong(owned_area), area_fmt)
                 worksheet.write(curr_row, 8, relation.acquisition_date, date_fmt)
-                worksheet.write(curr_row, 9, consent_text, center_text_fmt)
+                if span == 1:
+                    worksheet.write(curr_row, 9, consent_text, center_text_fmt)
 
             for col_num, (val, fmt) in enumerate(owner_cells):
                 if span > 1:
                     worksheet.merge_range(start_row, col_num, end_row, col_num, val, fmt)
                 else:
                     worksheet.write(start_row, col_num, val, fmt)
+            if span > 1:
+                worksheet.merge_range(start_row, 9, end_row, 9, consent_text, center_text_fmt)
 
             row_num = end_row
 

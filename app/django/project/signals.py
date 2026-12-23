@@ -2,7 +2,7 @@ import logging
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models.signals import post_delete, post_save
+from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
 from _utils.slack_notifications import SlackMessageBuilder
@@ -51,7 +51,7 @@ def _schedule_save_notification(model_name: str, instance, created: bool, user, 
     conn = transaction.get_connection()
     if conn.in_atomic_block and any(
         getattr(item, '_slack_dedup_key', None) == dedup_key
-        for entry in conn.run_on_commit
+        for entry in getattr(conn, 'run_on_commit', ())
         for item in entry
         if callable(item)
     ):
@@ -75,6 +75,14 @@ def _schedule_save_notification(model_name: str, instance, created: bool, user, 
 
 def _schedule_delete_notification(model_name: str, instance, project_id: int | None):
     if not getattr(settings, 'SLACK_NOTIFICATIONS_ENABLED', True):
+        return
+    if not project_id:
+        return
+    slack_enabled = IssueProject.objects.using('default').filter(
+        project__id=project_id,
+        slack_notifications_enabled=True,
+    ).exists()
+    if not slack_enabled:
         return
     obj_id = instance.pk
     user = getattr(instance, 'updator', None) or getattr(instance, 'creator', None)
@@ -104,14 +112,42 @@ def _schedule_delete_notification(model_name: str, instance, project_id: int | N
     )
 
 
-@receiver(post_save, sender=Project, dispatch_uid='project_sync_issue_project_name')
-def sync_issue_project_name(sender, instance, raw=False, **kwargs):
-    """Project.name 변경 시 연결된 IssueProject.name 동기화 (ORM/Admin 포함)"""
-    if raw or not instance.issue_project_id:
+@receiver(pre_save, sender=Project, dispatch_uid='project_track_name_change')
+def track_project_name_change(sender, instance, raw=False, **kwargs):
+    """Project.name 변경 감지용 이전 이름 추적"""
+    if raw or not instance.pk:
+        instance._prev_name = None
         return
-    IssueProject.objects.using('default').filter(
+    instance._prev_name = (
+        Project.objects.using('default')
+        .filter(pk=instance.pk)
+        .values_list('name', flat=True)
+        .first()
+    )
+
+
+@receiver(post_save, sender=Project, dispatch_uid='project_sync_issue_project_name')
+def sync_issue_project_name(sender, instance, created=False, raw=False, **kwargs):
+    """기존 Project.name이 실제 변경된 경우에만 연결된 IssueProject.name 동기화"""
+    if raw or created or not instance.issue_project_id:
+        return
+    prev_name = getattr(instance, '_prev_name', None)
+    if prev_name is not None and prev_name == instance.name:
+        return
+    ip = IssueProject.objects.using('default').filter(
         pk=instance.issue_project_id
-    ).exclude(name=instance.name).update(name=instance.name)
+    ).exclude(name=instance.name).first()
+    if ip is not None:
+        ip.name = instance.name
+        ip.save(update_fields=['name'])
+
+
+@receiver(post_save, sender=SiteContract, dispatch_uid='site_contract_sync_owner_consent')
+def sync_site_owner_use_consent(sender, instance, raw=False, **kwargs):
+    """매입계약 등록/소유자 변경 시 토지소유자의 사용동의 여부(use_consent=True) 동기화"""
+    if raw or not instance.owner_id:
+        return
+    SiteOwner.objects.using('default').filter(pk=instance.owner_id, use_consent=False).update(use_consent=True)
 
 
 @receiver(post_save, sender=Site, dispatch_uid="site_slack_notification")
