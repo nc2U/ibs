@@ -1,11 +1,27 @@
+import os
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.db import models
 from django.contrib.postgres.indexes import GinIndex
 
 from _utils.file_cleanup import file_cleanup_signals
+from _utils.file_service import BLOCKED_UPLOAD_EXTENSIONS, MAX_UPLOAD_FILE_SIZE
 from _utils.file_upload import get_work_file_path, populate_file_meta
 from work.models.project import IssueProject
+
+
+def validate_work_upload_file(file_obj):
+    """업무/회의/공지 첨부파일 크기 및 위험 확장자 검증"""
+    if not file_obj:
+        return
+    file_size = getattr(file_obj, 'size', 0) or 0
+    if file_size > MAX_UPLOAD_FILE_SIZE:
+        raise ValidationError('업로드 파일 크기는 50MB를 초과할 수 없습니다.')
+    ext = os.path.splitext(getattr(file_obj, 'name', '') or '')[1].lower()
+    if ext in BLOCKED_UPLOAD_EXTENSIONS:
+        raise ValidationError(f'보안상 허용되지 않는 파일 확장자({ext})입니다.')
 
 
 class IssueManager(models.Manager):
@@ -128,8 +144,11 @@ class Issue(models.Model):
 
 class IssueFile(models.Model):
     issue = models.ForeignKey(Issue, on_delete=models.CASCADE, default=None, verbose_name='업무', related_name='files')
-    file = models.FileField(upload_to=get_work_file_path, verbose_name='파일')
-    file_name = models.CharField('파일명', max_length=100, blank=True, db_index=True)
+    file = models.FileField(
+        upload_to=get_work_file_path, max_length=255,
+        validators=[validate_work_upload_file], verbose_name='파일',
+    )
+    file_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
     file_type = models.CharField('타입', max_length=100, blank=True)
     file_size = models.PositiveBigIntegerField('사이즈', blank=True, null=True)
     description = models.CharField('부가설명', max_length=255, blank=True, default='')
@@ -138,10 +157,20 @@ class IssueFile(models.Model):
                                 verbose_name='작성자')
 
     def __str__(self):
-        return settings.MEDIA_URL
+        return self.file_name or (self.file.name if self.file else '')
 
     def save(self, *args, **kwargs):
-        populate_file_meta(self)
+        update_fields = kwargs.get('update_fields')
+        should_populate = False
+        if self.file and (update_fields is None or 'file' in update_fields):
+            if self._state.adding or not self.file_name or isinstance(getattr(self.file, '_file', None), UploadedFile):
+                should_populate = True
+            else:
+                prev_name = IssueFile.objects.filter(pk=self.pk).values_list('file', flat=True).first()
+                if prev_name != self.file.name:
+                    should_populate = True
+        if should_populate:
+            populate_file_meta(self)
         super().save(*args, **kwargs)
 
 

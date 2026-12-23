@@ -1,8 +1,12 @@
+from urllib.parse import urlparse
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
 from tree_queries.query import TreeQuerySet
+
+_ALLOWED_SLACK_WEBHOOK_HOSTS = frozenset({'hooks.slack.com', 'hooks.slack-gov.com'})
 
 
 class IssueProjectManager(models.Manager.from_queryset(TreeQuerySet)):
@@ -64,17 +68,30 @@ class IssueProject(models.Model):
 
     def clean(self):
         super().clean()
+        errors = {}
         if self.parent:
             if self.pk and self.parent_id == self.pk:
-                raise ValidationError({'parent': '상위 워크스페이스로 자기 자신을 지정할 수 없습니다.'})
-            curr = self.parent
-            visited = {self.pk} if self.pk else set()
-            while curr:
-                if curr.pk in visited:
-                    raise ValidationError({'parent': '상위 워크스페이스 계층 구조에 순환 참조가 존재합니다.'})
-                if curr.pk:
-                    visited.add(curr.pk)
-                curr = curr.parent
+                errors['parent'] = '상위 워크스페이스로 자기 자신을 지정할 수 없습니다.'
+            else:
+                curr = self.parent
+                visited = {self.pk} if self.pk else set()
+                while curr:
+                    if curr.pk in visited:
+                        errors['parent'] = '상위 워크스페이스 계층 구조에 순환 참조가 존재합니다.'
+                        break
+                    if curr.pk:
+                        visited.add(curr.pk)
+                    curr = curr.parent
+        webhook = (self.slack_webhook_url or '').strip()
+        if webhook:
+            parsed = urlparse(webhook)
+            if parsed.scheme != 'https' or (parsed.hostname or '').lower() not in _ALLOWED_SLACK_WEBHOOK_HOSTS:
+                errors['slack_webhook_url'] = '유효한 Slack Incoming Webhook URL(https://hooks.slack.com/...)만 입력할 수 있습니다.'
+        if self.default_version_id and self.pk:
+            if not Version.objects.accessible_from(self).filter(pk=self.default_version_id).exists():
+                errors['default_version'] = '지정된 기본 단계는 현재 워크스페이스에서 사용할 수 없는 단계입니다.'
+        if errors:
+            raise ValidationError(errors)
 
     def save(self, *args, **kwargs):
         self.clean()
@@ -195,7 +212,8 @@ class IssueProject(models.Model):
         if self.status == '2':
             permission_codes = {
                 code for code in permission_codes
-                if code.endswith('.read') or '.view' in code or '.download' in code or code.startswith('project.')
+                if code.endswith('.read') or '.view' in code or '.download' in code
+                or code in ('project.close', 'project.delete')
             }
         elif self.status == '9':
             permission_codes = set()

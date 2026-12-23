@@ -1,11 +1,13 @@
 import re
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 
 from _utils.file_cleanup import file_cleanup_signals
 from _utils.file_upload import get_meeting_file_path, populate_file_meta
+from work.models.issue import validate_work_upload_file
 from work.models.project import IssueProject
 
 
@@ -126,8 +128,11 @@ class Meeting(models.Model):
 class MeetingFile(models.Model):
     meeting = models.ForeignKey(Meeting, on_delete=models.CASCADE, default=None, verbose_name='회의록',
                                 related_name='files')
-    file = models.FileField(upload_to=get_meeting_file_path, verbose_name='파일')
-    file_name = models.CharField('파일명', max_length=100, blank=True, db_index=True)
+    file = models.FileField(
+        upload_to=get_meeting_file_path, max_length=255,
+        validators=[validate_work_upload_file], verbose_name='파일',
+    )
+    file_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
     file_type = models.CharField('타입', max_length=100, blank=True)
     file_size = models.PositiveBigIntegerField('사이즈', blank=True, null=True)
     description = models.CharField('부가설명', max_length=255, blank=True, default='')
@@ -136,10 +141,20 @@ class MeetingFile(models.Model):
                                 verbose_name='작성자')
 
     def __str__(self):
-        return self.file_name
+        return self.file_name or (self.file.name if self.file else '')
 
     def save(self, *args, **kwargs):
-        populate_file_meta(self)
+        update_fields = kwargs.get('update_fields')
+        should_populate = False
+        if self.file and (update_fields is None or 'file' in update_fields):
+            if self._state.adding or not self.file_name or isinstance(getattr(self.file, '_file', None), UploadedFile):
+                should_populate = True
+            else:
+                prev_name = MeetingFile.objects.filter(pk=self.pk).values_list('file', flat=True).first()
+                if prev_name != self.file.name:
+                    should_populate = True
+        if should_populate:
+            populate_file_meta(self)
         super().save(*args, **kwargs)
 
 

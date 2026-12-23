@@ -5,11 +5,12 @@ from django_filters.rest_framework import FilterSet, DateFilter, CharFilter
 from rest_framework import viewsets
 
 from apiV1.pagination import PageNumberPaginationThreeHundred, PageNumberPaginationFifty
-from apiV1.permissions.auth_perms import permissions, IsWorkManagerReadOnly
+from apiV1.permissions.auth_perms import IsWorkManagerReadOnly
 from apiV1.serializers.work import IssueLogEntrySerializer
 from apiV1.serializers.work.logging import ActivityLogEntrySerializer
+from apiV1.views.work._common import get_accessible_issue_project_ids
 from work.models.logging import ActivityLogEntry, IssueLogEntry
-from work.models.project import IssueProject, Role, Member
+from work.models.project import IssueProject
 
 
 def get_sub_project_ids(parent):
@@ -48,7 +49,7 @@ class ActivityLogFilter(FilterSet):
     def filter_by_project_with_sub(queryset, name, value):
         try:
             project = IssueProject.objects.get(slug=value)
-            project_ids = [project.pk] + get_sub_project_ids(project)
+            project_ids = get_sub_project_ids(project)
             return queryset.filter(project__id__in=project_ids)
         except IssueProject.DoesNotExist:
             return queryset.none()
@@ -66,29 +67,25 @@ class ActivityLogFilter(FilterSet):
         return queryset
 
 
-class ActivityLogEntryViewSet(viewsets.ModelViewSet):
-    queryset = ActivityLogEntry.objects.all()
+class ActivityLogEntryViewSet(viewsets.ReadOnlyModelViewSet):
+    """활동 기록 감사 로그 (읽기 전용 - 변조/삭제 방지)"""
+    queryset = ActivityLogEntry.objects.exclude(project__status='9')
     serializer_class = ActivityLogEntrySerializer
     permission_classes = (IsWorkManagerReadOnly,)
     pagination_class = PageNumberPaginationThreeHundred
     filterset_class = ActivityLogFilter
+    ordering_fields = ('id', 'act_date', 'timestamp', 'sort')
 
     def get_queryset(self):
-        """ActivityLogEntry 필터링: 사용자 권한 및 issue_visible 격리 적용"""
         user = self.request.user
-        queryset = self.queryset.exclude(project__status='9')
+        queryset = super().get_queryset()
 
-        # 1. 슈퍼유저/work_manager는 전체 활동 조회
         if user.is_superuser or getattr(user, 'work_manager', False):
             return queryset.select_related('project', 'creator')
 
-        # 2. 일반 유저는 본인이 소속되었거나 공개 프로젝트의 활동만 조회 가능
-        member_all_project_ids = list(
-            Member.objects.filter(user=user).values_list('project_id', flat=True)
-        )
-        base_filter = Q(project__is_public=True) | Q(project_id__in=member_all_project_ids)
+        accessible_proj_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
+        base_filter = Q(project_id__in=accessible_proj_ids)
 
-        # 3. 업무(sort='1'), 의견(sort='2'), 문서(sort='5'), 게시판(sort='6') 로그에 대한 비공개/가시성 접근 제한
         from apiV1.permissions._utils import build_accessible_document_queryset, build_accessible_post_queryset
         from apiV1.views.work.issue import build_issue_queryset, build_issue_comment_queryset
         from work.models.issue import IssueComment
@@ -112,17 +109,20 @@ class ActivityLogEntryViewSet(viewsets.ModelViewSet):
         return final_qs.select_related('project', 'creator')
 
 
-class IssueLogEntryViewSet(viewsets.ModelViewSet):
+class IssueLogEntryViewSet(viewsets.ReadOnlyModelViewSet):
+    """업무 변경 이력 감사 로그 (읽기 전용 - 변조/삭제 방지)"""
     queryset = IssueLogEntry.objects.order_by('id')
     serializer_class = IssueLogEntrySerializer
     permission_classes = (IsWorkManagerReadOnly,)
     pagination_class = PageNumberPaginationFifty
     filterset_fields = ('issue', 'creator')
+    ordering_fields = ('id', 'log_id', 'action', 'timestamp')
 
     def get_queryset(self):
-        """IssueLogEntry 필터링: 해당 사용자가 접근 권한이 있는 업무 및 비공개 댓글의 로그만 조회 가능"""
         user = self.request.user
-        queryset = self.queryset.exclude(issue__project__status='9').select_related('issue__project', 'comment', 'creator')
+        queryset = super().get_queryset().exclude(issue__project__status='9').select_related(
+            'issue__project', 'comment', 'creator'
+        )
 
         if user.is_superuser or getattr(user, 'work_manager', False):
             return queryset

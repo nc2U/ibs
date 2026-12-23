@@ -4,15 +4,22 @@ from django.http import Http404
 from django_filters.rest_framework import FilterSet, BooleanFilter, CharFilter, DateFilter
 from rest_framework import viewsets, serializers, permissions, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 
 from apiV1.pagination import PageNumberPaginationTwenty, PageNumberPaginationOneHundred
+from apiV1.permissions._utils import _parse_bounded_int
 from apiV1.permissions.auth_perms import IsWorkManagerReadOnly
 from apiV1.permissions.work_perms import ProjectPermission
 from apiV1.serializers.work import IssueProjectSerializer, IssueProjectListSerializer, \
     ModuleSerializer, RoleSerializer, PermissionSerializer, MemberSerializer, \
     ProjectMemberUserSerializer, VersionSerializer, VersionListSerializer
 from apiV1.serializers.work import ProjectSubscriptionSerializer, ProjectBookmarkSerializer
+from apiV1.views.work._common import (
+    _WorkModelErrorMixin,
+    get_accessible_issue_project_ids,
+    get_effective_member_project_ids,
+)
 from work.models import IssueProject, Module, Role, Permission, Member, ProjectSubscription, \
     ProjectBookmark, Version
 
@@ -76,18 +83,19 @@ class IssueProjectFilter(FilterSet):
                   'name', 'members__user', 'description', 'bookmark', 'my_project')
 
 
-class IssueProjectViewSet(viewsets.ModelViewSet):
+class IssueProjectViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = IssueProject.objects.all()
     serializer_class = IssueProjectSerializer
     lookup_field = 'slug'
     permission_classes = (permissions.IsAuthenticated, ProjectPermission)
     pagination_class = PageNumberPaginationTwenty
     filterset_class = IssueProjectFilter
+    ordering_fields = ('id', 'name', 'slug', 'type', 'status', 'order', 'created', 'updated')
 
     def filter_queryset(self, queryset):
         qs = super().filter_queryset(queryset)
         # detail 액션(retrieve, toggle_* 등) 및 my_projects에서는 숨김 워크스페이스 권한 조회를 위해 is_hidden 기본 필터링 생략
-        if not getattr(self, 'detail', False):
+        if not getattr(self, 'detail', False) and self.action != 'my_projects':
             params = self.request.query_params
             if 'is_hidden' not in params and str(params.get('include_hidden', '')).lower() != 'true':
                 qs = qs.filter(is_hidden=False)
@@ -121,8 +129,9 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
         # 1. 슈퍼유저나 work_manager는 전체 워크스페이스 조회 가능
         if user.is_superuser or getattr(user, 'work_manager', False):
             base_qs = queryset
-        else:  # 2. 비공개 워크스페이스는 멤버인 경우만, 공개 워크스페이스는 모두 조회 가능
-            base_qs = queryset.filter(Q(is_public=True) | Q(members__user=user)).distinct()
+        else:  # 2. 비공개 워크스페이스는 (상속 포함) 멤버인 경우만, 잠금보관('9') 전면 제외
+            accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
+            base_qs = queryset.filter(pk__in=accessible_ids).exclude(status='9').distinct()
 
         # 3. Prefetch 최적화 추가 (N+1 문제 해결)
         bookmark_prefetch = Prefetch(
@@ -156,10 +165,11 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
         filter_kwargs = {self.lookup_field: lookup_value}
         try:
             obj = queryset.get(**filter_kwargs)
-        except (IssueProject.DoesNotExist, Exception):
-            if str(lookup_value).isdigit():
+        except IssueProject.DoesNotExist:
+            parsed_pk = _parse_bounded_int(lookup_value) if str(lookup_value).isdigit() else None
+            if parsed_pk is not None:
                 try:
-                    obj = queryset.get(pk=int(lookup_value))
+                    obj = queryset.get(pk=parsed_pk)
                 except IssueProject.DoesNotExist:
                     raise Http404
             else:
@@ -172,11 +182,20 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
     def my_projects(self, request):
         user = request.user
         queryset = IssueProject.objects.filter(status='1')
+        include_hidden = request.query_params.get('include_hidden') == 'true'
+        is_hidden_param = request.query_params.get('is_hidden')
+        if not include_hidden and is_hidden_param != 'true':
+            queryset = queryset.filter(is_hidden=False)
         if not (user.is_superuser or getattr(user, 'work_manager', False)):
-            queryset = queryset.filter(members__user=user).distinct()
+            member_ids = get_effective_member_project_ids(user, exclude_locked=True)
+            queryset = queryset.filter(pk__in=member_ids).distinct()
+        bookmark_prefetch = Prefetch(
+            'bookmarked_by',
+            queryset=ProjectBookmark.objects.filter(user=user) if user.is_authenticated else ProjectBookmark.objects.none()
+        )
         queryset = queryset.prefetch_related(
             'members__user', 'members__roles', 'trackers',
-            'versions', 'categories__assigned_to', 'allowed_roles'
+            'versions', 'categories__assigned_to', 'allowed_roles', bookmark_prefetch,
         ).select_related('company', 'module', 'creator')
         queryset = self.filter_queryset(queryset)
         serializer = self.get_serializer(queryset, many=True)
@@ -185,6 +204,13 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'])
     def members(self, request, slug=None):
         project = self.get_object()
+        user = request.user
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            role_attrs = project.get_user_role_attributes(user)
+            if role_attrs.get('user_visible') == 'NOP':
+                members_data = [m for m in project.all_members() if m['user']['pk'] == user.pk]
+                serializer = ProjectMemberUserSerializer(members_data, many=True)
+                return Response(serializer.data)
         members_data = project.all_members()
         serializer = ProjectMemberUserSerializer(members_data, many=True)
         return Response(serializer.data)
@@ -193,31 +219,36 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
 
-        # 1. 하위 워크스페이스 parent = None 처리
-        instance.issueproject_set.update(parent=None)
-
-        # 2. PROTECT 6개 핵심 데이터 존재 여부 검사
+        # 1. PROTECT 핵심 데이터 존재 여부 선검사 (하위 워크스페이스 해제 전에 판별)
         from docs.models import Document, LawsuitCase
         from forum.models import Post
         has_project = hasattr(instance, 'project')
         has_meetings = instance.meetings.exists() if hasattr(instance, 'meetings') else False
-        has_issues = instance.issues.exists() if hasattr(instance, 'issues') else False
+        has_issues = instance.issue_set.exists() if hasattr(instance, 'issue_set') else False
         has_docs = Document.all_objects.filter(issue_project=instance).exists()
         has_lawsuits = LawsuitCase.objects.filter(issue_project=instance).exists()
         has_posts = Post.all_objects.filter(forum__project=instance).exists()
 
         has_protected_data = has_project or has_meetings or has_issues or has_docs or has_lawsuits or has_posts
 
-        # 3-A. PROTECT 데이터가 존재하는 경우: '잠금보관(status=9)' 처리
+        # 2-A. PROTECT 데이터가 존재하는 경우: '잠금보관(status=9)' 처리 (하위 워크스페이스 관계 보존)
         if has_protected_data:
-            instance.status = '9'  # 잠금보관
+            instance.status = '9'
             instance.save()
             return Response({
                 'action': 'archived',
                 'message': "워크스페이스 내에 업무/회의/문서/게시판 이력 등이 보존되어 있어 삭제되지 않고 '잠금보관' 처리되었습니다."
             }, status=status.HTTP_200_OK)
 
-        # 3-B. PROTECT 데이터가 없는 경우: DB 완전 삭제 (Hard Delete)
+        # 2-B. PROTECT 데이터가 없는 경우에만 하위 워크스페이스 parent 해제 및 캐시 무효화 후 Hard Delete
+        from work.signals import _invalidate_project_tree_cache
+        children = list(instance.issueproject_set.all())
+        if children:
+            instance.issueproject_set.update(parent=None)
+            for child in children:
+                _invalidate_project_tree_cache(child)
+        _invalidate_project_tree_cache(instance)
+
         self.perform_destroy(instance)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -255,30 +286,62 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
         return Response({'is_hidden': project.is_hidden})
 
     @action(detail=True, methods=['post'])
+    @transaction.atomic
     def update_members(self, request, slug=None):
         project = self.get_object()
+        if project.status in ('2', '9'):
+            return Response({'detail': '닫힘 또는 잠금보관 상태의 워크스페이스 멤버는 변경할 수 없습니다.'}, status=403)
         users = request.data.get('users', [])
         roles = request.data.get('roles', [])
         del_mem = request.data.get('del_mem')
 
         if users:
+            if not isinstance(users, list):
+                return Response({'detail': 'users는 배열 형태여야 합니다.'}, status=400)
+            parsed_user_ids = []
+            for raw_uid in users:
+                uid = _parse_bounded_int(raw_uid)
+                if uid is None:
+                    return Response({'detail': '유효하지 않은 사용자 ID가 포함되어 있습니다.'}, status=400)
+                parsed_user_ids.append(uid)
+
             role_objs = []
             if roles:
-                role_objs = list(Role.objects.filter(pk__in=roles))
+                if not isinstance(roles, list):
+                    return Response({'detail': 'roles는 배열 형태여야 합니다.'}, status=400)
+                parsed_role_ids = []
+                for raw_rid in roles:
+                    rid = _parse_bounded_int(raw_rid)
+                    if rid is None:
+                        return Response({'detail': '유효하지 않은 역할 ID가 포함되어 있습니다.'}, status=400)
+                    parsed_role_ids.append(rid)
+                role_objs = list(Role.objects.filter(pk__in=parsed_role_ids))
                 if not request.user.is_superuser:
-                    if any(r.is_confidential for r in role_objs):
-                        raise serializers.ValidationError({'roles': '보안 격리 역할은 슈퍼유저만 부여할 수 있습니다.'})
+                    if any(r.is_confidential or r.category == 'ibs_hq_manage' for r in role_objs):
+                        raise serializers.ValidationError({'roles': '보안 격리 또는 본사 관리 역할은 슈퍼유저만 부여할 수 있습니다.'})
                     allowed_ids = set(project.allowed_roles.values_list('pk', flat=True))
                     if allowed_ids and any(r.pk not in allowed_ids for r in role_objs):
                         raise serializers.ValidationError({'roles': '이 워크스페이스에서 허용되지 않은 역할이 포함되어 있습니다.'})
-            for user_id in users:
+
+            for user_id in parsed_user_ids:
+                existing = Member.objects.filter(user_id=user_id, project=project).prefetch_related('roles').first()
+                if existing and roles and not request.user.is_superuser:
+                    if any(r.is_confidential for r in existing.roles.all()):
+                        raise PermissionDenied('보안 격리 역할을 보유한 멤버의 역할은 슈퍼유저만 변경할 수 있습니다.')
                 member, _ = Member.objects.get_or_create(user_id=user_id, project=project)
                 if roles:
                     member.roles.set(role_objs)
                 member.save()
             return Response({'status': 'members updated'})
         elif del_mem is not None:
-            Member.objects.filter(pk=del_mem, project=project).delete()
+            del_mem_id = _parse_bounded_int(del_mem)
+            if del_mem_id is None:
+                return Response({'detail': '유효하지 않은 멤버 ID입니다.'}, status=400)
+            target = Member.objects.filter(pk=del_mem_id, project=project).prefetch_related('roles').first()
+            if target:
+                if not request.user.is_superuser and any(r.is_confidential for r in target.roles.all()):
+                    raise PermissionDenied('보안 격리 역할을 보유한 멤버는 슈퍼유저만 삭제할 수 있습니다.')
+                target.delete()
             return Response({'status': 'member deleted'})
 
         return Response({'status': 'no action taken'}, status=400)
@@ -294,61 +357,56 @@ class IssueProjectViewSet(viewsets.ModelViewSet):
             except IssueProject.DoesNotExist:
                 raise serializers.ValidationError({"parent_slug": "부모 워크스페이스를 찾을 수 없습니다."})
         elif parent_pk not in (None, '', 'null'):
-            try:
-                parent_project = IssueProject.objects.get(pk=parent_pk)
-            except (IssueProject.DoesNotExist, ValueError, TypeError):
+            parsed_parent_pk = _parse_bounded_int(parent_pk)
+            if parsed_parent_pk is None:
+                raise serializers.ValidationError({"parent": "부모 워크스페이스를 찾을 수 없습니다."})
+            parent_project = IssueProject.objects.filter(pk=parsed_parent_pk).first()
+            if not parent_project:
                 raise serializers.ValidationError({"parent": "부모 워크스페이스를 찾을 수 없습니다."})
 
         if parent_project is not None:
-            # 하위 워크스페이스 생성 권한 체크 (슈퍼유저/work_manager 제외)
             if not (self.request.user.is_superuser or getattr(self.request.user, 'work_manager', False)):
                 user_perms = parent_project.get_user_permissions(self.request.user)
                 if 'project.create_sub' not in user_perms:
-                    raise serializers.PermissionDenied("하위 워크스페이스를 생성할 권한이 없습니다.")
+                    raise PermissionDenied("하위 워크스페이스를 생성할 권한이 없습니다.")
             serializer.save(creator=self.request.user, parent=parent_project)
         else:
-            # 일반 워크스페이스 생성
             serializer.save(creator=self.request.user)
 
 
-class ModuleViewSet(viewsets.ModelViewSet):
-    queryset = Module.objects.all()
+class ModuleViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = Module.objects.exclude(project__status='9')
     serializer_class = ModuleSerializer
     permission_classes = (permissions.IsAuthenticated, ProjectPermission)
+    ordering_fields = ('pk', 'project')
 
     @property
     def required_permission(self):
-        mapping = {  # 매핑 로직 정의
+        mapping = {
             'create': 'project.module',
             'update': 'project.module',
             'partial_update': 'project.module',
             'destroy': 'project.module'
         }
-        # 정의되지 않은 액션에 대해 기본 권한 반환
         return mapping.get(self.action, None)
 
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset().select_related('project')
-
-        # 1. 슈퍼유저나 work_manager는 전체 모듈 조회 가능
         if user.is_superuser or getattr(user, 'work_manager', False):
             return queryset
-
-        # 2. 접근 가능한 워크스페이스의 모듈만 조회
-        # - 공개 워크스페이스 OR 사용자가 멤버인 워크스페이스
-        return queryset.filter(
-            Q(project__is_public=True) | Q(project__members__user=user)
-        ).distinct()
+        accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
+        return queryset.filter(project_id__in=accessible_ids).distinct()
 
 
-class RoleViewSet(viewsets.ModelViewSet):
+class RoleViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = Role.objects.all().select_related('creator')
     serializer_class = RoleSerializer
     permission_classes = (permissions.IsAuthenticated, IsWorkManagerReadOnly)
     pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('category', 'is_confidential')
     search_fields = ('id',)
+    ordering_fields = ('id', 'name', 'category', 'order', 'created', 'updated')
 
     def get_queryset(self):
         user = self.request.user
@@ -423,39 +481,40 @@ class PermissionViewSet(viewsets.ReadOnlyModelViewSet):
         return Response(data)
 
 
-class MemberViewSet(viewsets.ModelViewSet):
-    queryset = Member.objects.all()
+class MemberViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = Member.objects.exclude(project__status='9')
     serializer_class = MemberSerializer
     permission_classes = (permissions.IsAuthenticated, ProjectPermission)
     pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('user',)
+    ordering_fields = ('id', 'user', 'project', 'created')
 
     @property
     def required_permission(self):
-        mapping = {  # 매핑 로직 정의
+        mapping = {
             'create': 'project.member',
             'update': 'project.member',
             'partial_update': 'project.member',
             'destroy': 'project.member'
         }
-        # 정의되지 않은 액션에 대해 기본 권한 반환
         return mapping.get(self.action, None)
+
+    def destroy(self, request, *args, **kwargs):
+        instance = self.get_object()
+        if not request.user.is_superuser and instance.roles.filter(is_confidential=True).exists():
+            raise PermissionDenied('보안 격리 역할을 보유한 멤버는 슈퍼유저만 삭제할 수 있습니다.')
+        return super().destroy(request, *args, **kwargs)
 
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset().select_related('project', 'user')
-
-        # 1. 슈퍼유저나 work_manager는 전체 멤버 조회 가능
         if user.is_superuser or getattr(user, 'work_manager', False):
             return queryset.prefetch_related('roles')
 
-        # 2. 사용자의 워크스페이스별 user_visible 권한 수준 판별
         from work.models.project import Member as ProjectMember
         user_members = ProjectMember.objects.filter(user=user).prefetch_related('roles')
-
         user_visibility_order = {'ALL': 2, 'PRJ': 1, 'NOP': 0}
         best_user_visible = 'NOP'
-
         for member in user_members:
             for role in member.roles.all():
                 if user_visibility_order.get(role.user_visible, 0) > user_visibility_order.get(best_user_visible, 0):
@@ -467,13 +526,10 @@ class MemberViewSet(viewsets.ModelViewSet):
             non_member_user_visible = non_member_role.user_visible
         except Role.DoesNotExist:
             non_member_user_visible = 'NOP'
-
         if not user_members.exists():
             best_user_visible = non_member_user_visible
 
-        # 3. 수준별 필터링 적용
-        member_project_ids = [m.project_id for m in user_members]
-
+        member_project_ids = get_effective_member_project_ids(user, exclude_locked=True)
         if best_user_visible == 'ALL':
             return queryset.filter(
                 Q(project__is_public=True) | Q(project_id__in=member_project_ids)
@@ -482,23 +538,46 @@ class MemberViewSet(viewsets.ModelViewSet):
             return queryset.filter(project_id__in=member_project_ids).distinct().prefetch_related('roles')
         elif best_user_visible == 'NOP':
             return queryset.filter(user=user).prefetch_related('roles')
-
         return queryset.none()
 
 
-class ProjectSubscriptionViewSet(viewsets.ModelViewSet):
-    queryset = ProjectSubscription.objects.all()
+class ProjectSubscriptionViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = ProjectSubscription.objects.exclude(project__status='9').select_related('user', 'project')
     serializer_class = ProjectSubscriptionSerializer
     permission_classes = (permissions.IsAuthenticated,)
     pagination_class = None
     filterset_fields = ('project',)
+    ordering_fields = ('id', 'project', 'created_at')
 
     def get_queryset(self):
         user = self.request.user
+        qs = super().get_queryset()
         target_user = self.request.query_params.get('user')
-        if target_user and target_user.isdigit() and (user.is_superuser or user.work_manager):
-            return self.queryset.filter(user_id=int(target_user))
-        return self.queryset.filter(user=user)
+        if target_user and target_user.isdigit() and (user.is_superuser or getattr(user, 'work_manager', False)):
+            parsed = _parse_bounded_int(target_user)
+            if parsed is not None:
+                return qs.filter(user_id=parsed)
+        return qs.filter(user=user)
+
+    def perform_create(self, serializer):
+        project = serializer.validated_data.get('project')
+        user = self.request.user
+        if not project or project.status == '9':
+            raise PermissionDenied('잠금보관되었거나 존재하지 않는 워크스페이스는 구독할 수 없습니다.')
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            if project.pk not in get_accessible_issue_project_ids(user, exclude_locked=True):
+                raise PermissionDenied('해당 워크스페이스를 구독할 권한이 없습니다.')
+        self._save_with_error_handling(serializer, user=user)
+
+    def perform_update(self, serializer):
+        project = serializer.validated_data.get('project', serializer.instance.project)
+        user = self.request.user
+        if not project or project.status == '9':
+            raise PermissionDenied('잠금보관되었거나 존재하지 않는 워크스페이스는 구독할 수 없습니다.')
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            if project.pk not in get_accessible_issue_project_ids(user, exclude_locked=True):
+                raise PermissionDenied('해당 워크스페이스를 구독할 권한이 없습니다.')
+        self._save_with_error_handling(serializer, user=serializer.instance.user)
 
     @action(detail=False, methods=['post'], url_path='bulk-update')
     def bulk_update(self, request):
@@ -617,7 +696,7 @@ class VersionViewSet(viewsets.ModelViewSet):
             if (user.is_superuser or getattr(user, 'work_manager', False))
             else Q(issues__in=build_issue_queryset(user))
         )
-        return base_qs.select_related('project').annotate(
+        return base_qs.select_related('project__default_version').annotate(
             annotated_total_num=Count('issues', filter=issue_filter, distinct=True),
             annotated_open_num=Count('issues', filter=issue_filter & Q(issues__status__closed=False), distinct=True),
             annotated_closed_num=Count('issues', filter=issue_filter & Q(issues__status__closed=True), distinct=True),
@@ -625,51 +704,66 @@ class VersionViewSet(viewsets.ModelViewSet):
 
     @property
     def required_permission(self):
-        mapping = {  # 매핑 로직 정의
+        mapping = {
             'create': 'project.version',
             'update': 'project.version',
             'partial_update': 'project.version',
             'destroy': 'project.version'
         }
-        # 정의되지 않은 액션에 대해 기본 권한 반환
         return mapping.get(self.action, None)
 
 
-class ProjectBookmarkViewSet(viewsets.ModelViewSet):
-    queryset = ProjectBookmark.objects.all()
+class ProjectBookmarkViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = ProjectBookmark.objects.exclude(project__status='9')
     serializer_class = ProjectBookmarkSerializer
     permission_classes = (permissions.IsAuthenticated,)
     pagination_class = PageNumberPaginationOneHundred
+    ordering_fields = ('id', 'order', 'created')
 
     def get_queryset(self):
         return self.queryset.filter(user=self.request.user).select_related('project')
 
+    def perform_create(self, serializer):
+        project = serializer.validated_data.get('project')
+        user = self.request.user
+        if not project or project.status == '9':
+            raise PermissionDenied('잠금보관되었거나 존재하지 않는 워크스페이스는 북마크할 수 없습니다.')
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            if project.pk not in get_accessible_issue_project_ids(user, exclude_locked=True):
+                raise PermissionDenied('해당 워크스페이스를 북마크할 권한이 없습니다.')
+        self._save_with_error_handling(serializer, user=user)
+
+    def perform_update(self, serializer):
+        project = serializer.validated_data.get('project', serializer.instance.project)
+        user = self.request.user
+        if not project or project.status == '9':
+            raise PermissionDenied('잠금보관되었거나 존재하지 않는 워크스페이스는 북마크할 수 없습니다.')
+        if not (user.is_superuser or getattr(user, 'work_manager', False)):
+            if project.pk not in get_accessible_issue_project_ids(user, exclude_locked=True):
+                raise PermissionDenied('해당 워크스페이스를 북마크할 권한이 없습니다.')
+        self._save_with_error_handling(serializer, user=serializer.instance.user)
+
     @action(detail=False, methods=['post'], url_path='toggle')
+    @transaction.atomic
     def toggle(self, request):
         """단일 워크스페이스 북마크 토글 (추가/제거)"""
-        project_id = request.data.get('project')
-        if not project_id or not str(project_id).isdigit():
+        project_id = _parse_bounded_int(request.data.get('project'))
+        if project_id is None:
             return Response({'detail': 'project 필드가 필요합니다.'}, status=400)
-        project_id = int(project_id)
-        try:
-            bm = ProjectBookmark.objects.get(user=request.user, project_id=project_id)
+        bm = ProjectBookmark.objects.filter(user=request.user, project_id=project_id).first()
+        if bm:
             bm.delete()
             return Response({'bookmarked': False})
-        except ProjectBookmark.DoesNotExist:
-            accessible_qs = IssueProject.objects.exclude(status='9').filter(pk=project_id)
-            if not (request.user.is_superuser or getattr(request.user, 'work_manager', False)):
-                accessible_qs = accessible_qs.filter(
-                    Q(is_public=True) | Q(members__user=request.user)
-                ).distinct()
-            if not accessible_qs.exists():
-                return Response({'detail': '존재하지 않거나 접근 권한이 없는 워크스페이스입니다.'}, status=404)
+        accessible_ids = get_accessible_issue_project_ids(request.user, exclude_locked=True)
+        if project_id not in accessible_ids:
+            return Response({'detail': '존재하지 않거나 접근 권한이 없는 워크스페이스입니다.'}, status=404)
 
-            count = ProjectBookmark.objects.filter(user=request.user).count()
-            bm = ProjectBookmark.objects.create(
-                user=request.user, project_id=project_id, order=count
-            )
-            serializer = self.get_serializer(bm)
-            return Response({'bookmarked': True, **serializer.data})
+        count = ProjectBookmark.objects.filter(user=request.user).count()
+        bm, created = ProjectBookmark.objects.get_or_create(
+            user=request.user, project_id=project_id, defaults={'order': count}
+        )
+        serializer = self.get_serializer(bm)
+        return Response({'bookmarked': True, **serializer.data})
 
     @action(detail=False, methods=['post'], url_path='reorder')
     def reorder(self, request):
@@ -677,10 +771,11 @@ class ProjectBookmarkViewSet(viewsets.ModelViewSet):
         ordered_ids = request.data.get('ordered_ids', [])
         if not isinstance(ordered_ids, list):
             return Response({'detail': 'ordered_ids는 배열 형태여야 합니다.'}, status=400)
-        from django.db import transaction
         with transaction.atomic():
-            for idx, pk in enumerate(ordered_ids):
-                ProjectBookmark.objects.filter(pk=pk, user=request.user).update(order=idx)
+            for idx, raw_pk in enumerate(ordered_ids):
+                pk = _parse_bounded_int(raw_pk)
+                if pk is not None:
+                    ProjectBookmark.objects.filter(pk=pk, user=request.user).update(order=idx)
         updated = self.get_queryset()
         serializer = self.get_serializer(updated, many=True)
         return Response(serializer.data)

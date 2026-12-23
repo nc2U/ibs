@@ -2072,12 +2072,15 @@ class WorkDeepInspectionRegressionTests(APITestCase):
             company=self.company, name='본사 비공개 워크스페이스', slug='hq-private-ws',
             type='1', is_public=False, creator=self.admin_user
         )
+        hq_member = Member.objects.create(user=self.member_user, project=hq_private_ws)
+        hq_member.roles.add(self.role_member)
         hq_news = News.objects.create(project=hq_private_ws, title='본사 공지', author=self.admin_user)
         with patch('work.tasks.send_push_notification') as mock_push:
             send_news_push_task(hq_news.pk)
             mock_push.assert_called_once()
             pushed_user_ids = set(mock_push.call_args.kwargs['user_ids'])
-            self.assertIn(self.outsider_user.pk, pushed_user_ids)
+            self.assertIn(self.member_user.pk, pushed_user_ids)
+            self.assertNotIn(self.outsider_user.pk, pushed_user_ids)
 
     def test_9_private_comment_rls_in_activity_log_and_search(self):
         """9. 비공개 댓글의 활동 로그(ActivityLogEntry) 은닉 및 private_comment_read 권한자 통합검색 허용 검증"""
@@ -2199,6 +2202,429 @@ class WorkDeepInspectionRegressionTests(APITestCase):
         mod_qs = mod_admin.get_queryset(req)
         self.assertIn(mod_pub, mod_qs)
         self.assertNotIn(mod_priv, mod_qs)
+
+
+class WorkSecurityHardeningRegressionTests(APITestCase):
+    """Phases 1-5 보안/무결성/XSS/LFI/AI/Admin 정밀 강화 회귀 테스트"""
+
+    def setUp(self):
+        self.patcher_meeting_mail = patch('work.services.work_services.MeetingService.send_meeting_mail')
+        self.patcher_issue_mail = patch('work.services.work_services.IssueService.send_issue_mail')
+        self.patcher_meeting_mail.start()
+        self.patcher_issue_mail.start()
+
+        self.admin = User.objects.create_superuser(
+            username='sec_admin', email='sec_admin@test.com', password='pw'
+        )
+        self.manager = User.objects.create_user(
+            username='sec_mgr', email='sec_mgr@test.com', password='pw', is_staff=True
+        )
+        self.member = User.objects.create_user(
+            username='sec_mem', email='sec_mem@test.com', password='pw', is_staff=True
+        )
+        self.outsider = User.objects.create_user(
+            username='sec_out', email='sec_out@test.com', password='pw', is_staff=True
+        )
+        self.company = Company.objects.create(name='Sec Company')
+        self.other_company = Company.objects.create(name='Other Company')
+
+        self.public_ws = IssueProject.objects.create(
+            company=self.company, name='Public WS', slug='sec-pub', is_public=True, creator=self.admin
+        )
+        self.private_ws = IssueProject.objects.create(
+            company=self.company, name='Private WS', slug='sec-priv', is_public=False, creator=self.admin
+        )
+        self.closed_ws = IssueProject.objects.create(
+            company=self.company, name='Closed WS', slug='sec-closed', is_public=True, status='2', creator=self.admin
+        )
+        self.locked_ws = IssueProject.objects.create(
+            company=self.company, name='Locked WS', slug='sec-locked', is_public=True, status='9', creator=self.admin
+        )
+
+        self.status_open = IssueStatus.objects.create(name='진행', creator=self.admin)
+        self.status_closed = IssueStatus.objects.create(name='완료', closed=True, creator=self.admin)
+        self.tracker = Tracker.objects.create(name='작업', default_status=self.status_open, creator=self.admin)
+        self.tracker.projects.add(self.public_ws, self.private_ws, self.locked_ws)
+        self.priority = CodeIssuePriority.objects.create(name='보통', creator=self.admin)
+
+        perm_codes = [
+            ('project.update', 'project'),
+            ('project.member', 'project'),
+            ('project.delete', 'project'),
+            ('project.save_query', 'project'),
+            ('issue.read', 'issue'),
+            ('issue.create', 'issue'),
+            ('issue.update', 'issue'),
+            ('issue.delete', 'issue'),
+            ('issue.comment_create', 'issue'),
+            ('issue.comment_update', 'issue'),
+            ('issue.private_comment_read', 'issue'),
+            ('meeting.read', 'meeting'),
+            ('meeting.create', 'meeting'),
+            ('meeting.update', 'meeting'),
+            ('news.read', 'news'),
+            ('news.manage', 'news'),
+            ('news.comment', 'news'),
+        ]
+        self.perms = {}
+        for code, mod in perm_codes:
+            self.perms[code], _ = Permission.objects.get_or_create(
+                code=code, defaults={'name': code[:20], 'module': mod}
+            )
+        self.hq_perm, _ = Permission.objects.get_or_create(
+            code='hr_work.secret', defaults={'name': 'HQ Secret', 'module': 'hr_work', 'is_for_hq': True, 'is_confidential': True}
+        )
+
+        self.role_mgr = Role.objects.create(name='SecMgr', creator=self.admin, issue_visible='ALL')
+        self.role_mgr.permissions.set(self.perms.values())
+        self.role_mem = Role.objects.create(name='SecMem', creator=self.admin, issue_visible='PUB')
+        self.role_mem.permissions.set([
+            self.perms['issue.read'], self.perms['issue.create'],
+            self.perms['meeting.read'], self.perms['meeting.create'],
+            self.perms['news.read'], self.perms['news.comment'],
+            self.perms['project.save_query'],
+        ])
+        self.role_conf = Role.objects.create(
+            name='ConfRole', category='ibs_hq_manage', is_confidential=True, creator=self.admin
+        )
+        self.role_conf.permissions.add(self.hq_perm)
+
+        m1 = Member.objects.create(user=self.manager, project=self.public_ws)
+        m1.roles.add(self.role_mgr)
+        m2 = Member.objects.create(user=self.manager, project=self.private_ws)
+        m2.roles.add(self.role_mgr)
+        m3 = Member.objects.create(user=self.member, project=self.public_ws)
+        m3.roles.add(self.role_mem)
+        m4 = Member.objects.create(user=self.outsider, project=self.closed_ws)
+        m4.roles.add(self.role_mgr)
+
+    def tearDown(self):
+        self.patcher_meeting_mail.stop()
+        self.patcher_issue_mail.stop()
+
+    def test_member_user_swap_and_readonly_viewsets_blocked(self):
+        """역할 하이재킹(Member user_id 교체) 및 통계/로그 ViewSet 쓰기(405) 차단"""
+        target_member = Member.objects.get(user=self.member, project=self.public_ws)
+        self.client.force_authenticate(user=self.manager)
+        res = self.client.patch(f'/api/v1/member/{target_member.pk}/', {
+            'user_id': self.outsider.pk,
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+        target_member.refresh_from_db()
+        self.assertEqual(target_member.user_id, self.member.pk)
+
+        # 동일 user_id 재전송은 허용
+        res_same = self.client.patch(f'/api/v1/member/{target_member.pk}/', {
+            'user_id': self.member.pk,
+            'role_ids': [self.role_mem.pk],
+        }, format='json')
+        self.assertEqual(res_same.status_code, status.HTTP_200_OK)
+
+        # ReadOnly ViewSets -> 405
+        self.client.force_authenticate(user=self.admin)
+        for endpoint in ('/api/v1/act-entry/', '/api/v1/log-entry/', '/api/v1/issue-by-tracker-summary/'):
+            self.assertEqual(self.client.post(endpoint, {}, format='json').status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def test_project_type_company_escalation_and_destroy_archive(self):
+        """일반 관리자의 type/company 변경 차단 및 이슈 보유 워크스페이스 삭제 시 보존/하위 미분리 검증"""
+        child_ws = IssueProject.objects.create(
+            company=self.company, name='Child WS', slug='sec-child',
+            parent=self.public_ws, is_public=True, creator=self.admin
+        )
+        Issue.objects.create(
+            project=self.public_ws, tracker=self.tracker, status=self.status_open,
+            priority=self.priority, subject='보존 업무', start_date=timezone.now().date(), creator=self.admin
+        )
+
+        self.client.force_authenticate(user=self.manager)
+        res = self.client.patch(f'/api/v1/issue-project/{self.public_ws.slug}/', {
+            'type': '1',
+            'company': self.other_company.pk,
+        }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
+
+        res_del = self.client.delete(f'/api/v1/issue-project/{self.public_ws.slug}/')
+        self.assertIn(res_del.status_code, (status.HTTP_200_OK, status.HTTP_204_NO_CONTENT))
+        self.public_ws.refresh_from_db()
+        child_ws.refresh_from_db()
+        self.assertEqual(self.public_ws.status, '9')
+        self.assertEqual(child_ws.parent_id, self.public_ws.pk)
+
+    def test_decoy_project_key_spoofing_blocked(self):
+        """미끼 'project' 키를 이용한 권한 우회 차단 (IssueComment, NewsComment, MeetingFile)"""
+        from work.models.inform import News
+        priv_issue = Issue.objects.create(
+            project=self.private_ws, tracker=self.tracker, status=self.status_open,
+            priority=self.priority, subject='비공개 업무', start_date=timezone.now().date(), creator=self.admin
+        )
+        priv_news = News.objects.create(project=self.private_ws, title='비공개 공지', author=self.admin)
+
+        self.client.force_authenticate(user=self.member)
+        res_ic = self.client.post('/api/v1/issue-comment/', {
+            'project': self.public_ws.slug,
+            'issue': priv_issue.pk,
+            'content': '스푸핑 댓글',
+        }, format='json')
+        self.assertEqual(res_ic.status_code, status.HTTP_403_FORBIDDEN)
+
+        res_nc = self.client.post('/api/v1/news-comment/', {
+            'project': self.public_ws.slug,
+            'news': priv_news.pk,
+            'content': '스푸핑 공지 댓글',
+        }, format='json')
+        self.assertEqual(res_nc.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_markdown_xss_pdf_lfi_and_meeting_pdf_rls(self):
+        """마크다운 XSS/img 차단, PDF MEDIA_ROOT LFI 차단, 회의 PDF 비공개 업무/퇴사자 차단"""
+        from django.conf import settings
+        from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
+        from django.test import RequestFactory
+        from _pdf.mixins import PdfExportMixin
+        from work.exports.pdf import PdfExportMeeting
+        from work.templatetags.markdown_filters import markdown_filter
+
+        raw_md = (
+            '<script>alert(1)</script>'
+            '<img src="file:///etc/passwd" onerror="alert(2)">'
+            '[evil](javascript:alert(3)) '
+            '[safe](https://example.com)'
+        )
+        rendered = str(markdown_filter(raw_md))
+        self.assertNotIn('<script', rendered.lower())
+        self.assertNotIn('<img', rendered.lower())
+        self.assertNotIn('javascript:', rendered.lower())
+        self.assertIn('href="https://example.com"', rendered)
+        self.assertIn('rel="noopener noreferrer"', rendered)
+
+        roots = PdfExportMixin._get_allowed_file_roots()
+        media_root = getattr(settings, 'MEDIA_ROOT', None)
+        if media_root:
+            from pathlib import Path
+            self.assertNotIn(Path(media_root).resolve(), roots)
+
+        meeting = Meeting.objects.create(project=self.private_ws, title='비공개 회의', creator=self.admin)
+        meeting.attendees.add(self.outsider)  # 권한 회수된 과거 참석자
+        rf = RequestFactory()
+        req = rf.get(f'/pdf/meeting/{meeting.pk}/')
+        req.user = self.outsider
+        with self.assertRaises(DjangoPermissionDenied):
+            PdfExportMeeting().get(req, meeting.pk)
+
+    def test_meeting_ai_security_header_redaction_and_cleanup(self):
+        """AI 회의 요약: x-goog-api-key 헤더, 시크릿 마스킹, >20MB ACTIVE 폴링 및 files/files 중복 방지"""
+        from unittest.mock import MagicMock
+        from work.services import meeting_ai_service as ai
+
+        with self.assertRaises(ValueError):
+            ai._normalize_mime_type('text/html')
+        with self.assertRaises(ValueError):
+            ai._normalize_mime_type('audio/webm\r\nX-Injected: 1')
+
+        redacted = ai._redact_secret('err key=SECRET123 and SECRET123', 'SECRET123')
+        self.assertNotIn('SECRET123', redacted)
+        self.assertEqual(ai._normalize_file_name('files/abc123'), 'files/abc123')
+        self.assertEqual(ai._normalize_file_name('abc123'), 'files/abc123')
+
+        from django.test import override_settings
+
+        resp_upload = MagicMock(ok=True, status_code=200)
+        resp_upload.json.return_value = {
+            'file': {'uri': 'https://example/f', 'name': 'files/test123', 'state': 'PROCESSING'}
+        }
+        resp_active = MagicMock(ok=True, status_code=200)
+        resp_active.json.return_value = {'state': 'ACTIVE'}
+        resp_gen = MagicMock(ok=True, status_code=200)
+        resp_gen.json.return_value = {
+            'candidates': [{
+                'content': {
+                    'parts': [{
+                        'text': '{"title":"T","category_name":"기타","agenda":"A","content":"C","decisions":"D","action_items":"X"}'
+                    }]
+                }
+            }]
+        }
+        resp_del = MagicMock(ok=True, status_code=200)
+
+        with override_settings(GEMINI_API_KEY='MY_KEY'), \
+             patch('work.services.meeting_ai_service.requests.post', side_effect=[resp_upload, resp_gen]) as mock_post, \
+             patch('work.services.meeting_ai_service.requests.get', return_value=resp_active) as mock_get, \
+             patch('work.services.meeting_ai_service.requests.delete', return_value=resp_del) as mock_del:
+            result = ai.summarize_meeting_audio(b'a' * (20 * 1024 * 1024 + 1), 'audio/webm')
+            self.assertEqual(result['title'], 'T')
+            self.assertTrue(mock_get.call_args.args[0].endswith('/v1beta/files/test123'))
+            self.assertNotIn('MY_KEY', mock_get.call_args.args[0])
+            self.assertTrue(mock_del.call_args.args[0].endswith('/v1beta/files/test123'))
+            self.assertNotIn('files/files/', mock_del.call_args.args[0])
+            self.assertNotIn('MY_KEY', mock_del.call_args.args[0])
+            for call in mock_post.call_args_list:
+                self.assertEqual(call.kwargs['headers']['x-goog-api-key'], 'MY_KEY')
+            self.assertEqual(mock_get.call_args.kwargs['headers']['x-goog-api-key'], 'MY_KEY')
+            self.assertEqual(mock_del.call_args.kwargs['headers']['x-goog-api-key'], 'MY_KEY')
+
+        # ai_summarize는 meeting.create 보유 멤버에게 허용(빈 파일 요청이므로 400 반환, 403 아님)
+        self.client.force_authenticate(user=self.member)
+        res = self.client.post('/api/v1/meeting/ai-summarize/', {}, format='multipart')
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_issue_rls_tracker_parent_comment_oracle_and_child_diff(self):
+        """Tracker 은닉, 비공개 댓글 블라인드 오라클 차단, IssueList watchers/parent 마스킹, 하위 diff 미누출"""
+        from work.models.issue import IssueComment
+
+        # Tracker.projects에서 비공개/잠금 워크스페이스 제외
+        self.client.force_authenticate(user=self.member)
+        res_tr = self.client.get(f'/api/v1/tracker/{self.tracker.pk}/')
+        self.assertEqual(res_tr.status_code, status.HTTP_200_OK)
+        proj_ids = [p['pk'] if isinstance(p, dict) else p for p in res_tr.data.get('projects', [])]
+        self.assertIn(self.public_ws.pk, proj_ids)
+        self.assertNotIn(self.private_ws.pk, proj_ids)
+        self.assertNotIn(self.locked_ws.pk, proj_ids)
+
+        parent = Issue.objects.create(
+            project=self.public_ws, tracker=self.tracker, status=self.status_open,
+            priority=self.priority, subject='공개 부모', start_date=timezone.now().date(), creator=self.admin
+        )
+        priv = Issue.objects.create(
+            project=self.public_ws, tracker=self.tracker, status=self.status_open,
+            priority=self.priority, subject='비공개 업무', is_private=True,
+            start_date=timezone.now().date(), creator=self.admin
+        )
+        priv.watchers.add(self.admin, self.member)
+        IssueComment.objects.create(issue=parent, content='비밀키워드XYZ', is_private=True, creator=self.admin)
+
+        # 비인가자 comment 필터 오라클 차단
+        res_oracle = self.client.get('/api/v1/issue/?comment=비밀키워드XYZ')
+        self.assertEqual(res_oracle.status_code, status.HTTP_200_OK)
+        items = res_oracle.data.get('results', res_oracle.data)
+        self.assertFalse(any(i['pk'] == parent.pk for i in items))
+
+        # 자식 업무 description 변경 시 부모 로그에 diff 미복사
+        child = Issue.objects.create(
+            project=self.public_ws, tracker=self.tracker, status=self.status_open,
+            priority=self.priority, subject='하위 업무', parent=parent,
+            description='초기 내용', start_date=timezone.now().date(), creator=self.admin
+        )
+        child.description = '변경된 기밀 내용'
+        IssueService.track_changes(child)
+        child.save()
+        IssueService.log_and_notify(child, 'update', self.admin)
+        parent_logs = IssueLogEntry.objects.filter(issue=parent, details__icontains=f'#{child.pk}')
+        for log in parent_logs:
+            self.assertEqual(log.diff, '')
+
+        # 비공개 업무 watchers 마스킹 (비인가자가 creator/assigned 아닌 경우 list에서 비공개 업무 미노출)
+        res_list = self.client.get(f'/api/v1/issue/?project__slug={self.public_ws.slug}')
+        list_items = res_list.data.get('results', res_list.data)
+        self.assertFalse(any(i['pk'] == priv.pk for i in list_items))
+
+    def test_custom_query_owner_and_meeting_is_confirmed_readonly(self):
+        """타인 비공개 CustomQuery 수정/삭제 차단 및 MeetingSerializer is_confirmed 직접 조작 방지"""
+        from work.models.inform import CustomQuery
+
+        q = CustomQuery.objects.create(
+            name='내 비공개 쿼리', target_type='issue', user=self.manager, project=self.public_ws,
+            is_public=False, filters={'status': 'open'}
+        )
+        self.client.force_authenticate(user=self.member)
+        self.assertIn(
+            self.client.patch(f'/api/v1/custom-query/{q.pk}/', {'name': '탈취'}, format='json').status_code,
+            (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
+        )
+        self.assertIn(
+            self.client.delete(f'/api/v1/custom-query/{q.pk}/').status_code,
+            (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND),
+        )
+
+        # is_confirmed는 read_only이므로 생성 시 True 전달해도 False로 저장
+        res_m = self.client.post('/api/v1/meeting/', {
+            'project': self.public_ws.pk,
+            'title': '확정 우회 테스트',
+            'status': '2',
+            'is_confirmed': True,
+        }, format='json')
+        self.assertEqual(res_m.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(res_m.data['is_confirmed'])
+
+    def test_private_issue_mail_task_excludes_unauthorized_watchers(self):
+        """send_issue_mail_task 실제 템플릿 렌더링 및 비공개 업무 비인가 watcher 제외 검증"""
+        from work.tasks import send_issue_mail_task
+
+        priv = Issue.objects.create(
+            project=self.public_ws, tracker=self.tracker, status=self.status_open,
+            priority=self.priority, subject='비공개 메일 테스트', is_private=True,
+            start_date=timezone.now().date(), creator=self.admin
+        )
+        priv.watchers.add(self.manager, self.outsider)
+
+        with patch('work.tasks.send_mail') as mock_send_mail:
+            send_issue_mail_task(priv.pk, self.admin.pk, 'progress')
+            self.assertTrue(mock_send_mail.called)
+            recipient_list = mock_send_mail.call_args.kwargs.get('recipient_list') or mock_send_mail.call_args.args[3]
+            self.assertIn(self.manager.email, recipient_list)
+            self.assertNotIn(self.outsider.email, recipient_list)
+
+    def test_django_admin_security_isolation(self):
+        """Django Admin: 보안격리 Role/Permission 은닉, MemberAdmin 보호, IssueCommentInline/CustomQuery 격리, 로그 불변, 닫힘/잠금 차단"""
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from work.admin.inform import CustomQueryAdmin
+        from work.admin.issue import IssueCommentInline
+        from work.admin.logging import ActivityLogEntryAdmin, IssueLogEntryAdmin
+        from work.admin.meeting import MeetingAdmin
+        from work.admin.project import MemberAdmin, PermissionAdmin, RoleAdmin
+        from work.models.inform import CustomQuery
+        from work.models.issue import IssueComment
+
+        site = AdminSite()
+        rf = RequestFactory()
+        req = rf.get('/admin/')
+        req.user = self.manager
+
+        # RoleAdmin / PermissionAdmin
+        role_admin = RoleAdmin(Role, site)
+        perm_admin = PermissionAdmin(Permission, site)
+        self.assertNotIn(self.role_conf, role_admin.get_queryset(req))
+        self.assertNotIn('is_confidential', role_admin.list_editable)
+        self.assertFalse(role_admin.has_change_permission(req, self.role_mgr))
+        self.assertNotIn(self.hq_perm, perm_admin.get_queryset(req))
+        self.assertNotIn('is_confidential', perm_admin.list_editable)
+
+        # MemberAdmin: confidential 멤버 은닉 & list_editable 제거
+        conf_member = Member.objects.create(user=self.outsider, project=self.public_ws)
+        conf_member.roles.add(self.role_conf)
+        mem_admin = MemberAdmin(Member, site)
+        self.assertNotIn(conf_member, mem_admin.get_queryset(req))
+        self.assertNotIn('project', getattr(mem_admin, 'list_editable', ()))
+
+        # MeetingAdmin: is_confirmed list_editable 제거
+        meet_admin = MeetingAdmin(Meeting, site)
+        self.assertNotIn('is_confirmed', meet_admin.list_editable)
+
+        # IssueCommentInline: 비공개 댓글 필터링
+        pub_issue = Issue.objects.create(
+            project=self.public_ws, tracker=self.tracker, status=self.status_open,
+            priority=self.priority, subject='인라인 테스트', start_date=timezone.now().date(), creator=self.admin
+        )
+        priv_c = IssueComment.objects.create(issue=pub_issue, content='비밀', is_private=True, creator=self.admin)
+        req_out = rf.get('/admin/')
+        req_out.user = self.outsider
+        c_inline = IssueCommentInline(Issue, site)
+        self.assertNotIn(priv_c, c_inline.get_queryset(req_out))
+
+        # CustomQueryAdmin: 잠금 워크스페이스 공개 쿼리 은닉
+        locked_q = CustomQuery.objects.create(
+            name='잠금 공개 쿼리', target_type='issue', user=self.admin, project=self.locked_ws,
+            is_public=True, filters={}
+        )
+        q_admin = CustomQueryAdmin(CustomQuery, site)
+        self.assertNotIn(locked_q, q_admin.get_queryset(req))
+
+        # Log Admins: 읽기 전용
+        for cls, model in ((ActivityLogEntryAdmin, ActivityLogEntry), (IssueLogEntryAdmin, IssueLogEntry)):
+            la = cls(model, site)
+            self.assertFalse(la.has_add_permission(req))
+            self.assertFalse(la.has_change_permission(req))
+            self.assertFalse(la.has_delete_permission(req))
+
 
 
 

@@ -1,12 +1,35 @@
+from datetime import date
+
 from django.db.models import Q
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
-from rest_framework import viewsets, permissions, serializers
+from rest_framework import permissions, serializers, viewsets
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
+from apiV1.permissions._utils import _parse_bounded_int
 from apiV1.permissions.work_perms import ProjectPermission
+from apiV1.views.work._common import get_accessible_issue_project_ids
 from apiV1.views.work.issue import IssueFilter, build_issue_queryset
 from work.models.issue import Issue
 from work.models.meeting import Meeting
+
+
+def _parse_iso_date(raw_val, param_name):
+    if not raw_val:
+        return None
+    try:
+        return date.fromisoformat(str(raw_val).strip()[:10])
+    except ValueError:
+        raise ValidationError({param_name: f'유효한 날짜 형식(YYYY-MM-DD)이 아닙니다: {raw_val}'})
+
+
+def _parse_int_param(raw_val, param_name):
+    if raw_val in (None, ''):
+        return None
+    parsed = _parse_bounded_int(raw_val)
+    if parsed is None:
+        raise ValidationError({param_name: f'유효한 정수 값이 아닙니다: {raw_val}'})
+    return parsed
 
 
 class CalendarEventStatusSerializer(serializers.Serializer):
@@ -27,10 +50,7 @@ class CalendarEventSerializer(serializers.Serializer):
 
 
 class CalendarViewSet(viewsets.ViewSet):
-    """
-    캘린더 화면 전용 통합 이벤트 API ViewSet
-    `calendar.read` 권한이 적용되며, start/end 날짜 파라미터를 받아 기간 내의 Issue와 Meeting 데이터를 조회 및 가공합니다.
-    """
+    """캘린더 화면 전용 통합 이벤트 API ViewSet"""
     permission_classes = (permissions.IsAuthenticated, ProjectPermission)
     serializer_class = CalendarEventSerializer
 
@@ -49,25 +69,21 @@ class CalendarViewSet(viewsets.ViewSet):
     )
     def list(self, request):
         user = self.request.user
-        project_slug = request.query_params.get('project')
+        project_slug = request.query_params.get('project') or request.query_params.get('project__slug')
 
-        # 조회 기간 파라미터 (형식: YYYY-MM-DD)
-        start_date_str = request.query_params.get('start')
-        end_date_str = request.query_params.get('end')
-
-        # 이벤트 종류 파라미터: 'all' | 'issue' | 'meeting' (기본값: 'all')
+        start_date = _parse_iso_date(request.query_params.get('start'), 'start')
+        end_date = _parse_iso_date(request.query_params.get('end'), 'end')
         event_type = request.query_params.get('event_type', 'all')
-
         is_admin = user.is_superuser or getattr(user, 'work_manager', False)
 
+        has_proj_status_filter = bool(
+            request.query_params.get('project_status')
+            or request.query_params.get('project_status__exclude')
+        )
         events = []
 
-        # ── 1. Issue 쿼리셋 ────────────────────────────────────────────────
+        # ── 1. Issue 쿼리셋 ──
         if event_type in ('all', 'issue'):
-            has_proj_status_filter = bool(
-                request.query_params.get('project_status')
-                or request.query_params.get('project_status__exclude')
-            )
             if has_proj_status_filter:
                 issue_qs = Issue.objects.exclude(project__status='9')
             else:
@@ -75,17 +91,13 @@ class CalendarViewSet(viewsets.ViewSet):
             if project_slug:
                 issue_qs = issue_qs.filter(project__slug=project_slug)
 
-            # Row-Level Security: 사용자 권한 및 비공개 이슈 가시성 격리 적용
             issue_qs = build_issue_queryset(user, issue_qs)
-
-            # IssueFilter로 업무 전용 검색조건 적용 (status, tracker, priority, assignee, subject 등)
             issue_qs = IssueFilter(request.GET, queryset=issue_qs, request=request).qs
 
-            # FullCalendar 조회 기간과 겹치는 업무 필터 (endStr은 exclusive 경계이므로 lt 사용)
-            if start_date_str and end_date_str:
+            if start_date and end_date:
                 issue_qs = issue_qs.filter(
-                    (Q(due_date__gte=start_date_str) & Q(start_date__lt=end_date_str)) |
-                    Q(due_date__isnull=True, start_date__gte=start_date_str, start_date__lt=end_date_str)
+                    (Q(due_date__gte=start_date) & Q(start_date__lt=end_date)) |
+                    Q(due_date__isnull=True, start_date__gte=start_date, start_date__lt=end_date)
                 )
 
             issue_data = issue_qs.select_related(
@@ -113,9 +125,12 @@ class CalendarViewSet(viewsets.ViewSet):
                     'expected_duration': issue['expected_duration'],
                 })
 
-        # ── 2. Meeting 쿼리셋 ──────────────────────────────────────────────
+        # ── 2. Meeting 쿼리셋 ──
         if event_type in ('all', 'meeting'):
-            meeting_qs = Meeting.objects.exclude(project__status='9')
+            if has_proj_status_filter:
+                meeting_qs = Meeting.objects.exclude(project__status='9')
+            else:
+                meeting_qs = Meeting.objects.filter(project__status='1')
             if project_slug:
                 meeting_qs = meeting_qs.filter(project__slug=project_slug)
 
@@ -143,43 +158,42 @@ class CalendarViewSet(viewsets.ViewSet):
                 meeting_qs = meeting_qs.exclude(project__status=project_status__exclude)
 
             if not is_admin:
+                accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
                 meeting_qs = meeting_qs.filter(
-                    Q(project__is_public=True)
-                    | Q(project__members__user=user)
+                    Q(project_id__in=accessible_ids)
                     | Q(creator=user)
                     | Q(attendees=user)
-                ).distinct()
+                )
 
-            # 회의 전용 검색조건
             meeting_status = request.query_params.get('meeting_status')
             meeting_status__exclude = request.query_params.get('meeting_status__exclude')
-            meeting_category = request.query_params.get('meeting_category')
-            meeting_category__exclude = request.query_params.get('meeting_category__exclude')
-            meeting_attendees = request.query_params.get('meeting_attendees')
-            meeting_attendees__exclude = request.query_params.get('meeting_attendees__exclude')
-            meeting_creator = request.query_params.get('meeting_creator')
-            meeting_creator__exclude = request.query_params.get('meeting_creator__exclude')
+            meeting_category = _parse_int_param(request.query_params.get('meeting_category'), 'meeting_category')
+            meeting_category__exclude = _parse_int_param(request.query_params.get('meeting_category__exclude'), 'meeting_category__exclude')
+            meeting_attendees = _parse_int_param(request.query_params.get('meeting_attendees'), 'meeting_attendees')
+            meeting_attendees__exclude = _parse_int_param(request.query_params.get('meeting_attendees__exclude'), 'meeting_attendees__exclude')
+            meeting_creator = _parse_int_param(request.query_params.get('meeting_creator'), 'meeting_creator')
+            meeting_creator__exclude = _parse_int_param(request.query_params.get('meeting_creator__exclude'), 'meeting_creator__exclude')
             meeting_search = request.query_params.get('meeting_search')
             meeting_search__exclude = request.query_params.get('meeting_search__exclude')
-            meeting_date__gte = request.query_params.get('meeting_date__gte')
-            meeting_date__lte = request.query_params.get('meeting_date__lte')
-            meeting_date_exact = request.query_params.get('meeting_date')
+            meeting_date__gte = _parse_iso_date(request.query_params.get('meeting_date__gte'), 'meeting_date__gte')
+            meeting_date__lte = _parse_iso_date(request.query_params.get('meeting_date__lte'), 'meeting_date__lte')
+            meeting_date_exact = _parse_iso_date(request.query_params.get('meeting_date'), 'meeting_date')
 
             if meeting_status:
                 meeting_qs = meeting_qs.filter(status=meeting_status)
             if meeting_status__exclude:
                 meeting_qs = meeting_qs.exclude(status=meeting_status__exclude)
-            if meeting_category:
+            if meeting_category is not None:
                 meeting_qs = meeting_qs.filter(category=meeting_category)
-            if meeting_category__exclude:
+            if meeting_category__exclude is not None:
                 meeting_qs = meeting_qs.exclude(category=meeting_category__exclude)
-            if meeting_attendees:
+            if meeting_attendees is not None:
                 meeting_qs = meeting_qs.filter(attendees=meeting_attendees)
-            if meeting_attendees__exclude:
+            if meeting_attendees__exclude is not None:
                 meeting_qs = meeting_qs.exclude(attendees=meeting_attendees__exclude)
-            if meeting_creator:
+            if meeting_creator is not None:
                 meeting_qs = meeting_qs.filter(creator=meeting_creator)
-            if meeting_creator__exclude:
+            if meeting_creator__exclude is not None:
                 meeting_qs = meeting_qs.exclude(creator=meeting_creator__exclude)
             if meeting_search:
                 meeting_qs = meeting_qs.filter(
@@ -200,14 +214,13 @@ class CalendarViewSet(viewsets.ViewSet):
             if meeting_date__lte:
                 meeting_qs = meeting_qs.filter(meeting_date__date__lte=meeting_date__lte)
 
-            # FullCalendar 조회 기간 필터 (endStr은 exclusive 경계이므로 lt 사용)
-            if start_date_str and end_date_str:
+            if start_date and end_date:
                 meeting_qs = meeting_qs.filter(
-                    meeting_date__date__gte=start_date_str,
-                    meeting_date__date__lt=end_date_str,
+                    meeting_date__date__gte=start_date,
+                    meeting_date__date__lt=end_date,
                 )
 
-            meeting_data = meeting_qs.select_related('project').values(
+            meeting_data = meeting_qs.distinct().select_related('project').values(
                 'pk', 'title', 'meeting_date', 'project__slug'
             )
 

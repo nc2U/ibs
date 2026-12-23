@@ -1,10 +1,64 @@
 from rest_framework import permissions
 
+from apiV1.permissions._utils import _parse_bounded_int
+
+
+def _get_view_model(view):
+    qs = getattr(view, 'queryset', None)
+    if qs is not None and hasattr(qs, 'model'):
+        return qs.model
+    return None
+
+
+def _is_truthy(val) -> bool:
+    if isinstance(val, str):
+        return val.strip().lower() in ('true', '1', 'yes')
+    return bool(val)
+
+
+def _can_read_private_issue(user, issue_obj) -> bool:
+    if not user or not user.is_authenticated or issue_obj is None:
+        return False
+    if user.is_superuser or getattr(user, 'work_manager', False):
+        return True
+    if issue_obj.creator_id == user.pk or issue_obj.assigned_to_id == user.pk:
+        return True
+    project = getattr(issue_obj, 'project', None)
+    if not project:
+        return False
+    user_perms = project.get_user_permissions(user)
+    role_attrs = project.get_user_role_attributes(user)
+    if role_attrs.get('issue_visible') == 'ALL':
+        return True
+    return 'issue.private' in user_perms
+
 
 class ProjectPermission(permissions.BasePermission):
     """
     프로젝트 slug를 기반으로 사용자의 권한을 체크하는 클래스
+    모델별 권위 대상 외래키(authoritative key)를 우선 해석하여 미끼 'project' 키 스푸핑을 차단합니다.
     """
+
+    @staticmethod
+    def _lookup_issue_project(model_cls, raw_id, select_path, attr_chain, view):
+        pk = _parse_bounded_int(raw_id)
+        if pk is None:
+            return None
+        try:
+            obj = model_cls.objects.select_related(*select_path).filter(pk=pk).first()
+            if not obj:
+                return None
+            curr = obj
+            for attr in attr_chain:
+                curr = getattr(curr, attr, None)
+                if curr is None:
+                    return None
+            request = getattr(view, 'request', None)
+            if request and curr:
+                request._cached_project = curr
+            return curr.slug
+        except Exception:
+            return None
 
     @staticmethod
     def get_project_slug(view, *sources):
@@ -12,131 +66,151 @@ class ProjectPermission(permissions.BasePermission):
         if slug:
             return slug
 
+        model_cls = _get_view_model(view)
+        model_name = model_cls.__name__ if model_cls is not None else ''
+
+        from work.models.issue import Issue
+        from work.models.meeting import Meeting
+        from work.models.inform import News
+        from forum.models import Post, Forum
+        from docs.models import Document
+
         for source in sources:
-            if isinstance(source, dict):
-                slug = (source.get('project')
-                        or source.get('issue_project')
-                        or source.get('parent_slug'))
-                if slug:
-                    return slug
+            if not isinstance(source, dict):
+                continue
 
-                # 이슈 ID를 기반으로 프로젝트 역추적
-                issue_id = source.get('issue') or source.get('source')
-                if issue_id:
-                    from work.models.issue import Issue
-                    try:
-                        issue = Issue.objects.select_related('project').get(pk=issue_id)
-                        project = issue.project
-                        request = getattr(view, 'request', None)
-                        if request and project:
-                            request._cached_project = project
+            # 모델별 권위 FK 우선 해석 (미끼 'project' 키 스푸핑 차단)
+            if model_name == 'Member' and source.get('slug'):
+                return source.get('slug')
+
+            if model_name in ('IssueComment', 'IssueFile') and source.get('issue'):
+                found = ProjectPermission._lookup_issue_project(
+                    Issue, source.get('issue'), ('project',), ('project',), view
+                )
+                if found:
+                    return found
+                return '__invalid__'
+
+            if model_name == 'IssueRelation' and source.get('source'):
+                found = ProjectPermission._lookup_issue_project(
+                    Issue, source.get('source'), ('project',), ('project',), view
+                )
+                if found:
+                    return found
+                return '__invalid__'
+
+            if model_name == 'MeetingFile' and source.get('meeting'):
+                found = ProjectPermission._lookup_issue_project(
+                    Meeting, source.get('meeting'), ('project',), ('project',), view
+                )
+                if found:
+                    return found
+                return '__invalid__'
+
+            if model_name in ('NewsComment', 'NewsFile') and source.get('news'):
+                found = ProjectPermission._lookup_issue_project(
+                    News, source.get('news'), ('project',), ('project',), view
+                )
+                if found:
+                    return found
+                return '__invalid__'
+
+            # 일반 프로젝트 식별자
+            slug = (
+                source.get('project')
+                or source.get('project__slug')
+                or source.get('slug')
+                or source.get('issue_project')
+                or source.get('parent_slug')
+                or source.get('news__project__slug')
+            )
+            if slug:
+                return slug
+
+            # 역추적 폴백
+            issue_id = source.get('issue') or source.get('source')
+            if issue_id:
+                found = ProjectPermission._lookup_issue_project(
+                    Issue, issue_id, ('project',), ('project',), view
+                )
+                if found:
+                    return found
+
+            meeting_id = source.get('meeting')
+            if meeting_id:
+                found = ProjectPermission._lookup_issue_project(
+                    Meeting, meeting_id, ('project',), ('project',), view
+                )
+                if found:
+                    return found
+
+            post_id = source.get('post')
+            if post_id:
+                found = ProjectPermission._lookup_issue_project(
+                    Post, post_id, ('forum__project',), ('forum', 'project'), view
+                )
+                if found:
+                    return found
+
+            forum_id = source.get('forum')
+            if forum_id:
+                found = ProjectPermission._lookup_issue_project(
+                    Forum, forum_id, ('project',), ('project',), view
+                )
+                if found:
+                    return found
+
+            news_id = source.get('news')
+            if news_id:
+                found = ProjectPermission._lookup_issue_project(
+                    News, news_id, ('project',), ('project',), view
+                )
+                if found:
+                    return found
+
+            docs_id = source.get('docs')
+            if docs_id:
+                found = ProjectPermission._lookup_issue_project(
+                    Document, docs_id, ('issue_project',), ('issue_project',), view
+                )
+                if found:
+                    return found
+
+            parent_id = source.get('parent')
+            if parent_id:
+                if view.__class__.__name__ == 'IssueProjectViewSet':
+                    project = ProjectPermission.find_project(parent_id, getattr(view, 'request', None))
+                    if project:
                         return project.slug
-                    except (Issue.DoesNotExist, ValueError, TypeError):
-                        pass
-
-                # 회의록 ID를 기반으로 프로젝트 역추적
-                meeting_id = source.get('meeting')
-                if meeting_id:
-                    from work.models.meeting import Meeting
-                    try:
-                        meeting = Meeting.objects.select_related('project').get(pk=meeting_id)
-                        project = meeting.project
-                        request = getattr(view, 'request', None)
-                        if request and project:
-                            request._cached_project = project
-                        return project.slug
-                    except (Meeting.DoesNotExist, ValueError, TypeError):
-                        pass
-
-                # 게시글/게시판 ID를 기반으로 프로젝트 역추적
-                post_id = source.get('post')
-                if post_id:
-                    from forum.models import Post
-                    try:
-                        post = Post.objects.select_related('forum__project').get(pk=post_id)
-                        project = post.forum.project
-                        request = getattr(view, 'request', None)
-                        if request and project:
-                            request._cached_project = project
-                        return project.slug
-                    except (Post.DoesNotExist, ValueError, TypeError):
-                        pass
-
-                forum_id = source.get('forum')
-                if forum_id:
-                    from forum.models import Forum
-                    try:
-                        forum = Forum.objects.select_related('project').get(pk=forum_id)
-                        project = forum.project
-                        request = getattr(view, 'request', None)
-                        if request and project:
-                            request._cached_project = project
-                        return project.slug
-                    except (Forum.DoesNotExist, ValueError, TypeError):
-                        pass
-
-                # 공지/소식 ID를 기반으로 프로젝트 역추적
-                news_id = source.get('news')
-                if news_id:
-                    from work.models.inform import News
-                    try:
-                        news = News.objects.select_related('project').get(pk=news_id)
-                        project = news.project
-                        request = getattr(view, 'request', None)
-                        if request and project:
-                            request._cached_project = project
-                        return project.slug
-                    except (News.DoesNotExist, ValueError, TypeError):
-                        pass
-
-                # 문서 ID를 기반으로 프로젝트 역추적
-                docs_id = source.get('docs')
-                if docs_id:
-                    from docs.models import Document
-                    try:
-                        doc = Document.objects.select_related('issue_project').get(pk=docs_id)
-                        project = doc.issue_project
-                        request = getattr(view, 'request', None)
-                        if request and project:
-                            request._cached_project = project
-                        return project.slug
-                    except (Document.DoesNotExist, ValueError, TypeError):
-                        pass
-
-                # 상위 워크스페이스 또는 상위 업무(parent) ID를 기반으로 프로젝트 역추적
-                parent_id = source.get('parent')
-                if parent_id:
-                    if view.__class__.__name__ == 'IssueProjectViewSet':
-                        project = ProjectPermission.find_project(parent_id, getattr(view, 'request', None))
-                        if project:
-                            return project.slug
-                    else:
-                        from work.models.issue import Issue
-                        try:
-                            issue = Issue.objects.select_related('project').get(pk=parent_id)
-                            project = issue.project
-                            request = getattr(view, 'request', None)
-                            if request and project:
-                                request._cached_project = project
-                            return project.slug
-                        except (Issue.DoesNotExist, ValueError, TypeError):
-                            pass
+                else:
+                    found = ProjectPermission._lookup_issue_project(
+                        Issue, parent_id, ('project',), ('project',), view
+                    )
+                    if found:
+                        return found
         return None
 
     @staticmethod
     def find_project(project_slug, request=None):
+        if project_slug in (None, '', '__invalid__'):
+            return None
         if request and hasattr(request, '_cached_project'):
             cached = request._cached_project
             if cached and (
-                    cached.slug == project_slug or cached.pk == project_slug or str(cached.pk) == str(project_slug)):
+                cached.slug == project_slug or cached.pk == project_slug or str(cached.pk) == str(project_slug)
+            ):
                 return cached
 
         from work.models.project import IssueProject
 
-        if isinstance(project_slug, int):
-            project = IssueProject.objects.filter(pk=project_slug).first()
+        parsed_pk = _parse_bounded_int(project_slug) if isinstance(project_slug, int) or (
+            isinstance(project_slug, str) and project_slug.isdigit()
+        ) else None
+        if parsed_pk is not None:
+            project = IssueProject.objects.filter(pk=parsed_pk).first()
         elif isinstance(project_slug, str) and project_slug.isdigit():
-            project = IssueProject.objects.filter(pk=int(project_slug)).first()
+            # 초대형 정수 -> 존재하지 않음 처리 (OverflowError/DataError 500 방지)
+            return None
         else:
             project = IssueProject.objects.filter(slug=project_slug).first()
 
@@ -181,42 +255,58 @@ class ProjectPermission(permissions.BasePermission):
 
         # 잠금보관('9') 및 닫힘('2') 프로젝트 선제 차단 (슈퍼유저/관리자라도 제한)
         project_slug = self.get_project_slug(view, request.data, request.query_params)
+        is_project_view = view.__class__.__name__ == 'IssueProjectViewSet'
+        action = getattr(view, 'action', None)
+        if project_slug == '__invalid__':
+            return False
         if project_slug:
             project = self.find_project(project_slug, request)
             if project and project.status == '9':
-                is_project_view = 'project' in view.__class__.__name__.lower()
-                is_allowed_action = getattr(view, 'action', None) in [
+                is_allowed_action = action in [
                     'retrieve', 'update', 'partial_update', 'toggle_lock', 'destroy'
                 ]
                 is_admin = request.user.is_superuser or getattr(request.user, 'work_manager', False)
                 if not (is_project_view and is_allowed_action and is_admin):
                     return False
             if project and project.status == '2' and request.method not in permissions.SAFE_METHODS:
-                is_project_view = 'project' in view.__class__.__name__.lower()
-                if not is_project_view:
+                allowed_closed_actions = ('toggle_close', 'toggle_lock', 'destroy')
+                if not (is_project_view and action in allowed_closed_actions):
                     return False
 
         # 슈퍼유저/관리자 예외 처리
         if request.user.is_superuser or getattr(request.user, 'work_manager', False):
             return True
 
-        action = getattr(view, 'action', None)
+        # ai_summarize 커스텀 액션: 활성 워크스페이스에서 meeting.create 권한 보유 시 허용
+        if action == 'ai_summarize':
+            if project_slug:
+                project = self.find_project(project_slug, request)
+                if not project or project.status != '1':
+                    return False
+                return 'meeting.create' in project.get_user_permissions(request.user)
+            from work.models.project import Member
+            return Member.objects.filter(
+                user=request.user,
+                project__status='1',
+                roles__permissions__code='meeting.create',
+            ).exists()
+
         # create 액션의 경우, 선제 검증 필요
         if action == 'create':
             required_perm = getattr(view, 'required_permission', None)
 
-            # 1. 최상위 프로젝트 생성인 경우 ('project.create')
+            # 1. 최상위 프로젝트 생성인 경우 ('project.create') — 닫힘/잠금 워크스페이스 멤버십 제외
             if required_perm == 'project.create':
                 from work.models.project import Member
                 return Member.objects.filter(
                     user=request.user,
-                    roles__permissions__code='project.create'
-                ).exists()
+                    roles__permissions__code='project.create',
+                ).exclude(project__status__in=('2', '9')).exists()
 
             # 2. 리소스 생성 시 프로젝트 식별자 추출 (하위 프로젝트, 회의록, 업무 등)
             project_slug = self.get_project_slug(view, request.data, request.query_params)
 
-            if not project_slug:
+            if not project_slug or project_slug == '__invalid__':
                 return False
 
             project = self.find_project(project_slug, request)
@@ -257,9 +347,10 @@ class ProjectPermission(permissions.BasePermission):
                 required_perm = getattr(view, 'required_permission', 'issue.read')
                 if not required_perm:
                     return False
+                if isinstance(required_perm, (tuple, list, set)):
+                    return any(p in user_perms for p in required_perm)
                 return required_perm in user_perms
             else:
-                # 전역 목록 조회 요청인 경우 허용 (get_queryset 등 Row-Level Security에서 데이터 필터링 처리)
                 return True
 
         # 개별 객체 조회 및 수정/삭제 액션의 경우, has_object_permission으로 검증을 넘기기 위해 True 반환
@@ -269,28 +360,34 @@ class ProjectPermission(permissions.BasePermission):
         return False
 
     def has_object_permission(self, request, view, obj):
-        # obj가 프로젝트 모델인지 확인 (혹은 프로젝트를 참조하는 모델인지 지능형 추적)
         project = self.extract_project(obj)
 
-        if not project:
+        # 글로벌 MeetingCategory(project=None): 읽기는 인증자 허용, 쓰기는 관리자만 허용
+        if project is None:
+            from work.models.meeting import MeetingCategory
+            if isinstance(obj, MeetingCategory):
+                if request.method in permissions.SAFE_METHODS:
+                    return True
+                return bool(request.user.is_superuser or getattr(request.user, 'work_manager', False))
             return False
 
         from work.models.project import IssueProject
         is_project_instance = isinstance(obj, IssueProject)
+        action = getattr(view, 'action', None)
 
         if project:
             # [잠금보관(9)] 조회/수정 모두 차단 (슈퍼유저/관리자라도 프로젝트 자체 수정/조회/잠금해제 외에는 차단)
             if project.status == '9':
-                is_allowed_action = getattr(view, 'action', None) in [
+                is_allowed_action = action in [
                     'retrieve', 'update', 'partial_update', 'toggle_lock', 'destroy'
                 ]
                 is_admin = request.user.is_superuser or getattr(request.user, 'work_manager', False)
                 if not (is_project_instance and is_allowed_action and is_admin):
                     return False
 
-            # [닫힘(2)] 읽기 전용: 워크스페이스 자체 관리 액션이 아닌 하위 리소스의 수정/삭제는 차단
+            # [닫힘(2)] 읽기 전용: toggle_close/toggle_lock/destroy 외 모든 쓰기 차단
             if project.status == '2' and request.method not in permissions.SAFE_METHODS:
-                if not is_project_instance:
+                if not (is_project_instance and action in ('toggle_close', 'toggle_lock', 'destroy')):
                     return False
 
         # 슈퍼유저/관리자 예외 처리
@@ -340,6 +437,25 @@ class ProjectPermission(permissions.BasePermission):
 
 
 class MeetingPermission(ProjectPermission):
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        if view.action == 'create' and _get_view_model(view) is not None and _get_view_model(view).__name__ == 'MeetingFile':
+            meeting_pk = _parse_bounded_int(request.data.get('meeting')) if isinstance(request.data, dict) else None
+            if meeting_pk is None:
+                return False
+            from work.models.meeting import Meeting
+            meeting_obj = Meeting.objects.select_related('project').filter(pk=meeting_pk).first()
+            if not meeting_obj or meeting_obj.project.status in ('2', '9'):
+                return False
+            if meeting_obj.is_confirmed and not (
+                request.user.is_superuser or getattr(request.user, 'work_manager', False)
+            ):
+                user_perms = meeting_obj.project.get_user_permissions(request.user)
+                if 'meeting.edit_confirmed' not in user_perms:
+                    return False
+        return True
+
     def has_object_permission(self, request, view, obj):
         # 1. 기존 프로젝트 접근 권한 체크
         if not super().has_object_permission(request, view, obj):
@@ -404,7 +520,9 @@ class IssuePermission(ProjectPermission):
             project = None
 
             # 부모(parent)가 있다면 역추적하여 프로젝트 가져오기 우선 시도
-            parent_id = request.data.get('parent')
+            parent_id = _parse_bounded_int(request.data.get('parent')) if isinstance(request.data, dict) else None
+            if request.data.get('parent') not in (None, '', 'null') and parent_id is None:
+                return False
             if parent_id and not project_slug:
                 from work.models.issue import Issue
                 try:
@@ -418,13 +536,30 @@ class IssuePermission(ProjectPermission):
             if not project:
                 return False
 
-            # (0) 슈퍼유저나 work_manager는 항상 업무 생성 허용
             if request.user.is_superuser or getattr(request.user, 'work_manager', False):
                 return True
 
             user_perms = project.get_user_permissions(request.user)
 
-            # (A) issue.create 혹은 issue.copy 권한 보유 여부 확인 (이전 캡슐화 완료)
+            # IssueFile 직접 업로드는 issue.update/own_update/create 허용 + 대상 업무 비공개 가시성 검증
+            model_cls = _get_view_model(view)
+            if model_cls is not None and model_cls.__name__ == 'IssueFile':
+                issue_pk = _parse_bounded_int(request.data.get('issue')) if isinstance(request.data, dict) else None
+                if issue_pk is None:
+                    return False
+                from work.models.issue import Issue
+                issue_obj = Issue.objects.select_related('project').filter(pk=issue_pk).first()
+                if not issue_obj or issue_obj.project.status in ('2', '9'):
+                    return False
+                if issue_obj.is_private and not _can_read_private_issue(request.user, issue_obj):
+                    return False
+                is_own = issue_obj.creator_id == request.user.pk or issue_obj.assigned_to_id == request.user.pk
+                return (
+                    'issue.update' in user_perms
+                    or ('issue.own_update' in user_perms and is_own)
+                    or 'issue.create' in user_perms
+                )
+
             if 'issue.create' not in user_perms and 'issue.copy' not in user_perms:
                 return False
 
@@ -454,59 +589,40 @@ class IssuePermission(ProjectPermission):
         if user.is_superuser or getattr(user, 'work_manager', False):
             return True
 
+        project = self.extract_project(obj)
+        if not project:
+            return False
+        issue_obj = obj.issue if hasattr(obj, 'issue') else obj
+
+        # 비공개 업무 가시성 검사 (읽기/수정/삭제/watcher/toggle 모두 선행 필수)
+        if issue_obj.is_private and not _can_read_private_issue(user, issue_obj):
+            return False
+
         # 2. issue_visible에 의한 개별 업무 읽기 권한(SAFE_METHODS) 검사
         if request.method in permissions.SAFE_METHODS:
-            project = getattr(obj, 'project', None)
-            if not project:
-                return False
-
             user_perms = project.get_user_permissions(user)
             role_attrs = project.get_user_role_attributes(user)
             issue_visible = role_attrs.get('issue_visible', 'NOP')
-            is_own = (obj.creator == user or obj.assigned_to == user)
+            is_own = (issue_obj.creator_id == user.pk or issue_obj.assigned_to_id == user.pk)
 
-            # 비공개 업무 열람 권한 체크 (Method D)
-            # issue_visible='ALL' OR issue.private OR (issue.own_private AND is_own) OR is_own(creator/assignee)
-            if obj.is_private:
-                can_read_private = (
-                        issue_visible == 'ALL'
-                        or 'issue.private' in user_perms
-                        or ('issue.own_private' in user_perms and is_own)
-                        or is_own
-                )
-                if not can_read_private:
-                    return False
-
-            # 공개 프로젝트의 일반 업무는 비멤버라도 읽기(GET) 허용 (목록과 상세 조회의 권한 정합성 보장)
+            # 공개 프로젝트의 일반 업무는 비멤버라도 읽기(GET) 허용
             if project.is_public:
                 return True
 
-            # 일반 업무 가시성 체크
-            if issue_visible == 'ALL':
-                pass  # 모두 허용
-            elif issue_visible == 'PUB':
-                pass  # 공개 업무는 허용, 비공개는 위에서 처리됨
-            elif issue_visible in ('PRI', 'NOP'):
-                if not is_own:
-                    return False
+            if issue_visible in ('PRI', 'NOP') and not is_own:
+                return False
 
             return True
 
         # 3. 수정 및 삭제 관련 로직
         if view.action in ['update', 'partial_update', 'destroy', 'toggle_private']:
-            project = getattr(obj, 'project', None)
-            if not project:
-                return False
-
             user_perms = project.get_user_permissions(user)
+            is_own = (issue_obj.creator_id == user.pk) or (issue_obj.assigned_to_id == user.pk)
 
-            # (A) 수정 권한 처리
             if view.action in ['update', 'partial_update']:
-                is_own = (obj.creator == user) or (obj.assigned_to == user)
                 has_update = 'issue.update' in user_perms
                 has_own_update = 'issue.own_update' in user_perms and is_own
 
-                # 지켜보는 사람(watchers) 전용 PATCH 요청 처리
                 req_keys = set(request.data.keys()) if hasattr(request.data, 'keys') else set()
                 if view.action == 'partial_update' and req_keys and req_keys <= {'watchers', 'add_watchers', 'del_watcher'}:
                     if 'del_watcher' in req_keys:
@@ -528,51 +644,44 @@ class IssuePermission(ProjectPermission):
                             return False
                     return True
 
-                # 기본 수정 권한 확인 (소유권 검증은 상위/하위 업무 여부와 무관하게 필수)
                 if not (has_update or has_own_update):
                     return False
 
-                # 하위 업무 수정 혹은 상위/하위 관계 실제 변경 시 추가 sub_manage 권한 확인
                 parent_changed = False
                 if 'parent' in request.data:
                     req_parent = request.data.get('parent')
                     req_parent_str = '' if req_parent in (None, '', 'null') else str(req_parent)
-                    cur_parent_str = '' if obj.parent_id is None else str(obj.parent_id)
+                    cur_parent_str = '' if issue_obj.parent_id is None else str(issue_obj.parent_id)
                     parent_changed = req_parent_str != cur_parent_str
                 del_child_req = bool(request.data.get('del_child'))
-                if obj.parent_id is not None or parent_changed or del_child_req:
+                if issue_obj.parent_id is not None or parent_changed or del_child_req:
                     if 'issue.sub_manage' not in user_perms:
                         return False
 
-                # is_private 변경 시 추가 쓰기 권한 검사 (Method D)
                 is_private_req = request.data.get('is_private', None)
                 if is_private_req is not None:
-                    if isinstance(is_private_req, str):
-                        is_private_req = is_private_req.lower() in ['true', '1']
-                    else:
-                        is_private_req = bool(is_private_req)
-                    if is_private_req != obj.is_private:
+                    is_private_req = _is_truthy(is_private_req)
+                    if is_private_req != issue_obj.is_private:
                         has_write_private = (
-                                'issue.private' in user_perms
-                                or ('issue.own_private' in user_perms and is_own)
+                            'issue.private' in user_perms
+                            or ('issue.own_private' in user_perms and is_own)
                         )
                         if not has_write_private:
                             return False
                 return True
 
-            # (B) 삭제 권한 처리
             if view.action == 'destroy':
-                if obj.parent_id is not None:
+                if hasattr(obj, 'issue'):
+                    return 'issue.update' in user_perms or ('issue.own_update' in user_perms and is_own)
+                if issue_obj.parent_id is not None:
                     return 'issue.sub_manage' in user_perms
                 return 'issue.delete' in user_perms
 
-            # (C) 공개/비공개 토글 권한 처리
             if view.action == 'toggle_private':
                 if 'issue.private' in user_perms:
                     return True
-                if 'issue.own_private' in user_perms:
-                    if (obj.creator == user) or (obj.assigned_to == user):
-                        return True
+                if 'issue.own_private' in user_perms and is_own:
+                    return True
                 return False
 
         return True
@@ -580,15 +689,23 @@ class IssuePermission(ProjectPermission):
 
 class IssueRelationPermission(ProjectPermission):
     def has_permission(self, request, view):
-        # 1. 부모 클래스(ProjectPermission)의 기본 생성 검사 수행
         if not super().has_permission(request, view):
             return False
         return True
 
     def has_object_permission(self, request, view, obj):
-        # 1. 기존 프로젝트 접근 권한 체크
         if not super().has_object_permission(request, view, obj):
             return False
+
+        if request.user.is_superuser or getattr(request.user, 'work_manager', False):
+            return True
+
+        if request.method in permissions.SAFE_METHODS:
+            if obj.source.is_private and not _can_read_private_issue(request.user, obj.source):
+                return False
+            if obj.target.is_private and not _can_read_private_issue(request.user, obj.target):
+                return False
+            return True
 
         project = self.extract_project(obj)
         if not project:
@@ -596,16 +713,28 @@ class IssueRelationPermission(ProjectPermission):
 
         user_perms = project.get_user_permissions(request.user)
         required_perm = getattr(view, 'required_permission', None)
-
         if not required_perm:
             return False
-
         return required_perm in user_perms
 
 
 class IssueCommentPermission(ProjectPermission):
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        if view.action == 'create':
+            issue_pk = _parse_bounded_int(request.data.get('issue')) if isinstance(request.data, dict) else None
+            if issue_pk is None:
+                return False
+            from work.models.issue import Issue
+            issue_obj = Issue.objects.select_related('project').filter(pk=issue_pk).first()
+            if not issue_obj or issue_obj.project.status in ('2', '9'):
+                return False
+            if issue_obj.is_private and not _can_read_private_issue(request.user, issue_obj):
+                return False
+        return True
+
     def has_object_permission(self, request, view, obj):
-        # 1. 기본 프로젝트 레벨 권한 선제 검증
         if not super().has_object_permission(request, view, obj):
             return False
 
@@ -613,60 +742,43 @@ class IssueCommentPermission(ProjectPermission):
         if user.is_superuser or getattr(user, 'work_manager', False):
             return True
 
-        project = None
-        if hasattr(obj, 'issue') and hasattr(obj.issue, 'project'):
-            project = obj.issue.project
-
+        issue_obj = getattr(obj, 'issue', None)
+        project = getattr(issue_obj, 'project', None) if issue_obj else None
         if not project:
             return False
 
-        user = request.user
+        # 상위 업무가 비공개이면 열람 권한 없는 사용자는 댓글 접근 전면 차단
+        if issue_obj.is_private and not _can_read_private_issue(user, issue_obj):
+            return False
+
         user_perms = project.get_user_permissions(user)
 
-        # [비공개 댓글 가드] 작성자가 아니고 비공개 댓글 보기 권한이 없으면 접근 전면 차단
         if obj.is_private and obj.creator != user:
             if 'issue.private_comment_read' not in user_perms:
                 return False
 
-        # 2. 안전한 메서드(GET, HEAD, OPTIONS)는 통과
         if request.method in permissions.SAFE_METHODS:
             return True
 
-        # 3. 수정 및 삭제 관련 로직
         if view.action in ['update', 'partial_update', 'destroy']:
-            # (A) 댓글 수정 권한 처리
             if view.action in ['update', 'partial_update']:
-                # 1) is_private 변경 시도 검증
                 if 'is_private' in request.data:
-                    req_private = request.data.get('is_private')
-                    if isinstance(req_private, str):
-                        req_private = req_private.lower() in ['true', '1']
-
+                    req_private = _is_truthy(request.data.get('is_private'))
                     if req_private != obj.is_private:
-                        # 이미 관리자에 의해 잠긴 댓글(is_blocked=True)인 경우 권한 소유자만 설정 변경 가능
-                        if obj.is_blocked and 'issue.private_comment_set' not in user_perms:
+                        if 'issue.private_comment_set' not in user_perms:
                             return False
 
-                        is_own_comment = (obj.creator == user)
-                        has_set_perm = 'issue.private_comment_set' in user_perms
-                        if not (is_own_comment or has_set_perm):
-                            return False
-
-                # 2) 댓글 내용 수정 권한 검증
                 if 'issue.comment_update' in user_perms:
                     return True
-                if 'issue.comment_own_update' in user_perms:
-                    if obj.creator == user:
-                        return True
+                if 'issue.comment_own_update' in user_perms and obj.creator == user:
+                    return True
                 return False
 
-            # (B) 댓글 삭제 권한 처리
             if view.action == 'destroy':
                 if 'issue.comment_update' in user_perms:
                     return True
-                if 'issue.comment_own_update' in user_perms:
-                    if obj.creator == user:
-                        return True
+                if 'issue.comment_own_update' in user_perms and obj.creator == user:
+                    return True
                 return False
 
         return True
@@ -1037,70 +1149,59 @@ class QueryPermission(ProjectPermission):
         if not request.user or not request.user.is_authenticated:
             return False
 
-        if request.user.is_superuser or getattr(request.user, 'work_manager', False):
-            return True
-
         action = getattr(view, 'action', None)
         if action == 'create':
             project_slug = self.get_project_slug(view, request.data, request.query_params)
             if project_slug:
                 project = self.find_project(project_slug, request)
-                if project:
-                    if project.status in ['2', '9']:
-                        return False
-                    user_perms = project.get_user_permissions(request.user)
-                    return 'project.save_query' in user_perms
+                if not project or project.status in ['2', '9']:
+                    return False
+                if request.user.is_superuser or getattr(request.user, 'work_manager', False):
+                    return True
+                user_perms = project.get_user_permissions(request.user)
+                return 'project.save_query' in user_perms
 
-            from work.models.project import Role
-            has_save_query = Role.objects.filter(
-                member__user=request.user,
-                permissions__code='project.save_query'
-            ).exists()
-            if has_save_query:
+            if request.user.is_superuser or getattr(request.user, 'work_manager', False):
                 return True
-            try:
-                role2 = Role.objects.prefetch_related('permissions').get(pk=2)
-                return role2.permissions.filter(code='project.save_query').exists()
-            except Role.DoesNotExist:
-                return False
+            from work.models.project import Role
+            return Role.objects.filter(
+                member__user=request.user,
+                member__project__status='1',
+                permissions__code='project.save_query',
+            ).exists()
+
+        if request.user.is_superuser or getattr(request.user, 'work_manager', False):
+            return True
 
         return super().has_permission(request, view)
 
     def has_object_permission(self, request, view, obj):
         user = request.user
-        if user.is_superuser or getattr(user, 'work_manager', False):
-            return True
-
         project = self.extract_project(obj)
+        # 잠금보관('9') 및 닫힘('2') 쓰기 차단을 관리자 예외보다 선행 적용
         if project:
             if project.status == '9':
                 return False
             if project.status == '2' and request.method not in permissions.SAFE_METHODS:
                 return False
-            user_perms = set(project.get_user_permissions(user))
-        else:
-            from work.models.project import Role
-            user_perms = set(
-                Role.objects.filter(
-                    member__user=user
-                ).filter(
-                    permissions__code__in=['project.save_query', 'project.pub_query']
-                ).values_list('permissions__code', flat=True)
-            )
-            try:
-                role2 = Role.objects.prefetch_related('permissions').get(pk=2)
-                user_perms.update(role2.permissions.values_list('code', flat=True))
-            except Role.DoesNotExist:
-                pass
 
-        # 1. 조회 권한
-        if request.method in permissions.SAFE_METHODS:
-            if not obj.is_public and obj.user != user:
-                return False
+        if user.is_superuser or getattr(user, 'work_manager', False):
             return True
 
-        # 2. 수정 / 삭제 권한 (작성자 본인이거나 해당 권한을 보유한 경우 허용)
-        if obj.is_public:
-            return obj.user == user or 'project.pub_query' in user_perms
+        if project:
+            user_perms = set(project.get_user_permissions(user))
+            if request.method in permissions.SAFE_METHODS:
+                if not obj.is_public and obj.user_id != user.pk:
+                    return False
+                if obj.is_public and not project.is_public:
+                    return bool(user_perms) or project.members.filter(user=user).exists()
+                return True
+            if obj.is_public:
+                return obj.user_id == user.pk or 'project.pub_query' in user_perms
+            # 개인(비공개) 쿼리는 오직 작성자 본인만 수정/삭제 가능
+            return obj.user_id == user.pk
 
-        return obj.user == user or 'project.save_query' in user_perms
+        # 글로벌 쿼리 (project=None)
+        if request.method in permissions.SAFE_METHODS:
+            return obj.is_public or obj.user_id == user.pk
+        return obj.user_id == user.pk

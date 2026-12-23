@@ -2,12 +2,14 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.db import models
 from django.contrib.postgres.indexes import GinIndex
 from django.utils import timezone
 
 from _utils.file_cleanup import file_cleanup_signals
 from _utils.file_upload import get_news_file_path, populate_file_meta
+from work.models.issue import validate_work_upload_file
 from work.models.project import IssueProject, Member
 
 
@@ -43,7 +45,10 @@ class News(models.Model):
 
 class NewsFile(models.Model):
     news = models.ForeignKey(News, on_delete=models.CASCADE, default=None, verbose_name='공지', related_name='files')
-    file = models.FileField(upload_to=get_news_file_path, verbose_name='파일')
+    file = models.FileField(
+        upload_to=get_news_file_path, max_length=255,
+        validators=[validate_work_upload_file], verbose_name='파일',
+    )
     file_name = models.CharField('파일명', max_length=255, blank=True, db_index=True)
     file_type = models.CharField('타입', max_length=80, blank=True)
     file_size = models.PositiveBigIntegerField('사이즈', blank=True, null=True)
@@ -53,10 +58,20 @@ class NewsFile(models.Model):
                                 null=True, blank=True, verbose_name='등록자')
 
     def __str__(self):
-        return settings.MEDIA_URL
+        return self.file_name or (self.file.name if self.file else '')
 
     def save(self, *args, **kwargs):
-        populate_file_meta(self)
+        update_fields = kwargs.get('update_fields')
+        should_populate = False
+        if self.file and (update_fields is None or 'file' in update_fields):
+            if self._state.adding or not self.file_name or isinstance(getattr(self.file, '_file', None), UploadedFile):
+                should_populate = True
+            else:
+                prev_name = NewsFile.objects.filter(pk=self.pk).values_list('file', flat=True).first()
+                if prev_name != self.file.name:
+                    should_populate = True
+        if should_populate:
+            populate_file_meta(self)
         super().save(*args, **kwargs)
 
 
@@ -100,7 +115,7 @@ class NewsComment(models.Model):
 
 class Search(models.Model):
     member = models.ForeignKey(Member, on_delete=models.CASCADE, verbose_name='내 검색어')
-    offset = models.BigIntegerField('오프셋', default=False)  # 응답에서 이 결과 수를 건너뜁니다.(선택사항)
+    offset = models.BigIntegerField('오프셋', default=0)  # 응답에서 이 결과 수를 건너뜁니다.(선택사항)
     limit = models.PositiveIntegerField('응답결과 수', blank=True, null=True)  # 응답 결과 수 (선택사항)
     q = models.CharField('검색어', max_length=255, blank=True, default='', help_text='공백으로 구분된 여러 값을 지정할 수 있습니다.')
     scope = models.CharField('검색 범위 조건', max_length=1, choices=(('0', '모두'), ('1', '워크스페이스 내'), ('2', '하위 워크스페이스 포함')))

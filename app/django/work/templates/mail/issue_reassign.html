@@ -17,7 +17,7 @@
   <tr>
     <td colspan="2"
         style="padding: 18px 30px; font-family: Arial,sans-serif; color: rgb(0,0,0); font-size: 14px; line-height: 20px;">
-      <p style="margin: 0;">[{{ user.username }}]님이 <b>{{ instance.project }}</b> 프로젝트의 업무 [#{{ instance.pk }}] "{{ instance.subject }}"의 담당자를 [{{ old_assigned_to|default:"미배정" }}]에서 [{{ instance.assigned_to.username }}](으)로 변경하였습니다.</p>
+      <p style="margin: 0;">[{{ user.username }}]님이 <b>{{ instance.project }}</b> 프로젝트의 업무 [#{{ instance.pk }}] "{{ instance.subject }}"의 담당자를 [{{ old_assigned_to|default:"미배정" }}]에서 [{{ instance.assigned_to.username|default:"미배정" }}](으)로 변경하였습니다.</p>
     </td>
   </tr>
   <tr style="border-top:1px solid #999; border-bottom:1px solid #999; background: #eee; height: 50px;">
@@ -53,7 +53,7 @@
           </td>
           <td style="padding:10px 20px;font-family: Arial,sans-serif;color: rgb(0,0,0);font-size: 14px;line-height: 20px;">
               {% for file in instance.files.all %}
-                  - <a href="{{ settings.DOMAIN_HOST }}/media/{{ file.file }}">{{ file.file_name }}</a><br />
+                  - <a href="{{ file.file.url }}">{{ file.file_name }}</a><br />
               {% endfor %}
           </td>
       </tr>
@@ -114,7 +114,7 @@
   </tr>
   <tr style="border-top:1px solid #e2e2e2; border-bottom:1px solid #e2e2e2;">
     <td style="padding:10px 20px;font-family: Arial,sans-serif;color: rgb(0,0,0);font-size: 14px;line-height: 20px;">
-      <strong>등록자</strong>
+      <strong>수정자</strong>
     </td>
     <td style="padding:10px 20px;font-family: Arial,sans-serif;color: rgb(0,0,0);font-size: 14px;line-height: 20px;">
       <span><a href="mailto:{{ user.email }}">{{ user.username }} &lt;{{ user.email }}&gt;</a></span>

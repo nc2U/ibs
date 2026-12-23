@@ -82,7 +82,6 @@ class PdfExportMixin(LoginRequiredMixin, View):
         roots = []
         for candidate in (
             getattr(settings, 'STATIC_ROOT', None),
-            getattr(settings, 'MEDIA_ROOT', None),
             *(getattr(settings, 'STATICFILES_DIRS', ()) or ()),
         ):
             if candidate:

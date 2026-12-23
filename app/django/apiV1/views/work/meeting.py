@@ -1,19 +1,22 @@
 import logging
 
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django_filters.rest_framework import (
     FilterSet, CharFilter, BooleanFilter, NumberFilter, DateFromToRangeFilter
 )
-from rest_framework import viewsets, permissions
+from rest_framework import status, viewsets, permissions
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.response import Response
 
 from apiV1.pagination import PageNumberPaginationTwenty
+from apiV1.permissions._utils import _parse_bounded_int
 from apiV1.permissions.work_perms import ProjectPermission, MeetingPermission
 from apiV1.serializers.work.meeting import (
     MeetingCategorySerializer, MeetingSerializer, MeetingListSerializer, MeetingFileSerializer
 )
-from work.models.meeting import MeetingCategory, Meeting, MeetingFile
+from apiV1.views.work._common import _WorkModelErrorMixin, get_accessible_issue_project_ids
+from work.models.meeting import MeetingCategory, Meeting, MeetingFile, MeetingLink
 
 
 logger = logging.getLogger(__name__)
@@ -31,15 +34,19 @@ class MeetingCategoryFilter(FilterSet):
         if not value:
             return queryset
         if str(value).isdigit():
-            return queryset.filter(Q(project__isnull=True) | Q(project_id=int(value)))
+            pk = _parse_bounded_int(value)
+            if pk is None:
+                return queryset.filter(project__isnull=True)
+            return queryset.filter(Q(project__isnull=True) | Q(project_id=pk))
         return queryset.filter(Q(project__isnull=True) | Q(project__slug=value))
 
 
-class MeetingCategoryViewSet(viewsets.ModelViewSet):
-    queryset = MeetingCategory.objects.all()
+class MeetingCategoryViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = MeetingCategory.objects.exclude(project__status='9')
     serializer_class = MeetingCategorySerializer
     permission_classes = (permissions.IsAuthenticated, ProjectPermission)
     filterset_class = MeetingCategoryFilter
+    ordering_fields = ('id', 'project', 'name', 'order')
 
     @property
     def required_permission(self):
@@ -54,17 +61,13 @@ class MeetingCategoryViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset()
-
-        # 1. 슈퍼유저나 work_manager는 전체 조회 가능 (FilterSet에서 공용 + 해당 워크스페이스로 필터링)
         if user.is_superuser or getattr(user, 'work_manager', False):
             base_qs = queryset
         else:
-            # 2. 일반 사용자: 공용 카테고리 OR 공개 프로젝트 OR 사용자가 멤버인 프로젝트 카테고리
+            accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
             base_qs = queryset.filter(
-                Q(project__isnull=True) | Q(project__is_public=True) | Q(project__members__user=user)
+                Q(project__isnull=True) | Q(project_id__in=accessible_ids)
             ).distinct()
-
-        # 3. 정렬 및 최적화
         return base_qs.select_related('project').order_by('order', 'id')
 
 
@@ -139,12 +142,13 @@ class MeetingFilter(FilterSet):
         ).distinct()
 
 
-class MeetingViewSet(viewsets.ModelViewSet):
+class MeetingViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = Meeting.objects.all()
     serializer_class = MeetingSerializer
     permission_classes = (permissions.IsAuthenticated, MeetingPermission)
     pagination_class = PageNumberPaginationTwenty
     filterset_class = MeetingFilter
+    ordering_fields = ('id', 'meeting_date', 'status', 'is_confirmed', 'title', 'created', 'updated')
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -155,20 +159,16 @@ class MeetingViewSet(viewsets.ModelViewSet):
         user = self.request.user
         queryset = super().get_queryset().exclude(project__status='9')
 
-        # 1. 슈퍼유저나 work_manager는 전체 조회 가능
         if user.is_superuser or getattr(user, 'work_manager', False):
             base_qs = queryset
         else:
-            # 2. [M-1] 공개 프로젝트 OR 사용자가 멤버인 프로젝트 OR 작성자/참석자인 회의 조회 (AGENTS.md RLS 준수)
+            accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
             base_qs = queryset.filter(
-                Q(project__is_public=True)
-                | Q(project__members__user=user)
+                Q(project_id__in=accessible_ids)
                 | Q(creator=user)
                 | Q(attendees=user)
             ).distinct()
 
-        # 3. 성능 최적화: 목록 조회 시 필수 관계만, 상세 조회 시 파일/링크/연계업무까지 prefetch (비공개 연계업무 RLS 적용)
-        from django.db.models import Prefetch
         from apiV1.views.work.issue import build_issue_queryset
         from work.models.issue import Issue
 
@@ -176,11 +176,13 @@ class MeetingViewSet(viewsets.ModelViewSet):
             user, Issue.objects.select_related('assigned_to', 'project', 'status')
         )
         issues_prefetch = Prefetch('issues', queryset=visible_issues_qs)
+        files_prefetch = Prefetch('files', queryset=MeetingFile.objects.select_related('creator'))
+        links_prefetch = Prefetch('links', queryset=MeetingLink.objects.select_related('creator'))
 
-        base_qs = base_qs.select_related('project', 'category', 'creator', 'updater')
+        base_qs = base_qs.select_related('project', 'category__project', 'creator', 'updater')
         if self.action == 'list':
             return base_qs.prefetch_related('attendees', issues_prefetch)
-        return base_qs.prefetch_related('attendees', 'files', 'links', issues_prefetch)
+        return base_qs.prefetch_related('attendees', files_prefetch, links_prefetch, issues_prefetch)
 
     @property
     def required_permission(self):
@@ -199,40 +201,58 @@ class MeetingViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], url_path='ai-summarize')
     def ai_summarize(self, request):
-        """
-        클라이언트(웹/모바일)에서 업로드한 회의 음성 녹음 파일을 전달받아
-        Gemini 1.5 Flash를 통해 STT 및 회의록(제목, 카테고리, 의제, 본문, 결정사항, 액션아이템)을 추출합니다.
-        완료 후 서버의 임시 파일은 즉시 삭제되어 스토리지를 점유하지 않습니다.
-        """
+        """회의 음성 녹음 파일 기반 AI 회의록 구조화 추출 (50MB/오디오 MIME 검증)"""
+        from work.services.meeting_ai_service import (
+            ALLOWED_AUDIO_MIME_TYPES,
+            MAX_AUDIO_FILE_SIZE,
+            summarize_meeting_audio,
+        )
+
         audio_file = request.FILES.get('audio')
         if not audio_file:
-            from rest_framework.exceptions import ValidationError
             raise ValidationError({'audio': '음성 녹음 파일(audio)이 전송되지 않았습니다.'})
 
-        mime_type = audio_file.content_type or 'audio/webm'
+        file_size = getattr(audio_file, 'size', 0) or 0
+        if file_size > MAX_AUDIO_FILE_SIZE:
+            raise ValidationError({'audio': '음성 파일 크기는 50MB를 초과할 수 없습니다.'})
+
+        mime_type = (audio_file.content_type or 'audio/webm').split(';', 1)[0].strip().lower()
         if 'octet-stream' in mime_type:
-            # 확장자 기반 mime-type 추론
-            name_lower = audio_file.name.lower()
+            name_lower = (audio_file.name or '').lower()
             if name_lower.endswith('.m4a'):
                 mime_type = 'audio/mp4'
             elif name_lower.endswith('.mp3'):
                 mime_type = 'audio/mp3'
             elif name_lower.endswith('.wav'):
                 mime_type = 'audio/wav'
+            elif name_lower.endswith('.ogg'):
+                mime_type = 'audio/ogg'
             else:
                 mime_type = 'audio/webm'
 
+        if mime_type not in ALLOWED_AUDIO_MIME_TYPES:
+            raise ValidationError({'audio': f'허용되지 않는 음성 파일 형식({mime_type})입니다.'})
+
         try:
-            from work.services.meeting_ai_service import summarize_meeting_audio
-            audio_bytes = audio_file.read()
+            audio_bytes = audio_file.read(MAX_AUDIO_FILE_SIZE + 1)
+            if len(audio_bytes) > MAX_AUDIO_FILE_SIZE:
+                raise ValidationError({'audio': '음성 파일 크기는 50MB를 초과할 수 없습니다.'})
             summary_result = summarize_meeting_audio(audio_bytes, mime_type=mime_type)
             return Response(summary_result)
+        except ValidationError:
+            raise
+        except ValueError as exc:
+            raise ValidationError({'audio': str(exc)})
+        except RuntimeError:
+            logger.exception('AI 회의록 생성 중 외부 API 오류가 발생했습니다.')
+            return Response(
+                {'detail': 'AI 회의록 생성 중 외부 서비스 오류가 발생했습니다.'},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
         except Exception:
-            from rest_framework.exceptions import APIException
             logger.exception('AI 회의록 생성 중 내부 오류가 발생했습니다.')
             raise APIException('AI 회의록 생성 중 오류가 발생했습니다.')
         finally:
-            # 안전한 메모리/임시 파일 정리
             if hasattr(audio_file, 'close'):
                 audio_file.close()
 
@@ -258,10 +278,11 @@ class MeetingViewSet(viewsets.ModelViewSet):
         serializer.save(updater=self.request.user)
 
 
-class MeetingFileViewSet(viewsets.ModelViewSet):
+class MeetingFileViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = MeetingFile.objects.all()
     serializer_class = MeetingFileSerializer
     permission_classes = (permissions.IsAuthenticated, MeetingPermission)
+    ordering_fields = ('id', 'meeting', 'file_name', 'file_size', 'created')
 
     @property
     def required_permission(self):

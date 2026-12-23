@@ -1,19 +1,34 @@
+import json
 import logging
 from urllib.parse import urlparse
 
-from django.db import transaction, IntegrityError
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
 from _utils.file_service import FileService
 from accounts.models import User
+from apiV1.permissions._utils import _parse_bounded_int
 from apiV1.serializers.accounts import SimpleUserSerializer
 from apiV1.serializers.work.project import SimpleIssueProjectSerializer, TrackerInIssueProjectSerializer
-from work.models.issue import (IssueCategory, Tracker, IssueStatus, Workflow, CodeIssuePriority,
-                               Issue, IssueRelation, IssueFile, IssueLink, IssueComment)
+from work.models.issue import (
+    CodeIssuePriority,
+    Issue,
+    IssueCategory,
+    IssueComment,
+    IssueFile,
+    IssueLink,
+    IssueRelation,
+    IssueStatus,
+    Tracker,
+    Workflow,
+    validate_work_upload_file,
+)
 from work.models.meeting import Meeting
-from work.models.project import IssueProject, Member, Version, ProjectSubscription
+from work.models.project import IssueProject, Member, ProjectSubscription, Version
 
 
 logger = logging.getLogger(__name__)
@@ -29,8 +44,8 @@ def _validate_safe_http_url(raw_url: str) -> str:
             raise serializers.ValidationError({'links': '허용되지 않는 URL 스킴입니다. http:// 또는 https:// 링크만 등록할 수 있습니다.'})
         url = f'https://{url}'
         parsed = urlparse(url)
-    if parsed.scheme.lower() not in ('http', 'https'):
-        raise serializers.ValidationError({'links': '허용되지 않는 URL 스킴입니다. http:// 또는 https:// 링크만 등록할 수 있습니다.'})
+    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+        raise serializers.ValidationError({'links': '유효한 http:// 또는 https:// URL만 등록할 수 있습니다.'})
     return url
 
 
@@ -136,6 +151,32 @@ class IssueListSerializer(serializers.ModelSerializer):
                   'meeting', 'meeting_desc')
 
 
+    def to_representation(self, instance):
+        ret = super().to_representation(instance)
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if not user or not user.is_authenticated:
+            ret['watchers'] = []
+            return ret
+        if user.is_superuser or getattr(user, 'work_manager', False):
+            return ret
+        # 비공개 상위 업무 정보 마스킹
+        if instance.parent_id and instance.parent and instance.parent.is_private:
+            from apiV1.views.work._common import can_user_read_issue
+            if not can_user_read_issue(user, instance.parent):
+                ret['parent'] = None
+        # issue.watcher_read / 관련자 아닌 경우 watchers 마스킹 (prefetch 메모리 활용)
+        user_perms = instance.project.get_user_permissions(user)
+        if hasattr(instance, '_prefetched_objects_cache') and 'watchers' in instance._prefetched_objects_cache:
+            is_watcher = any(w.pk == user.pk for w in instance.watchers.all())
+        else:
+            is_watcher = instance.watchers.filter(pk=user.pk).exists()
+        is_related = user == instance.creator or user == instance.assigned_to or is_watcher
+        if not is_related and 'issue.watcher_read' not in user_perms:
+            ret['watchers'] = []
+        return ret
+
+
 class IssueSerializer(serializers.ModelSerializer):
     project = SimpleIssueProjectSerializer(read_only=True)
     tracker = TrackerInIssueProjectSerializer(read_only=True)
@@ -162,6 +203,7 @@ class IssueSerializer(serializers.ModelSerializer):
                   'expected_duration', 'expected_duration_display', 'start_date', 'due_date',
                   'done_ratio', 'closed', 'files', 'links', 'sub_issues', 'outgoing_relations', 'incoming_relation',
                   'creator', 'updater', 'created', 'updated', 'meeting', 'meeting_desc')
+        read_only_fields = ('closed', 'creator', 'updater', 'created', 'updated')
         extra_kwargs = {
             'start_date': {'required': False},
         }
@@ -213,17 +255,21 @@ class IssueSerializer(serializers.ModelSerializer):
         ret = super().to_representation(instance)
         user = self.context['request'].user
 
-        # 슈퍼유저나 work_manager는 패스
         if user.is_superuser or getattr(user, 'work_manager', False):
             return ret
 
-        # 해당 업무와 특별한 관계가 없고, 'issue.watcher_read' 권한도 없는 경우
+        # 비공개 상위 업무 정보 마스킹
+        if instance.parent_id and instance.parent and instance.parent.is_private:
+            from apiV1.views.work._common import can_user_read_issue
+            if not can_user_read_issue(user, instance.parent):
+                ret['parent'] = None
+
         user_perms = instance.project.get_user_permissions(user)
-        is_related = (
-                user == instance.creator or
-                user == instance.assigned_to or
-                instance.watchers.filter(pk=user.id).exists()
-        )
+        if hasattr(instance, '_prefetched_objects_cache') and 'watchers' in instance._prefetched_objects_cache:
+            is_watcher = any(w.pk == user.pk for w in instance.watchers.all())
+        else:
+            is_watcher = instance.watchers.filter(pk=user.id).exists()
+        is_related = user == instance.creator or user == instance.assigned_to or is_watcher
         if not is_related and 'issue.watcher_read' not in user_perms:
             ret['watchers'] = []
 
@@ -235,8 +281,11 @@ class IssueSerializer(serializers.ModelSerializer):
         # 1. 담당자(assigned_to) 멤버십 및 assignable 권한 검증
         assigned_to_id = self.initial_data.get('assigned_to', None)
         if assigned_to_id:
+            parsed_assigned = _parse_bounded_int(assigned_to_id)
+            if parsed_assigned is None:
+                raise serializers.ValidationError({'assigned_to': '유효하지 않은 사용자 ID입니다.'})
             try:
-                assigned_user = User.objects.get(pk=assigned_to_id)
+                assigned_user = User.objects.get(pk=parsed_assigned)
             except User.DoesNotExist:
                 raise serializers.ValidationError({'assigned_to': '존재하지 않는 사용자입니다.'})
 
@@ -288,18 +337,19 @@ class IssueSerializer(serializers.ModelSerializer):
             assigned_to = self.instance.assigned_to
             user_perms = project.get_user_permissions(user)
 
-            # 1. 요청으로 들어온 watchers 목록과 del_watcher 파싱
-            req_watchers = []
-            if hasattr(self.initial_data, 'getlist'):
-                req_watchers = self.initial_data.getlist('watchers')
-            else:
-                req_watchers = self.initial_data.get('watchers', [])
+            # 1. 요청으로 들어온 watchers / add_watchers (및 [] 변형) 통합 파싱
+            req_watchers = (
+                self._extract_initial_list(self.initial_data, 'add_watchers')
+                + self._extract_initial_list(self.initial_data, 'add_watchers[]')
+                + self._extract_initial_list(self.initial_data, 'watchers')
+                + self._extract_initial_list(self.initial_data, 'watchers[]')
+            )
 
             del_watcher = self.initial_data.get('del_watcher', None)
 
-            # ID 리스트 추출
-            req_watcher_ids = [int(w) for w in req_watchers if str(w).isdigit()]
-            del_watcher_id = int(del_watcher) if del_watcher and str(del_watcher).isdigit() else None
+            req_watcher_ids = [_parse_bounded_int(w) for w in req_watchers]
+            req_watcher_ids = [wid for wid in req_watcher_ids if wid is not None]
+            del_watcher_id = _parse_bounded_int(del_watcher) if del_watcher else None
 
             # 2. 정밀 대조: 이미 등록되어 있는 관람자를 제외한 '진짜 신규 추가 유저' 목록만 추출
             existing_watcher_ids = set(self.instance.watchers.values_list('id', flat=True))
@@ -442,16 +492,31 @@ class IssueSerializer(serializers.ModelSerializer):
             except (Meeting.DoesNotExist, ValueError, TypeError):
                 pass
 
-        fixed_version = self.initial_data.get('fixed_version')
-        fixed_version = fixed_version if fixed_version else None
+        fixed_version_raw = self.initial_data.get('fixed_version')
+        fixed_version = _parse_bounded_int(fixed_version_raw) if fixed_version_raw else None
+        if fixed_version_raw and fixed_version is None:
+            raise serializers.ValidationError({'fixed_version': '유효하지 않은 목표 단계 ID입니다.'})
         assigned_to_val = self.initial_data.get('assigned_to', None)
+        assigned_pk = _parse_bounded_int(assigned_to_val) if assigned_to_val else None
+        if assigned_to_val and assigned_pk is None:
+            raise serializers.ValidationError({'assigned_to': '유효하지 않은 사용자 ID입니다.'})
         try:
-            assigned_to = User.objects.get(pk=assigned_to_val) if assigned_to_val else None
-        except (User.DoesNotExist, ValueError, TypeError):
+            assigned_to = User.objects.get(pk=assigned_pk) if assigned_pk else None
+        except User.DoesNotExist:
             raise serializers.ValidationError({'assigned_to': '존재하지 않는 사용자입니다.'})
 
-        parent_id = self.initial_data.get('parent', None)
-        parent = Issue.objects.filter(pk=parent_id).first() if parent_id else None
+        parent_raw = self.initial_data.get('parent', None)
+        parent = None
+        if parent_raw:
+            parent_pk = _parse_bounded_int(parent_raw)
+            if parent_pk is None:
+                raise serializers.ValidationError({'parent': '유효하지 않은 상위 업무 ID입니다.'})
+            parent = Issue.objects.select_related('project').filter(pk=parent_pk).first()
+            if not parent:
+                raise serializers.ValidationError({'parent': '존재하지 않는 상위 업무입니다.'})
+            from apiV1.views.work._common import can_user_read_issue
+            if not can_user_read_issue(self.context['request'].user, parent):
+                raise PermissionDenied('지정된 상위 업무에 접근할 권한이 없습니다.')
 
         try:
             issue = Issue.objects.create(project=project,
@@ -465,33 +530,49 @@ class IssueSerializer(serializers.ModelSerializer):
         except DjangoValidationError as e:
             raise serializers.ValidationError(e.message_dict if hasattr(e, 'message_dict') else e.messages)
 
-        # Set the watchers of the instance to the list of watchers
         creator = self.context['request'].user
         profile = getattr(creator, 'profile', None)
         auto_watch_created = getattr(profile, 'auto_watch_created', True) if profile else True
         if auto_watch_created:
             issue.watchers.add(creator.pk)
 
-        # Apply Project Subscriptions
-        sub_user_ids = ProjectSubscription.objects.filter(project=project).values_list('user_id', flat=True)
+        # Apply Project Subscriptions (비공개 업무는 열람 권한이 있는 구독자만 추가)
+        sub_users = list(
+            User.objects.filter(
+                pk__in=ProjectSubscription.objects.filter(project=project).values_list('user_id', flat=True),
+                is_active=True,
+            )
+        )
+        if issue.is_private:
+            from apiV1.views.work._common import can_user_read_issue
+            sub_user_ids = [u.pk for u in sub_users if can_user_read_issue(u, issue)]
+        else:
+            sub_user_ids = [u.pk for u in sub_users]
         if sub_user_ids:
             issue.watchers.add(*sub_user_ids)
 
-        # Apply Assignee Auto-watch Preference
         if assigned_to:
             assignee_profile = getattr(assigned_to, 'profile', None)
             auto_watch_assigned = getattr(assignee_profile, 'auto_watch_assigned', True) if assignee_profile else True
             if auto_watch_assigned:
                 issue.watchers.add(assigned_to)
 
-        if hasattr(self.initial_data, 'getlist'):
-            watchers = self.initial_data.getlist('watchers')
-        else:
-            watchers = self.initial_data.get('watchers', [])
-
-        if watchers:
-            for watcher in watchers:
-                issue.watchers.add(watcher)
+        raw_watchers = (
+            self._extract_initial_list(self.initial_data, 'watchers')
+            + self._extract_initial_list(self.initial_data, 'watchers[]')
+        )
+        if raw_watchers:
+            watcher_ids = [_parse_bounded_int(w) for w in raw_watchers]
+            watcher_ids = [wid for wid in watcher_ids if wid is not None]
+            other_watcher_ids = [wid for wid in watcher_ids if wid != creator.pk]
+            if other_watcher_ids and not (creator.is_superuser or getattr(creator, 'work_manager', False)):
+                prj_perms = project.get_user_permissions(creator)
+                if 'issue.watcher_create' not in prj_perms:
+                    raise PermissionDenied('다른 사용자를 관람자로 추가할 권한이 없습니다.')
+            if watcher_ids:
+                valid_wids = list(User.objects.filter(pk__in=watcher_ids).values_list('pk', flat=True))
+                if valid_wids:
+                    issue.watchers.add(*valid_wids)
         # File 처리
         FileService.manage_files(
             instance=issue,
@@ -518,17 +599,29 @@ class IssueSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         from django.core.exceptions import ValidationError as DjangoValidationError
 
+        creator = self.context['request'].user if 'request' in self.context else None
+
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         if self.initial_data.get('project', None):
             project_val = self.initial_data.get('project', None)
             try:
                 if isinstance(project_val, int) or (isinstance(project_val, str) and str(project_val).isdigit()):
-                    instance.project = IssueProject.objects.get(pk=int(project_val))
+                    parsed_proj = _parse_bounded_int(project_val)
+                    if parsed_proj is None:
+                        raise IssueProject.DoesNotExist
+                    target_project = IssueProject.objects.get(pk=parsed_proj)
                 else:
-                    instance.project = IssueProject.objects.get(slug=project_val)
+                    target_project = IssueProject.objects.get(slug=project_val)
             except (IssueProject.DoesNotExist, ValueError, TypeError):
                 raise serializers.ValidationError({'project': '존재하지 않는 프로젝트입니다.'})
+            if target_project.pk != instance.project_id:
+                if target_project.status in ('2', '9'):
+                    raise PermissionDenied('닫힘 또는 잠금보관 상태의 워크스페이스로 업무를 이동할 수 없습니다.')
+                if creator and not (creator.is_superuser or getattr(creator, 'work_manager', False)):
+                    if 'issue.create' not in target_project.get_user_permissions(creator):
+                        raise PermissionDenied('대상 워크스페이스로 업무를 이동할 권한이 없습니다.')
+                instance.project = target_project
         if self.initial_data.get('tracker'):
             try:
                 instance.tracker = Tracker.objects.get(pk=self.initial_data.get('tracker'))
@@ -558,10 +651,22 @@ class IssueSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({'fixed_version': '존재하지 않는 목표 단계입니다.'})
 
         if 'parent' in self.initial_data:
-            parent_id = self.initial_data.get('parent', None)
-            if parent_id and str(parent_id) == str(instance.pk):
-                raise serializers.ValidationError({'parent': '자기 자신을 상위 업무로 지정할 수 없습니다.'})
-            instance.parent = Issue.objects.filter(pk=parent_id).first() if parent_id else None
+            parent_raw = self.initial_data.get('parent', None)
+            if parent_raw:
+                parent_pk = _parse_bounded_int(parent_raw)
+                if parent_pk is None:
+                    raise serializers.ValidationError({'parent': '유효하지 않은 상위 업무 ID입니다.'})
+                if parent_pk == instance.pk:
+                    raise serializers.ValidationError({'parent': '자기 자신을 상위 업무로 지정할 수 없습니다.'})
+                parent_obj = Issue.objects.select_related('project').filter(pk=parent_pk).first()
+                if not parent_obj:
+                    raise serializers.ValidationError({'parent': '존재하지 않는 상위 업무입니다.'})
+                from apiV1.views.work._common import can_user_read_issue
+                if creator and not can_user_read_issue(creator, parent_obj):
+                    raise PermissionDenied('지정된 상위 업무에 접근할 권한이 없습니다.')
+                instance.parent = parent_obj
+            else:
+                instance.parent = None
 
         # 하위 업무 연결 해제(del_child) 처리
         del_child = self.initial_data.get('del_child', None)
@@ -617,9 +722,17 @@ class IssueSerializer(serializers.ModelSerializer):
         # Link 처리 (기존 수정/삭제 & 신규 추가)
         links_data = self._extract_initial_list(self.initial_data, 'links')
         for link_str in links_data:
-            import json
-            link_data = json.loads(link_str) if isinstance(link_str, str) else link_str
-            link_pk = link_data.get('pk')
+            if not link_str:
+                continue
+            try:
+                link_data = json.loads(link_str) if isinstance(link_str, str) else link_str
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(link_data, dict):
+                continue
+            link_pk = _parse_bounded_int(link_data.get('pk'))
+            if link_pk is None:
+                continue
             if link_data.get('del'):
                 IssueLink.objects.filter(pk=link_pk, issue=instance).delete()
             else:
@@ -721,6 +834,10 @@ class IssueRelationSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         user = getattr(request, 'user', None)
         if user and user.is_authenticated and not (user.is_superuser or getattr(user, 'work_manager', False)):
+            if source.project.status in ('2', '9') or target.project.status in ('2', '9'):
+                raise PermissionDenied('닫힘 또는 잠금보관 상태의 워크스페이스 업무는 연결할 수 없습니다.')
+            if 'issue.rel_manage' not in source.project.get_user_permissions(user):
+                raise PermissionDenied('선행 업무 워크스페이스의 관계 관리 권한이 없습니다.')
             from apiV1.views.work.issue import build_issue_queryset
             accessible_qs = build_issue_queryset(user)
             if not accessible_qs.filter(pk=source.pk).exists():
@@ -732,7 +849,8 @@ class IssueRelationSerializer(serializers.ModelSerializer):
             return IssueRelation.objects.create(
                 source=source,
                 target=target,
-                delay=validated_data.get('delay')
+                delay=validated_data.get('delay'),
+                creator=validated_data.get('creator') or user,
             )
         except DjangoValidationError as e:
             raise serializers.ValidationError(e.message_dict if hasattr(e, 'message_dict') else e.messages)
@@ -754,6 +872,19 @@ class IssueFileSerializer(serializers.ModelSerializer):
     class Meta:
         model = IssueFile
         fields = ('pk', 'issue', 'file', 'description', 'created')
+        read_only_fields = ('created',)
+
+    def validate_file(self, value):
+        try:
+            validate_work_upload_file(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'issue' in attrs and attrs['issue'].pk != self.instance.issue_id:
+            raise serializers.ValidationError({'issue': '첨부파일의 소속 업무는 변경할 수 없습니다.'})
+        return attrs
 
 
 class IssueCommentSerializer(serializers.ModelSerializer):
@@ -763,17 +894,27 @@ class IssueCommentSerializer(serializers.ModelSerializer):
     class Meta:
         model = IssueComment
         fields = ('pk', 'issue', 'content', 'is_private', 'is_blocked', 'created', 'updated', 'creator')
+        read_only_fields = ('is_blocked', 'created', 'updated', 'creator')
 
     @transaction.atomic
     def create(self, validated_data):
-        issue_pk = self.initial_data.get('issue')
+        issue_pk = _parse_bounded_int(self.initial_data.get('issue'))
+        if issue_pk is None:
+            raise serializers.ValidationError({'issue': '유효하지 않은 업무 ID입니다.'})
         try:
             issue = Issue.objects.select_related('project').get(pk=issue_pk)
-        except (Issue.DoesNotExist, ValueError, TypeError):
+        except Issue.DoesNotExist:
             raise serializers.ValidationError({'issue': '존재하지 않는 업무입니다.'})
 
         request = self.context.get('request')
         user = getattr(request, 'user', None)
+        if issue.project.status in ('2', '9'):
+            raise PermissionDenied('닫힘 또는 잠금보관 상태의 워크스페이스에는 댓글을 작성할 수 없습니다.')
+        if user and user.is_authenticated:
+            from apiV1.views.work._common import can_user_read_issue
+            if not can_user_read_issue(user, issue):
+                raise PermissionDenied('해당 업무에 접근할 권한이 없습니다.')
+
         is_private = validated_data.get('is_private', False)
         if is_private and user and not (user.is_superuser or getattr(user, 'work_manager', False)):
             user_perms = issue.project.get_user_permissions(user)
@@ -809,13 +950,26 @@ class IssueCommentSerializer(serializers.ModelSerializer):
 
 
 class TrackerSerializer(serializers.ModelSerializer):
-    projects = SimpleIssueProjectSerializer(many=True, read_only=True)
+    projects = serializers.SerializerMethodField(read_only=True)
     creator = SimpleUserSerializer(read_only=True)
 
     class Meta:
         model = Tracker
         fields = ('pk', 'name', 'description', 'is_for_dev_project', 'is_in_roadmap', 'default_status',
                   'projects', 'order', 'creator', 'created', 'updated')
+
+    def get_projects(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        qs = obj.projects.exclude(status='9').filter(is_hidden=False)
+        if user and user.is_authenticated:
+            if not (user.is_superuser or getattr(user, 'work_manager', False)):
+                from apiV1.views.work._common import get_accessible_issue_project_ids
+                accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
+                qs = qs.filter(pk__in=accessible_ids)
+        else:
+            qs = qs.filter(is_public=True)
+        return SimpleIssueProjectSerializer(qs, many=True).data
 
 
 class IssueCategorySerializer(serializers.ModelSerializer):
@@ -882,32 +1036,36 @@ class IssueCategorySerializer(serializers.ModelSerializer):
             project_slug = project_slug.get('pk') or project_slug.get('slug')
         try:
             if isinstance(project_slug, int) or (isinstance(project_slug, str) and project_slug.isdigit()):
-                project = IssueProject.objects.get(pk=int(project_slug))
+                pk = _parse_bounded_int(project_slug)
+                if pk is None:
+                    raise IssueProject.DoesNotExist
+                project = IssueProject.objects.get(pk=pk)
             else:
                 project = IssueProject.objects.get(slug=project_slug)
-        except IssueProject.DoesNotExist:
+        except (IssueProject.DoesNotExist, ValueError, TypeError):
             raise serializers.ValidationError({'project': 'Project does not exist'})
 
-        category = IssueCategory.objects.create(**validated_data, project=project)
-        return category
+        return IssueCategory.objects.create(**validated_data, project=project)
 
     @transaction.atomic
     def update(self, instance, validated_data):
-        instance = super().update(instance, validated_data)
         project_slug = self.initial_data.get('project')
         if isinstance(project_slug, dict):
             project_slug = project_slug.get('pk') or project_slug.get('slug')
         if project_slug:
             try:
                 if isinstance(project_slug, int) or (isinstance(project_slug, str) and project_slug.isdigit()):
-                    project = IssueProject.objects.get(pk=int(project_slug))
+                    pk = _parse_bounded_int(project_slug)
+                    if pk is None:
+                        raise IssueProject.DoesNotExist
+                    target_project = IssueProject.objects.get(pk=pk)
                 else:
-                    project = IssueProject.objects.get(slug=project_slug)
-                instance.project = project
-                instance.save()
-            except IssueProject.DoesNotExist:
+                    target_project = IssueProject.objects.get(slug=project_slug)
+            except (IssueProject.DoesNotExist, ValueError, TypeError):
                 raise serializers.ValidationError({'project': 'Project does not exist'})
-        return instance
+            if target_project.pk != instance.project_id:
+                raise serializers.ValidationError({'project': '범주의 소속 워크스페이스는 변경할 수 없습니다.'})
+        return super().update(instance, validated_data)
 
 
 class IssueCountByTrackerSerializer(serializers.ModelSerializer):

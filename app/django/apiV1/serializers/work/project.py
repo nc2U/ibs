@@ -2,7 +2,8 @@ import re
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
+from rest_framework.exceptions import PermissionDenied
 from django.db.models import Q
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -239,7 +240,7 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
     project = serializers.PrimaryKeyRelatedField(read_only=True)
     parent_name = serializers.SerializerMethodField(read_only=True)
     status_display = serializers.SerializerMethodField(read_only=True)
-    ancestors = SimpleIssueProjectSerializer(source='get_ancestors', many=True, read_only=True)
+    ancestors = serializers.SerializerMethodField(read_only=True)
     module = ModuleInIssueProjectSerializer(read_only=True)
     all_members = MemberInIssueProjectSerializer(many=True, read_only=True)
     members = MemberInIssueProjectSerializer(many=True, read_only=True)
@@ -305,15 +306,33 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
     def get_status_display(obj):
         return obj.get_status_display()
 
-    @staticmethod
-    def get_versions(obj):
-        # 모든 상태의 버전을 포함.
-        # VersionManager의 accessible_from을 사용.
-        versions = Version.objects.accessible_from(obj)
+    def get_ancestors(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        qs = obj.get_ancestors()
+        if not (user and user.is_authenticated and (user.is_superuser or getattr(user, 'work_manager', False))):
+            qs = qs.exclude(status='9')
+            if user and user.is_authenticated:
+                qs = qs.filter(Q(is_public=True) | Q(members__user=user)).distinct()
+            else:
+                qs = qs.filter(is_public=True)
+        return SimpleIssueProjectSerializer(qs, many=True).data
+
+    def get_versions(self, obj):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        versions = Version.objects.accessible_from(obj).exclude(project__status='9')
+        if not (user and user.is_authenticated and (user.is_superuser or getattr(user, 'work_manager', False))):
+            if user and user.is_authenticated:
+                versions = versions.filter(
+                    Q(project__is_public=True) | Q(project__members__user=user)
+                ).distinct()
+            else:
+                versions = versions.filter(project__is_public=True)
         return VersionInIssueProjectSerializer(versions, many=True).data
 
     def get_sub_projects(self, obj):
-        sub_projects = obj.issueproject_set.exclude(status='9')
+        sub_projects = obj.issueproject_set.exclude(status='9').filter(is_hidden=False)
         request = self.context.get('request')
         user = getattr(request, 'user', None) if request else None
         if user and user.is_authenticated:
@@ -321,8 +340,6 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
                 sub_projects = sub_projects.filter(Q(is_public=True) | Q(members__user=user)).distinct()
         else:
             sub_projects = sub_projects.filter(is_public=True)
-        # Create a new serializer class without the 'my_perms' field to avoid recursion bloat if needed,
-        # but for now reusing ListSerializer is fine as it's meant for tree view
         return IssueProjectListSerializer(sub_projects, many=True, read_only=True, context=self.context).data
 
     def get_parent_visible(self, obj):
@@ -330,7 +347,12 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
 
     @transaction.atomic
     def create(self, validated_data):
-        # validated_data에서 추가 필드 추출
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        is_superuser = bool(user and user.is_authenticated and user.is_superuser)
+        if not is_superuser and validated_data.get('type') == '1':
+            raise PermissionDenied('본사관리(type=1) 워크스페이스는 슈퍼유저만 생성할 수 있습니다.')
+
         module_values = {
             'meeting': validated_data.pop('meeting', True),
             'issue': validated_data.pop('issue', True),
@@ -345,27 +367,22 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
         except DjangoValidationError as exc:
             raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
 
-        # 권한 검증 서비스 호출 및 모듈 생성
         module_fields = ['meeting', 'issue', 'news', 'document', 'forum', 'calendar']
         has_custom_module = any(
             field in self.initial_data and module_values[field] is not True
             for field in module_fields
         )
         if any(field in self.initial_data for field in module_fields):
-            request = self.context.get('request')
             if request and has_custom_module:
-                user = request.user
                 if not (user.is_superuser or getattr(user, 'work_manager', False)):
                     if project.parent:
                         PermissionService.check_module_permission(user, project.parent)
                     elif not Member.objects.filter(
                         user=user, roles__permissions__code='project.module'
-                    ).exists():
-                        raise serializers.PermissionDenied("모듈을 수정할 권한이 없습니다.")
-
+                    ).exclude(project__status__in=('2', '9')).exists():
+                        raise PermissionDenied("모듈을 수정할 권한이 없습니다.")
             Module.objects.create(project=project, **module_values)
         else:
-            # 기본값으로 모듈 생성
             Module.objects.create(project=project)
 
         if hasattr(self.initial_data, 'getlist'):
@@ -376,15 +393,34 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
             trackers = self.initial_data.get('trackers')
 
         if allowed_roles:
-            project.allowed_roles.set(allowed_roles)
+            parsed_role_ids = [int(r) for r in allowed_roles if str(r).isdigit()]
+            role_qs = Role.objects.filter(pk__in=parsed_role_ids)
+            if not is_superuser and role_qs.filter(Q(is_confidential=True) | Q(category='ibs_hq_manage')).exists():
+                raise PermissionDenied('보안 격리 또는 본사 관리 역할은 슈퍼유저만 지정할 수 있습니다.')
+            project.allowed_roles.set(role_qs)
         if trackers:
-            project.trackers.set(trackers)
+            parsed_tracker_ids = [int(t) for t in trackers if str(t).isdigit()]
+            project.trackers.set(parsed_tracker_ids)
 
         return project
 
     @transaction.atomic
     def update(self, instance, validated_data):
-        # 1. validated_data에서 모듈 필드 추출
+        request = self.context.get('request')
+        user = getattr(request, 'user', None) if request else None
+        is_superuser = bool(user and user.is_authenticated and user.is_superuser)
+
+        if 'slug' in validated_data and validated_data['slug'] != instance.slug:
+            raise serializers.ValidationError({'slug': '워크스페이스 식별자는 저장 후 변경할 수 없습니다.'})
+        if 'status' in self.initial_data and str(self.initial_data.get('status')) != str(instance.status):
+            if not (user and user.is_authenticated and (user.is_superuser or getattr(user, 'work_manager', False))):
+                raise serializers.ValidationError({'status': '워크스페이스 상태는 전용 액션(닫기/잠금)을 통해서만 변경할 수 있습니다.'})
+        if not is_superuser:
+            if 'type' in validated_data and validated_data['type'] != instance.type:
+                raise PermissionDenied('워크스페이스 유형은 슈퍼유저만 변경할 수 있습니다.')
+            if 'company' in validated_data and validated_data['company'].pk != instance.company_id:
+                raise PermissionDenied('워크스페이스 소속 회사는 슈퍼유저만 변경할 수 있습니다.')
+
         module_updates = {
             'meeting': validated_data.pop('meeting', None),
             'issue': validated_data.pop('issue', None),
@@ -394,7 +430,6 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
             'calendar': validated_data.pop('calendar', None),
         }
 
-        # 2. 모듈 업데이트 (실제 변경이 있을 때만 권한 검증 포함)
         module_fields = ['meeting', 'issue', 'news', 'document', 'forum', 'calendar']
         if any(field in self.initial_data for field in module_fields):
             try:
@@ -407,38 +442,29 @@ class IssueProjectSerializer(ProjectPermissionMixin, serializers.ModelSerializer
                 for field in module_fields
             )
             if module_changed:
-                request = self.context.get('request')
                 if request:
                     PermissionService.check_module_permission(request.user, instance)
-
                 for field, val in module_updates.items():
                     if val is not None:
                         setattr(module, field, val)
                 module.save()
 
-        # 3. initial_data를 사용하여 M2M 관계 업데이트
         if hasattr(self.initial_data, 'getlist'):
-            allowed_roles = self.initial_data.getlist('allowed_roles')
-            trackers = self.initial_data.getlist('trackers')
+            allowed_roles = self.initial_data.getlist('allowed_roles') if 'allowed_roles' in self.initial_data else None
+            trackers = self.initial_data.getlist('trackers') if 'trackers' in self.initial_data else None
         else:
             allowed_roles = self.initial_data.get('allowed_roles')
             trackers = self.initial_data.get('trackers')
 
         if allowed_roles is not None:
-            instance.allowed_roles.set(allowed_roles)
+            parsed_role_ids = [int(r) for r in allowed_roles if str(r).isdigit()]
+            role_qs = Role.objects.filter(pk__in=parsed_role_ids)
+            if not is_superuser and role_qs.filter(Q(is_confidential=True) | Q(category='ibs_hq_manage')).exists():
+                raise PermissionDenied('보안 격리 또는 본사 관리 역할은 슈퍼유저만 지정할 수 있습니다.')
+            instance.allowed_roles.set(role_qs)
         if trackers is not None:
-            instance.trackers.set(trackers)
-
-        req_status = self.initial_data.get('status', instance.status)
-        if req_status != instance.status:
-            if req_status not in {'1', '2', '9'}:
-                raise serializers.ValidationError({'status': '유효하지 않은 상태 값입니다.'})
-            request = self.context.get('request')
-            user = getattr(request, 'user', None)
-            is_admin = bool(user and (user.is_superuser or getattr(user, 'work_manager', False)))
-            if (req_status == '9' or instance.status == '9') and not is_admin:
-                raise serializers.ValidationError({'status': '잠금보관 상태 변경은 관리자만 수행할 수 있습니다.'})
-            validated_data['status'] = req_status
+            parsed_tracker_ids = [int(t) for t in trackers if str(t).isdigit()]
+            instance.trackers.set(parsed_tracker_ids)
 
         try:
             return super().update(instance, validated_data)
@@ -451,6 +477,11 @@ class ModuleSerializer(serializers.ModelSerializer):
         model = Module
         fields = ('pk', 'project', 'meeting', 'issue', 'news', 'document',
                   'forum', 'calendar')
+
+    def validate(self, attrs):
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '모듈의 소속 워크스페이스는 변경할 수 없습니다.'})
+        return attrs
 
 
 class RoleSerializer(serializers.ModelSerializer):
@@ -536,12 +567,13 @@ class MemberSerializer(serializers.ModelSerializer):
         user = getattr(request, 'user', None)
         if user and user.is_authenticated and user.is_superuser:
             return
-        if any(r.is_confidential for r in roles):
-            raise serializers.ValidationError({'role_ids': '보안 격리 역할은 슈퍼유저만 부여할 수 있습니다.'})
+        if any(r.is_confidential or r.category == 'ibs_hq_manage' for r in roles):
+            raise serializers.ValidationError({'role_ids': '보안 격리 또는 본사 관리 역할은 슈퍼유저만 부여할 수 있습니다.'})
         allowed_ids = set(project.allowed_roles.values_list('pk', flat=True))
         if allowed_ids and any(r.pk not in allowed_ids for r in roles):
             raise serializers.ValidationError({'role_ids': '이 워크스페이스에서 허용되지 않은 역할이 포함되어 있습니다.'})
 
+    @transaction.atomic
     def create(self, validated_data):
         slug = validated_data.pop('slug', None)
         roles = validated_data.pop('roles', [])
@@ -553,6 +585,9 @@ class MemberSerializer(serializers.ModelSerializer):
         except IssueProject.DoesNotExist:
             raise serializers.ValidationError({'slug': '존재하지 않는 워크스페이스입니다.'})
 
+        if project.status in ('2', '9'):
+            raise PermissionDenied('닫힘 또는 잠금보관 상태의 워크스페이스에는 구성원을 추가할 수 없습니다.')
+
         target_user = validated_data.get('user')
         if not target_user:
             raise serializers.ValidationError({'user_id': '사용자를 선택해야 합니다.'})
@@ -561,23 +596,30 @@ class MemberSerializer(serializers.ModelSerializer):
 
         self._validate_roles_for_project(project, roles)
 
-        member = Member.objects.create(project=project, **validated_data)
+        try:
+            member = Member.objects.create(project=project, **validated_data)
+        except IntegrityError:
+            raise serializers.ValidationError({'user_id': '이미 이 워크스페이스에 등록된 구성원입니다.'})
 
         if roles:
             member.roles.set(roles)
         return member
 
+    @transaction.atomic
     def update(self, instance, validated_data):
-        roles = validated_data.pop('roles', None)
+        request = self.context.get('request')
+        actor = getattr(request, 'user', None)
+        is_superuser = bool(actor and actor.is_authenticated and actor.is_superuser)
 
+        if 'user' in validated_data and validated_data['user'].pk != instance.user_id:
+            raise serializers.ValidationError({'user_id': '구성원의 사용자는 변경할 수 없습니다.'})
+
+        if not is_superuser and instance.roles.filter(is_confidential=True).exists():
+            raise PermissionDenied('보안 격리 역할을 보유한 구성원은 슈퍼유저만 수정할 수 있습니다.')
+
+        roles = validated_data.pop('roles', None)
         if roles is not None:
             self._validate_roles_for_project(instance.project, roles)
-
-        # 유저 업데이트가 필요한 경우 처리
-        if 'user' in validated_data:
-            instance.user = validated_data['user']
-
-        if roles is not None:
             instance.roles.set(roles)
 
         instance.save()

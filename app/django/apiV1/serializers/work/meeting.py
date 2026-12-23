@@ -2,12 +2,13 @@ import logging
 import json
 from urllib.parse import urlparse
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import serializers
 
 from apiV1.serializers.accounts import SimpleUserSerializer
 from apiV1.serializers.work.project import SimpleIssueProjectSerializer
-from work.models.issue import Issue
+from work.models.issue import Issue, validate_work_upload_file
 from work.models.meeting import MeetingCategory, Meeting, MeetingFile, MeetingLink
 from _utils.file_service import FileService
 
@@ -25,8 +26,8 @@ def _validate_safe_meeting_url(raw_url: str) -> str:
             raise serializers.ValidationError({'links': '허용되지 않는 URL 스킴입니다. http:// 또는 https:// 링크만 등록할 수 있습니다.'})
         url = f'https://{url}'
         parsed = urlparse(url)
-    if parsed.scheme.lower() not in ('http', 'https'):
-        raise serializers.ValidationError({'links': '허용되지 않는 URL 스킴입니다. http:// 또는 https:// 링크만 등록할 수 있습니다.'})
+    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+        raise serializers.ValidationError({'links': '유효한 http:// 또는 https:// URL만 등록할 수 있습니다.'})
     return url
 
 
@@ -37,6 +38,14 @@ class MeetingCategorySerializer(serializers.ModelSerializer):
         model = MeetingCategory
         fields = ('pk', 'project', 'project_slug', 'name', 'color', 'order')
 
+    def validate(self, attrs):
+        if self.instance and 'project' in attrs:
+            new_proj = attrs['project']
+            new_proj_id = new_proj.pk if new_proj else None
+            if new_proj_id != self.instance.project_id:
+                raise serializers.ValidationError({'project': '회의 카테고리의 소속 워크스페이스는 변경할 수 없습니다.'})
+        return attrs
+
 
 class MeetingFileSerializer(serializers.ModelSerializer):
     creator = SimpleUserSerializer(read_only=True)
@@ -45,6 +54,19 @@ class MeetingFileSerializer(serializers.ModelSerializer):
         model = MeetingFile
         fields = ('pk', 'meeting', 'file', 'file_name', 'file_type',
                   'file_size', 'description', 'created', 'creator')
+        read_only_fields = ('file_name', 'file_type', 'file_size', 'created', 'creator')
+
+    def validate_file(self, value):
+        try:
+            validate_work_upload_file(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'meeting' in attrs and attrs['meeting'].pk != self.instance.meeting_id:
+            raise serializers.ValidationError({'meeting': '첨부파일의 소속 회의록은 변경할 수 없습니다.'})
+        return attrs
 
 
 class MeetingLinkSerializer(serializers.ModelSerializer):
@@ -113,15 +135,12 @@ class MeetingSerializer(serializers.ModelSerializer):
                   'attendees', 'attendees_desc', 'attendees_count',
                   'other_attendees', 'other_attendees_list', 'other_attendees_count', 'total_attendees_count',
                   'files', 'links', 'issues', 'created', 'updated', 'creator', 'updater')
+        # is_confirmed 변경은 confirm 전용 액션(meeting.confirm 권한)으로만 허용
+        read_only_fields = ('is_confirmed', 'creator', 'updater', 'created', 'updated')
 
     def validate(self, attrs):
-        is_confirmed = attrs.get('is_confirmed', getattr(self.instance, 'is_confirmed', False) if self.instance else False)
-        status = attrs.get('status', getattr(self.instance, 'status', '1') if self.instance else '1')
-
-        if is_confirmed and status != '2':
-            raise serializers.ValidationError(
-                {'is_confirmed': "회의가 종료 상태(status='2')인 경우에만 확정할 수 있습니다."}
-            )
+        if self.instance and 'project' in attrs and attrs['project'].pk != self.instance.project_id:
+            raise serializers.ValidationError({'project': '회의록의 소속 워크스페이스는 변경할 수 없습니다.'})
         return attrs
 
     @staticmethod
@@ -136,7 +155,10 @@ class MeetingSerializer(serializers.ModelSerializer):
     @transaction.atomic
     def create(self, validated_data):
         attendees = validated_data.pop('attendees', [])
-        meeting = Meeting.objects.create(**validated_data)
+        try:
+            meeting = Meeting.objects.create(**validated_data)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
         meeting.attendees.set(attendees)
         creator = self.context['request'].user
 
@@ -165,7 +187,10 @@ class MeetingSerializer(serializers.ModelSerializer):
     @transaction.atomic
     def update(self, instance, validated_data):
         attendees = validated_data.pop('attendees', None)
-        instance = super().update(instance, validated_data)
+        try:
+            instance = super().update(instance, validated_data)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
         if attendees is not None:
             instance.attendees.set(attendees)
         creator = self.context['request'].user
@@ -188,6 +213,8 @@ class MeetingSerializer(serializers.ModelSerializer):
                 link_data = json.loads(json_link) if isinstance(json_link, str) else json_link
             except (json.JSONDecodeError, TypeError) as e:
                 logger.error(f"MeetingLink JSON 파싱 오류: {e}")
+                continue
+            if not isinstance(link_data, dict):
                 continue
             link_pk = link_data.get('pk')
             if link_data.get('del'):

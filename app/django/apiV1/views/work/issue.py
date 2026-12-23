@@ -1,24 +1,93 @@
-from django.db.models import Q, F, Count
-from django_filters.rest_framework import FilterSet, BooleanFilter, CharFilter, NumberFilter
-from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiTypes
+from datetime import date
+
+from django.db import transaction
+from django.db.models import Count, F, Prefetch, Q
+from django_filters.rest_framework import BooleanFilter, CharFilter, FilterSet, NumberFilter
+from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apiV1.pagination import PageNumberPaginationTwenty, PageNumberPaginationOneHundred
-from apiV1.permissions.auth_perms import permissions, IsWorkManagerReadOnly
-from apiV1.permissions.work_perms import ProjectPermission, IssuePermission, IssueCommentPermission, \
-    IssueRelationPermission
-from apiV1.serializers.work import (IssueCountByMemberSerializer, IssueRelationSerializer, IssueFileSerializer,
-                                    IssueCommentSerializer, TrackerSerializer, IssueCategorySerializer,
-                                    IssueCountByTrackerSerializer, IssueStatusSerializer, WorkflowSerializer,
-                                    CodeIssuePrioritySerializer)
-from apiV1.serializers.work.issue import IssueSerializer, IssueListSerializer
-from work.models import Issue, IssueRelation, IssueProject, IssueFile, IssueComment, Tracker, \
-    IssueCategory, IssueStatus, Workflow, CodeIssuePriority
-from work.models.project import Member, Role
+from apiV1.pagination import PageNumberPaginationOneHundred, PageNumberPaginationTwenty
+from apiV1.permissions._utils import _parse_bounded_int
+from apiV1.permissions.auth_perms import IsWorkManagerReadOnly, permissions
+from apiV1.permissions.work_perms import (
+    IssueCommentPermission,
+    IssuePermission,
+    IssueRelationPermission,
+    ProjectPermission,
+)
+from apiV1.serializers.work import (
+    CodeIssuePrioritySerializer,
+    IssueCategorySerializer,
+    IssueCommentSerializer,
+    IssueCountByMemberSerializer,
+    IssueCountByTrackerSerializer,
+    IssueFileSerializer,
+    IssueRelationSerializer,
+    IssueStatusSerializer,
+    TrackerSerializer,
+    WorkflowSerializer,
+)
+from apiV1.serializers.work.issue import IssueListSerializer, IssueSerializer
+from apiV1.views.work._common import (
+    _WorkModelErrorMixin,
+    get_accessible_issue_project_ids,
+    get_effective_member_project_ids,
+)
+from work.models import (
+    CodeIssuePriority,
+    Issue,
+    IssueCategory,
+    IssueComment,
+    IssueFile,
+    IssueProject,
+    IssueRelation,
+    IssueStatus,
+    Tracker,
+    Workflow,
+)
+from work.models.issue import IssueLink
 from work.models.logging import IssueLogEntry
+from work.models.project import Member, Role
+
+
+def _safe_date_filter(queryset, lookup, value):
+    if not value:
+        return queryset
+    try:
+        parsed = date.fromisoformat(str(value).strip()[:10])
+    except ValueError:
+        return queryset.none()
+    return queryset.filter(**{lookup: parsed})
+
+
+def _safe_date_between(queryset, field, value):
+    try:
+        start, end = str(value).split(',', 1)
+        if start.strip():
+            queryset = queryset.filter(**{f'{field}__gte': date.fromisoformat(start.strip()[:10])})
+        if end.strip():
+            queryset = queryset.filter(**{f'{field}__lte': date.fromisoformat(end.strip()[:10])})
+        return queryset
+    except ValueError:
+        return queryset.none()
+
+
+def _user_private_comment_project_ids(user) -> set[int]:
+    if not user or not user.is_authenticated:
+        return set()
+    pids = set()
+    for m in Member.objects.filter(user=user).prefetch_related('roles__permissions'):
+        if any(
+            p.code == 'issue.private_comment_read'
+            for r in m.roles.all()
+            for p in r.permissions.all()
+        ):
+            pids.add(m.project_id)
+    return pids
 
 
 class IssueFilter(FilterSet):
@@ -32,8 +101,8 @@ class IssueFilter(FilterSet):
     priority__exclude = CharFilter(field_name='priority', exclude=True, label='우선순위-제외')
     category__exclude = CharFilter(field_name='category', exclude=True, label='범주-제외')
     category__isnull = BooleanFilter(field_name='category', lookup_expr='isnull', label='범주-유무')
-    watcher = NumberFilter(field_name='watchers', lookup_expr='exact', label='업무관람자-일치')
-    watcher__exclude = NumberFilter(field_name='watchers', exclude=True, label='업무관람자-제외')
+    watcher = NumberFilter(method='filter_watcher', label='업무관람자-일치')
+    watcher__exclude = NumberFilter(method='filter_watcher_exclude', label='업무관람자-제외')
     creator__exclude = CharFilter(field_name='creator', exclude=True, label='작성자-제외')
     assigned_to__exclude = CharFilter(field_name='assigned_to', exclude=True, label='담당자-제외')
     assigned_to__isnull = BooleanFilter(field_name='assigned_to', lookup_expr='isnull', label='담당자-유무')
@@ -47,8 +116,8 @@ class IssueFilter(FilterSet):
     subject__exclude = CharFilter(field_name='subject', lookup_expr='icontains', exclude=True, label='제목-제외')
     description = CharFilter(field_name='description', lookup_expr='icontains', label='설명')
     description__exclude = CharFilter(field_name='description', lookup_expr='icontains', exclude=True, label='설명-제외')
-    comment = CharFilter(field_name='comments__content', lookup_expr='icontains', label='댓글')
-    comment__exclude = CharFilter(field_name='comments__content', lookup_expr='icontains', exclude=True, label='댓글-제외')
+    comment = CharFilter(method='filter_comment', label='댓글')
+    comment__exclude = CharFilter(method='filter_comment_exclude', label='댓글-제외')
     any_searchable = CharFilter(method='filter_any_searchable', label='전체내용-검색')
     any_searchable__exclude = CharFilter(method='filter_any_searchable_exclude', label='전체내용-제외')
     file = CharFilter(field_name='files__file_name', lookup_expr='icontains', label='파일명')
@@ -183,10 +252,14 @@ class IssueFilter(FilterSet):
     @staticmethod
     def filter_id_between(queryset, name, value):
         try:
-            start, end = map(int, value.split(','))
+            s_raw, e_raw = str(value).split(',', 1)
+            start = _parse_bounded_int(s_raw)
+            end = _parse_bounded_int(e_raw)
+            if start is None or end is None:
+                return queryset.none()
             return queryset.filter(id__range=(start, end))
         except (ValueError, AttributeError):
-            return queryset
+            return queryset.none()
 
     @staticmethod
     def filter_id_any(queryset, name, value):
@@ -195,11 +268,60 @@ class IssueFilter(FilterSet):
     @staticmethod
     def filter_done_ratio_between(queryset, name, value):
         try:
-            start, end = map(int, value.split(','))
+            s_raw, e_raw = str(value).split(',', 1)
+            start = _parse_bounded_int(s_raw)
+            end = _parse_bounded_int(e_raw)
+            if start is None or end is None:
+                return queryset.none()
             return queryset.filter(done_ratio__range=(start, end))
         except (ValueError, AttributeError):
+            return queryset.none()
+
+    def _visible_comment_q(self, value):
+        user = self.request.user if self.request else None
+        base_q = Q(comments__content__icontains=value)
+        if not user or not user.is_authenticated:
+            return base_q & Q(comments__is_private=False)
+        if user.is_superuser or getattr(user, 'work_manager', False):
+            return base_q
+        priv_pids = _user_private_comment_project_ids(user)
+        vis_q = Q(comments__is_private=False) | Q(comments__creator=user)
+        if priv_pids:
+            vis_q |= Q(project_id__in=priv_pids)
+        return base_q & vis_q
+
+    def filter_comment(self, queryset, name, value):
+        if not value:
             return queryset
-        return queryset
+        return queryset.filter(self._visible_comment_q(value)).distinct()
+
+    def filter_comment_exclude(self, queryset, name, value):
+        if not value:
+            return queryset
+        return queryset.exclude(pk__in=queryset.filter(self._visible_comment_q(value)).values('pk'))
+
+    def filter_watcher(self, queryset, name, value):
+        if value is None:
+            return queryset
+        user = self.request.user if self.request else None
+        if not user or not user.is_authenticated:
+            return queryset.none()
+        if user.is_superuser or getattr(user, 'work_manager', False) or int(value) == user.pk:
+            return queryset.filter(watchers=value)
+        allowed_pids = [
+            m.project_id
+            for m in Member.objects.filter(user=user).prefetch_related('roles__permissions')
+            if any(p.code == 'issue.watcher_read' for r in m.roles.all() for p in r.permissions.all())
+        ]
+        return queryset.filter(watchers=value).filter(
+            Q(project_id__in=allowed_pids) | Q(creator=user) | Q(assigned_to=user)
+        ).distinct()
+
+    def filter_watcher_exclude(self, queryset, name, value):
+        if value is None:
+            return queryset
+        matched = self.filter_watcher(queryset, name, value).values('pk')
+        return queryset.exclude(pk__in=matched)
 
     @staticmethod
     def filter_sub_issue(queryset, name, value):
@@ -252,188 +374,148 @@ class IssueFilter(FilterSet):
             return queryset.exclude(pk__in=pks)
         return queryset
 
-    @staticmethod
-    def filter_any_searchable(queryset, name, value):
+    def filter_any_searchable(self, queryset, name, value):
         if value:
+            comment_q = self._visible_comment_q(value)
             return queryset.filter(
                 Q(subject__icontains=value) |
                 Q(description__icontains=value) |
-                Q(comments__content__icontains=value)
+                comment_q
             ).distinct()
         return queryset
 
-    @staticmethod
-    def filter_any_searchable_exclude(queryset, name, value):
+    def filter_any_searchable_exclude(self, queryset, name, value):
         if value:
-            return queryset.exclude(
+            comment_q = self._visible_comment_q(value)
+            matched = queryset.filter(
                 Q(subject__icontains=value) |
                 Q(description__icontains=value) |
-                Q(comments__content__icontains=value)
-            ).distinct()
+                comment_q
+            ).values('pk')
+            return queryset.exclude(pk__in=matched)
         return queryset
 
     @staticmethod
     def filter_created_date(queryset, name, value):
-        return queryset.filter(created__date=value)
+        return _safe_date_filter(queryset, 'created__date', value)
 
     @staticmethod
     def filter_created_gte(queryset, name, value):
-        return queryset.filter(created__date__gte=value)
+        return _safe_date_filter(queryset, 'created__date__gte', value)
 
     @staticmethod
     def filter_created_lte(queryset, name, value):
-        return queryset.filter(created__date__lte=value)
+        return _safe_date_filter(queryset, 'created__date__lte', value)
 
     @staticmethod
     def filter_created_between(queryset, name, value):
-        try:
-            start, end = value.split(',')
-            q = queryset
-            if start:
-                q = q.filter(created__date__gte=start)
-            if end:
-                q = q.filter(created__date__lte=end)
-            return q
-        except ValueError:
-            return queryset
+        return _safe_date_between(queryset, 'created__date', value)
 
     @staticmethod
     def filter_updated_date(queryset, name, value):
-        return queryset.filter(updated__date=value)
+        return _safe_date_filter(queryset, 'updated__date', value)
 
     @staticmethod
     def filter_updated_gte(queryset, name, value):
-        return queryset.filter(updated__date__gte=value)
+        return _safe_date_filter(queryset, 'updated__date__gte', value)
 
     @staticmethod
     def filter_updated_lte(queryset, name, value):
-        return queryset.filter(updated__date__lte=value)
+        return _safe_date_filter(queryset, 'updated__date__lte', value)
 
     @staticmethod
     def filter_updated_between(queryset, name, value):
-        try:
-            start, end = value.split(',')
-            q = queryset
-            if start:
-                q = q.filter(updated__date__gte=start)
-            if end:
-                q = q.filter(updated__date__lte=end)
-            return q
-        except ValueError:
-            return queryset
+        return _safe_date_between(queryset, 'updated__date', value)
 
     @staticmethod
     def filter_start_date(queryset, name, value):
-        return queryset.filter(start_date=value)
+        return _safe_date_filter(queryset, 'start_date', value)
 
     @staticmethod
     def filter_start_date_gte(queryset, name, value):
-        return queryset.filter(start_date__gte=value)
+        return _safe_date_filter(queryset, 'start_date__gte', value)
 
     @staticmethod
     def filter_start_date_lte(queryset, name, value):
-        return queryset.filter(start_date__lte=value)
+        return _safe_date_filter(queryset, 'start_date__lte', value)
 
     @staticmethod
     def filter_start_date_between(queryset, name, value):
-        try:
-            start, end = value.split(',')
-            q = queryset
-            if start:
-                q = q.filter(start_date__gte=start)
-            if end:
-                q = q.filter(start_date__lte=end)
-            return q
-        except ValueError:
-            return queryset
+        return _safe_date_between(queryset, 'start_date', value)
 
     @staticmethod
     def filter_due_date(queryset, name, value):
-        return queryset.filter(due_date=value)
+        return _safe_date_filter(queryset, 'due_date', value)
 
     @staticmethod
     def filter_due_date_gte(queryset, name, value):
-        return queryset.filter(due_date__gte=value)
+        return _safe_date_filter(queryset, 'due_date__gte', value)
 
     @staticmethod
     def filter_due_date_lte(queryset, name, value):
-        return queryset.filter(due_date__lte=value)
+        return _safe_date_filter(queryset, 'due_date__lte', value)
 
     @staticmethod
     def filter_due_date_between(queryset, name, value):
-        try:
-            start, end = value.split(',')
-            q = queryset
-            if start:
-                q = q.filter(due_date__gte=start)
-            if end:
-                q = q.filter(due_date__lte=end)
-            return q
-        except ValueError:
-            return queryset
+        return _safe_date_between(queryset, 'due_date', value)
 
     @staticmethod
     def filter_creator_role(queryset, name, value):
-        if value:
-            return queryset.filter(
-                project__members__user=F('creator'),
-                project__members__roles=value
-            ).distinct()
-        return queryset
+        role_id = _parse_bounded_int(value)
+        if role_id is None:
+            return queryset.none()
+        return queryset.filter(
+            project__members__user=F('creator'),
+            project__members__roles=role_id,
+        ).distinct()
 
     @staticmethod
     def filter_creator_role_exclude(queryset, name, value):
-        if value:
-            matching_ids = queryset.filter(
-                project__members__user=F('creator'),
-                project__members__roles=value
-            ).values_list('id', flat=True)
-            return queryset.exclude(id__in=matching_ids)
-        return queryset
+        role_id = _parse_bounded_int(value)
+        if role_id is None:
+            return queryset
+        matching_ids = queryset.filter(
+            project__members__user=F('creator'),
+            project__members__roles=role_id,
+        ).values_list('id', flat=True)
+        return queryset.exclude(id__in=matching_ids)
 
     @staticmethod
     def filter_assignee_role(queryset, name, value):
-        if value:
-            return queryset.filter(
-                project__members__user=F('assigned_to'),
-                project__members__roles=value
-            ).distinct()
-        return queryset
+        role_id = _parse_bounded_int(value)
+        if role_id is None:
+            return queryset.none()
+        return queryset.filter(
+            project__members__user=F('assigned_to'),
+            project__members__roles=role_id,
+        ).distinct()
 
     @staticmethod
     def filter_assignee_role_exclude(queryset, name, value):
-        if value:
-            matching_ids = queryset.filter(
-                project__members__user=F('assigned_to'),
-                project__members__roles=value
-            ).values_list('id', flat=True)
-            return queryset.exclude(id__in=matching_ids)
-        return queryset
+        role_id = _parse_bounded_int(value)
+        if role_id is None:
+            return queryset
+        matching_ids = queryset.filter(
+            project__members__user=F('assigned_to'),
+            project__members__roles=role_id,
+        ).values_list('id', flat=True)
+        return queryset.exclude(id__in=matching_ids)
 
     @staticmethod
     def filter_version_date(queryset, name, value):
-        return queryset.filter(fixed_version__effective_date=value)
+        return _safe_date_filter(queryset, 'fixed_version__effective_date', value)
 
     @staticmethod
     def filter_version_date_gte(queryset, name, value):
-        return queryset.filter(fixed_version__effective_date__gte=value)
+        return _safe_date_filter(queryset, 'fixed_version__effective_date__gte', value)
 
     @staticmethod
     def filter_version_date_lte(queryset, name, value):
-        return queryset.filter(fixed_version__effective_date__lte=value)
+        return _safe_date_filter(queryset, 'fixed_version__effective_date__lte', value)
 
     @staticmethod
     def filter_version_date_between(queryset, name, value):
-        try:
-            start, end = value.split(',')
-            q = queryset
-            if start:
-                q = q.filter(fixed_version__effective_date__gte=start)
-            if end:
-                q = q.filter(fixed_version__effective_date__lte=end)
-            return q
-        except ValueError:
-            return queryset
+        return _safe_date_between(queryset, 'fixed_version__effective_date', value)
 
     @staticmethod
     def dummy_filter(queryset, name, value):
@@ -461,7 +543,7 @@ class IssueFilter(FilterSet):
                         slugs = [project.slug] + descendants_slugs
                         queryset = queryset.filter(project__slug__in=slugs)
                 except IssueProject.DoesNotExist:
-                    pass
+                    return queryset.none()
             elif value is not None and name not in ['project__slug', 'sub_project', 'sub_project__exclude',
                                                     'sub_project__isnull']:
                 queryset = self.filters[name].filter(queryset, value)
@@ -523,12 +605,16 @@ def build_issue_queryset(user, base_qs=None):
     return base_qs.filter(q_expr).distinct()
 
 
-class IssueViewSet(viewsets.ModelViewSet):
+class IssueViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = Issue.objects.all()
     serializer_class = IssueSerializer
     permission_classes = (permissions.IsAuthenticated, IssuePermission)
     pagination_class = PageNumberPaginationTwenty
     filterset_class = IssueFilter
+    ordering_fields = (
+        'id', 'subject', 'start_date', 'due_date', 'done_ratio',
+        'status', 'priority', 'tracker', 'created', 'updated', 'closed',
+    )
 
     def get_serializer_class(self):
         if self.action == 'list':
@@ -554,6 +640,7 @@ class IssueViewSet(viewsets.ModelViewSet):
         return mapping.get(self.action, None)
 
     @action(detail=True, methods=['post'])
+    @transaction.atomic
     def toggle_private(self, request, pk=None):
         issue = self.get_object()
         issue.is_private = not issue.is_private
@@ -561,6 +648,7 @@ class IssueViewSet(viewsets.ModelViewSet):
         return Response({'is_private': issue.is_private})
 
     @action(detail=True, methods=['post'])
+    @transaction.atomic
     def toggle_watch(self, request, pk=None):
         issue = self.get_object()
         user = request.user
@@ -575,10 +663,14 @@ class IssueViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         base_qs = Issue.objects.all().select_related(
-            'project', 'status', 'creator', 'updater', 'assigned_to', 'tracker', 'fixed_version', 'parent', 'meeting'
+            'project', 'status', 'creator', 'updater', 'assigned_to',
+            'tracker', 'fixed_version', 'parent__tracker', 'meeting'
         ).prefetch_related('watchers')
         if self.action != 'list':
-            base_qs = base_qs.prefetch_related('files', 'links')
+            base_qs = base_qs.prefetch_related(
+                Prefetch('files', queryset=IssueFile.objects.select_related('creator')),
+                Prefetch('links', queryset=IssueLink.objects.select_related('creator')),
+            )
         return build_issue_queryset(self.request.user, base_qs)
 
     def filter_queryset(self, queryset):
@@ -614,9 +706,10 @@ class IssueCountByMemberView(APIView):
     def get(self, request, *args, **kwargs):
         user_param = request.query_params.get('user', None)
         if user_param is not None and str(user_param).strip() != '':
-            if not str(user_param).isdigit():
+            parsed_user = _parse_bounded_int(user_param)
+            if parsed_user is None:
                 return Response({'user': '유효한 사용자 ID가 아닙니다.'}, status=400)
-            target_user = int(user_param)
+            target_user = parsed_user
         else:
             target_user = request.user
 
@@ -649,12 +742,13 @@ class IssueCountByMemberView(APIView):
         return Response(serializer.data)
 
 
-class IssueRelationViewSet(viewsets.ModelViewSet):
+class IssueRelationViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = IssueRelation.objects.all()
     serializer_class = IssueRelationSerializer
     permission_classes = (permissions.IsAuthenticated, IssueRelationPermission)
     pagination_class = PageNumberPaginationTwenty
     filterset_fields = ('source',)
+    ordering_fields = ('id', 'source', 'target', 'delay')
 
     @property
     def required_permission(self):
@@ -681,18 +775,23 @@ class IssueRelationViewSet(viewsets.ModelViewSet):
         return queryset.filter(source__in=accessible_issues, target__in=accessible_issues).distinct()
 
     def perform_create(self, serializer):
-        serializer.save(creator=self.request.user)
+        self._save_with_error_handling(serializer, creator=self.request.user)
 
     def perform_update(self, serializer):
-        serializer.save(creator=self.request.user)
+        self._save_with_error_handling(serializer)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        return super().destroy(request, *args, **kwargs)
 
 
-class IssueFileViewSet(viewsets.ModelViewSet):
+class IssueFileViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = IssueFile.objects.all()
     serializer_class = IssueFileSerializer
     permission_classes = (permissions.IsAuthenticated, IssuePermission)
     pagination_class = PageNumberPaginationTwenty
     search_fields = ('id',)
+    ordering_fields = ('id', 'issue', 'file_name', 'file_size', 'created')
 
     @property
     def required_permission(self):
@@ -759,13 +858,14 @@ def build_issue_comment_queryset(user, base_qs=None):
     return base_qs.filter(issue__in=accessible_issues).filter(comment_q).distinct()
 
 
-class IssueCommentViewSet(viewsets.ModelViewSet):
+class IssueCommentViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = IssueComment.objects.all()
     serializer_class = IssueCommentSerializer
     permission_classes = (permissions.IsAuthenticated, IssueCommentPermission)
     pagination_class = PageNumberPaginationTwenty
     filterset_fields = ('issue', 'creator')
     search_fields = ('id',)
+    ordering_fields = ('id', 'issue', 'created', 'updated')
 
     @property
     def required_permission(self):
@@ -787,32 +887,33 @@ class IssueCommentViewSet(viewsets.ModelViewSet):
         serializer.save(creator=self.request.user)
 
 
-class TrackerViewSet(viewsets.ModelViewSet):
-    queryset = Tracker.objects.all()
+class TrackerViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = Tracker.objects.select_related('default_status', 'creator').prefetch_related('projects')
     serializer_class = TrackerSerializer
-    permission_classes = (permissions.IsAuthenticated, ProjectPermission)
+    permission_classes = (permissions.IsAuthenticated, IsWorkManagerReadOnly)
     pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('projects',)
+    ordering_fields = ('id', 'name', 'order', 'created', 'updated')
 
     def perform_create(self, serializer):
-        serializer.save(creator=self.request.user)
+        self._save_with_error_handling(serializer, creator=self.request.user)
 
 
-class IssueCategoryViewSet(viewsets.ModelViewSet):
+class IssueCategoryViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = IssueCategory.objects.all()
     serializer_class = IssueCategorySerializer
     permission_classes = (permissions.IsAuthenticated, ProjectPermission)
     pagination_class = PageNumberPaginationOneHundred
     filterset_fields = ('project__slug',)
+    ordering_fields = ('id', 'project', 'name')
 
     def get_queryset(self):
         user = self.request.user
         queryset = super().get_queryset().exclude(project__status='9').select_related('project', 'assigned_to')
         if user.is_superuser or getattr(user, 'work_manager', False):
             return queryset
-        return queryset.filter(
-            Q(project__is_public=True) | Q(project__members__user=user)
-        ).distinct()
+        accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
+        return queryset.filter(project_id__in=accessible_ids).distinct()
 
     @property
     def required_permission(self):
@@ -827,67 +928,75 @@ class IssueCategoryViewSet(viewsets.ModelViewSet):
         return mapping.get(self.action, None)
 
 
-class IssueCountByTrackerViewSet(viewsets.ModelViewSet):
+class IssueCountByTrackerViewSet(viewsets.ReadOnlyModelViewSet):
+    """유형별 업무 집계 (읽기 전용 - 전역 Tracker 변조/삭제 방지)"""
     queryset = Tracker.objects.all()
     serializer_class = IssueCountByTrackerSerializer
     permission_classes = (permissions.IsAuthenticated,)
     pagination_class = PageNumberPaginationTwenty
     filterset_fields = ('projects',)
+    ordering_fields = ('id', 'name', 'order')
 
     def get_queryset(self):
         user = self.request.user
         qs = super().get_queryset()
         project_param = self.request.query_params.get('projects')
-        filter_kwargs = {}
+        filter_kwargs = {'issue__project__status__in': ('1', '2')}
         if project_param:
-            try:
-                if str(project_param).isdigit():
-                    project = IssueProject.objects.get(pk=int(project_param))
-                else:
-                    project = IssueProject.objects.get(slug=project_param)
-                slugs = [project.slug] + list(project.get_descendants().values_list('slug', flat=True))
-                filter_kwargs['issue__project__slug__in'] = slugs
-            except IssueProject.DoesNotExist:
-                pass
+            project = None
+            if str(project_param).isdigit():
+                pk = _parse_bounded_int(project_param)
+                if pk is not None:
+                    project = IssueProject.objects.exclude(status='9').filter(pk=pk).first()
+            else:
+                project = IssueProject.objects.exclude(status='9').filter(slug=project_param).first()
+            if not project:
+                return qs.none()
+            slugs = [project.slug] + list(
+                project.get_descendants().exclude(status='9').values_list('slug', flat=True)
+            )
+            filter_kwargs['issue__project__slug__in'] = slugs
 
         if user and user.is_authenticated and not (user.is_superuser or getattr(user, 'work_manager', False)):
             filter_kwargs['issue__in'] = build_issue_queryset(user)
 
         return qs.annotate(
-            open_issues_count=Count('issue', filter=Q(issue__closed__isnull=True, **filter_kwargs), distinct=True),
-            closed_issues_count=Count('issue', filter=Q(issue__closed__isnull=False, **filter_kwargs), distinct=True)
+            open_issues_count=Count('issue', filter=Q(issue__status__closed=False, **filter_kwargs), distinct=True),
+            closed_issues_count=Count('issue', filter=Q(issue__status__closed=True, **filter_kwargs), distinct=True),
         ).order_by('order', 'id')
 
     def get_serializer_context(self):
-        # Pass the request object as context to the serializer
         context = super().get_serializer_context()
         context['request'] = self.request
         return context
 
 
-class IssueStatusViewSet(viewsets.ModelViewSet):
-    queryset = IssueStatus.objects.all()
+class IssueStatusViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = IssueStatus.objects.select_related('creator')
     serializer_class = IssueStatusSerializer
     permission_classes = (IsWorkManagerReadOnly,)
     pagination_class = PageNumberPaginationTwenty
     search_fields = ('id',)
+    ordering_fields = ('id', 'name', 'order', 'closed')
 
     def perform_create(self, serializer):
-        serializer.save(creator=self.request.user)
+        self._save_with_error_handling(serializer, creator=self.request.user)
 
 
-class WorkflowViewSet(viewsets.ModelViewSet):
-    queryset = Workflow.objects.order_by('id')
+class WorkflowViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = Workflow.objects.select_related('role', 'tracker', 'old_status').prefetch_related('new_statuses').order_by('id')
     serializer_class = WorkflowSerializer
     permission_classes = (IsWorkManagerReadOnly,)
+    ordering_fields = ('id', 'role', 'tracker', 'old_status')
 
 
-class CodeIssuePriorityViewSet(viewsets.ModelViewSet):
-    queryset = CodeIssuePriority.objects.all()
+class CodeIssuePriorityViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = CodeIssuePriority.objects.select_related('creator')
     serializer_class = CodeIssuePrioritySerializer
     permission_classes = (IsWorkManagerReadOnly,)
     pagination_class = PageNumberPaginationTwenty
     search_fields = ('id',)
+    ordering_fields = ('id', 'name', 'order', 'active', 'default')
 
     def perform_create(self, serializer):
-        serializer.save(creator=self.request.user)
+        self._save_with_error_handling(serializer, creator=self.request.user)

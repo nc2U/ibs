@@ -78,5 +78,14 @@ class IssueLogEntry(models.Model):
         return f"{self.action} - {self.timestamp}"
 
     class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['issue', 'log_id'],
+                name='work_issuelogentry_unique_issue_log_id',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['issue', 'log_id']),
+        ]
         verbose_name = '16. 업무 로그'
         verbose_name_plural = '16. 업무 로그'

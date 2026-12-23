@@ -1,3 +1,4 @@
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import serializers
 
@@ -6,7 +7,8 @@ from apiV1.serializers.accounts import SimpleUserSerializer
 from apiV1.serializers.work.project import SimpleIssueProjectSerializer
 from work.models import NewsFile
 from work.models.inform import News, NewsComment, Search, CustomQuery
-from work.models.project import IssueProject
+from work.models.issue import validate_work_upload_file
+from work.models.project import IssueProject, Member
 
 
 class FilesInNewsSerializer(serializers.ModelSerializer):
@@ -51,11 +53,11 @@ class NewsSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         project_val = self.initial_data.get('project')
         resolved_project = self._resolve_project(project_val)
-        if resolved_project:
-            validated_data['project'] = resolved_project
+        if not resolved_project:
+            raise serializers.ValidationError({'project': '유효한 워크스페이스가 필요합니다.'})
+        validated_data['project'] = resolved_project
         news = super().create(validated_data)
 
-        # 파일 처리
         FileService.manage_files(
             instance=news,
             initial_data=self.initial_data,
@@ -67,14 +69,12 @@ class NewsSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        if 'project' in self.initial_data:
+            resolved_project = self._resolve_project(self.initial_data.get('project'))
+            if resolved_project and resolved_project.pk != instance.project_id:
+                raise serializers.ValidationError({'project': '공지의 소속 워크스페이스는 변경할 수 없습니다.'})
         instance = super().update(instance, validated_data)
-        project_val = self.initial_data.get('project')
-        resolved_project = self._resolve_project(project_val)
-        if resolved_project and resolved_project.pk != instance.project_id:
-            instance.project = resolved_project
-        instance.save()
 
-        # 파일 처리
         FileService.manage_files(
             instance=instance,
             initial_data=self.initial_data,
@@ -89,6 +89,19 @@ class NewsFileSerializer(serializers.ModelSerializer):
     class Meta:
         model = NewsFile
         fields = ('pk', 'news', 'file', 'file_name', 'file_type', 'file_size', 'description', 'created')
+        read_only_fields = ('file_name', 'file_type', 'file_size', 'created')
+
+    def validate_file(self, value):
+        try:
+            validate_work_upload_file(value)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages)
+        return value
+
+    def validate(self, attrs):
+        if self.instance and 'news' in attrs and attrs['news'].pk != self.instance.news_id:
+            raise serializers.ValidationError({'news': '첨부파일의 소속 공지는 변경할 수 없습니다.'})
+        return attrs
 
 
 class NewsCommentSerializer(serializers.ModelSerializer):
@@ -97,12 +110,46 @@ class NewsCommentSerializer(serializers.ModelSerializer):
     class Meta:
         model = NewsComment
         fields = ('pk', 'news', 'content', 'parent', 'creator', 'created', 'updated')
+        read_only_fields = ('creator', 'created', 'updated')
+
+    def validate(self, attrs):
+        if self.instance and 'news' in attrs and attrs['news'].pk != self.instance.news_id:
+            raise serializers.ValidationError({'news': '댓글의 소속 공지는 변경할 수 없습니다.'})
+        return attrs
+
+    def create(self, validated_data):
+        try:
+            return super().create(validated_data)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
+
+    def update(self, instance, validated_data):
+        try:
+            return super().update(instance, validated_data)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages)
 
 
 class SearchSerializer(serializers.ModelSerializer):
     class Meta:
         model = Search
         fields = '__all__'
+        read_only_fields = ('member',)
+
+    def create(self, validated_data):
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        member_pk = self.initial_data.get('member') if isinstance(self.initial_data, dict) else None
+        if member_pk:
+            member = Member.objects.filter(pk=member_pk, user=user).first() if str(member_pk).isdigit() else None
+            if not member:
+                raise serializers.ValidationError({'member': '본인 소속 멤버 정보만 사용할 수 있습니다.'})
+        else:
+            member = Member.objects.filter(user=user).first()
+            if not member:
+                raise serializers.ValidationError({'member': '소속 워크스페이스 멤버 정보가 없습니다.'})
+        validated_data['member'] = member
+        return super().create(validated_data)
 
 
 class CustomQuerySerializer(serializers.ModelSerializer):
@@ -131,16 +178,12 @@ class CustomQuerySerializer(serializers.ModelSerializer):
             from work.models.project import Role
             user_perms = list(
                 Role.objects.filter(
-                    member__user=user
+                    member__user=user,
+                    member__project__status='1',
                 ).filter(
                     permissions__code__in=['project.save_query', 'project.pub_query']
                 ).values_list('permissions__code', flat=True)
             )
-            try:
-                role2 = Role.objects.prefetch_related('permissions').get(pk=2)
-                user_perms.extend(role2.permissions.values_list('code', flat=True))
-            except Role.DoesNotExist:
-                pass
 
         if is_public and 'project.pub_query' not in user_perms:
             raise serializers.ValidationError({"is_public": "공용 검색양식을 생성/설정할 권한이 없습니다."})

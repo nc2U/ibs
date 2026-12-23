@@ -12,6 +12,7 @@ from apiV1.permissions.work_perms import NewsPermission, QueryPermission
 from apiV1.serializers.work import NewsFileSerializer, NewsCommentSerializer, SearchSerializer
 from apiV1.serializers.work.inform import NewsSerializer, CustomQuerySerializer
 from apiV1.serializers.work.search import (CommentSearchSerializer)
+from apiV1.views.work._common import _WorkModelErrorMixin, get_accessible_issue_project_ids, get_effective_member_project_ids
 from work.models import NewsFile, IssueProject
 from work.models.inform import News, NewsComment, Search, CustomQuery
 from work.models.issue import IssueComment
@@ -20,7 +21,7 @@ from work.models.issue import IssueComment
 logger = logging.getLogger(__name__)
 
 
-class NewsViewSet(viewsets.ModelViewSet):
+class NewsViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = News.objects.all()
     serializer_class = NewsSerializer
     permission_classes = (permissions.IsAuthenticated, NewsPermission)
@@ -49,10 +50,8 @@ class NewsViewSet(viewsets.ModelViewSet):
         if user.is_superuser or getattr(user, 'work_manager', False):
             base_qs = queryset
         else:
-            # 2. 공개 프로젝트 OR 사용자가 멤버인 프로젝트의 뉴스만 조회
-            base_qs = queryset.filter(
-                Q(project__is_public=True) | Q(project__members__user=user)
-            ).distinct()
+            accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
+            base_qs = queryset.filter(project_id__in=accessible_ids).distinct()
 
         # 3. 성능 최적화: N+1 쿼리 방지
         return base_qs.select_related('project', 'author').prefetch_related('files__creator', 'comments__creator')
@@ -105,12 +104,13 @@ class NewsFileViewSet(viewsets.ModelViewSet):
         serializer.save(creator=self.request.user)
 
 
-class NewsCommentViewSet(viewsets.ModelViewSet):
+class NewsCommentViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
     queryset = NewsComment.objects.all()
     serializer_class = NewsCommentSerializer
     permission_classes = (permissions.IsAuthenticated, NewsPermission)
     pagination_class = PageNumberPaginationTen
     filterset_fields = ('news__project__slug', 'news', 'parent', 'creator')
+    ordering_fields = ('id', 'news', 'created', 'updated')
 
     @property
     def required_permission(self):
@@ -132,10 +132,8 @@ class NewsCommentViewSet(viewsets.ModelViewSet):
         if user.is_superuser or getattr(user, 'work_manager', False):
             base_qs = queryset
         else:
-            # 2. 공개 프로젝트 OR 사용자가 멤버인 프로젝트의 뉴스 댓글만 조회
-            base_qs = queryset.filter(
-                Q(news__project__is_public=True) | Q(news__project__members__user=user)
-            ).distinct()
+            accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
+            base_qs = queryset.filter(news__project_id__in=accessible_ids).distinct()
 
         # 3. 성능 최적화: N+1 쿼리 방지
         return base_qs.select_related('news__project', 'creator')
@@ -207,9 +205,7 @@ class SearchViewSet(viewsets.ModelViewSet):
         if title_only:
             qs = qs.filter(subject__icontains=q)
         else:
-            if attach_mode == '1':
-                qs = qs.filter(Q(subject__icontains=q) | Q(description__icontains=q))
-            elif attach_mode == '2':
+            if attach_mode == '2':
                 qs = qs.filter(
                     Q(subject__icontains=q) |
                     Q(description__icontains=q) |
@@ -221,10 +217,12 @@ class SearchViewSet(viewsets.ModelViewSet):
                     Q(files__file_name__icontains=q) |
                     Q(files__description__icontains=q)
                 ).distinct()
+            else:
+                qs = qs.filter(Q(subject__icontains=q) | Q(description__icontains=q))
         if scope == 'project' and slug:
             qs = qs.filter(project__slug=slug)
         elif scope == 'my':
-            qs = qs.filter(project__members__user=user).distinct()
+            qs = qs.filter(project_id__in=get_effective_member_project_ids(user, exclude_locked=True)).distinct()
         return IssueSearchSerializer(qs[:25], many=True).data
 
     @staticmethod
@@ -347,30 +345,15 @@ class SearchViewSet(viewsets.ModelViewSet):
         if attach_mode in ('2', '3'):
             qs = qs.distinct()
 
-        # 권한 제어: 사용자가 관리자가 아닌 경우 보안 등급별 열람 조건 적용
-        if not (user.is_superuser or getattr(user, 'work_manager', False)):
-            from company.models import StaffAssignment
-            user_dept_ids = StaffAssignment.objects.filter(
-                staff__user=user, department__isnull=False
-            ).values_list('department_id', flat=True)
-
-            accessible_projects = IssueProject.objects.filter(Q(is_public=True) | Q(members__user=user))
-
-            qs = qs.filter(
-                issue_project__in=accessible_projects
-            ).filter(
-                Q(security_level=Document.SECURITY_COMPANY)
-                | Q(security_level=Document.SECURITY_PROJECT, issue_project__members__user=user)
-                | (Q(security_level=Document.SECURITY_TEAM)
-                   & Q(creator__staff__assignments__department_id__in=user_dept_ids))
-                | Q(creator=user)
-                | Q(allowed_users=user)
-            ).filter(is_blind=False).distinct()
+        # 권한 제어: 공용 Document RLS 빌더 재사용 (회사 격리·docs.read·module.document 일관 적용)
+        from apiV1.permissions._utils import build_accessible_document_queryset
+        accessible_docs = build_accessible_document_queryset(user)
+        qs = qs.filter(pk__in=accessible_docs.values('pk'), is_blind=False)
 
         if scope == 'project' and slug:
             qs = qs.filter(issue_project__slug=slug)
         elif scope == 'my':
-            qs = qs.filter(issue_project__members__user=user).distinct()
+            qs = qs.filter(issue_project_id__in=get_effective_member_project_ids(user, exclude_locked=True)).distinct()
         return DocumentSearchSerializer(qs[:25], many=True).data
 
     @staticmethod
@@ -417,8 +400,8 @@ class SearchViewSet(viewsets.ModelViewSet):
         return PostSearchSerializer(qs.distinct()[:25], many=True).data
 
 
-class CustomQueryViewSet(viewsets.ModelViewSet):
-    queryset = CustomQuery.objects.all()
+class CustomQueryViewSet(_WorkModelErrorMixin, viewsets.ModelViewSet):
+    queryset = CustomQuery.objects.exclude(project__status='9').select_related('user', 'project')
     serializer_class = CustomQuerySerializer
     permission_classes = (permissions.IsAuthenticated, QueryPermission)
     pagination_class = PageNumberPaginationOneHundred
@@ -428,7 +411,6 @@ class CustomQueryViewSet(viewsets.ModelViewSet):
 
     @property
     def required_permission(self):
-        # 쿼리가 속한 프로젝트가 있을 경우의 매핑 기준
         mapping = {
             'create': 'project.save_query',
             'update': 'project.save_query',
@@ -444,17 +426,14 @@ class CustomQueryViewSet(viewsets.ModelViewSet):
         if user.is_superuser or getattr(user, 'work_manager', False):
             return qs.filter(Q(user=user) | Q(is_public=True)).distinct()
 
-        # 본인의 개인/공용 양식 OR 접근 가능한(비잠금) 워크스페이스/전역의 공용 양식
+        accessible_ids = get_accessible_issue_project_ids(user, exclude_locked=True)
         return qs.filter(
             Q(user=user)
             | (
                 Q(is_public=True)
                 & (
                     Q(project__isnull=True)
-                    | (
-                        Q(project__status__in=['1', '2'])
-                        & (Q(project__is_public=True) | Q(project__members__user=user))
-                    )
+                    | Q(project_id__in=accessible_ids)
                 )
             )
         ).distinct()
