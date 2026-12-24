@@ -15,7 +15,7 @@ final _dateFmt = DateFormat('yyyy-MM-dd');
 const _incomeColor = Color(0xFF10B981);
 const _expenseColor = Color(0xFFEF4444);
 
-enum _HqTab { balance, transactions }
+enum _HqTab { balance, transactions, summary }
 
 /// 🏢 본사 관리 > 회계 (조회 전용)
 class HqLedgerScreen extends ConsumerStatefulWidget {
@@ -27,6 +27,7 @@ class HqLedgerScreen extends ConsumerStatefulWidget {
 
 class _HqLedgerScreenState extends ConsumerState<HqLedgerScreen> {
   _HqTab _tab = _HqTab.balance;
+  final Set<_HqTab> _visitedTabs = {_HqTab.balance};
 
   void _back() {
     if (context.canPop()) {
@@ -36,11 +37,23 @@ class _HqLedgerScreenState extends ConsumerState<HqLedgerScreen> {
     }
   }
 
+  void _selectTab(_HqTab tab) {
+    setState(() {
+      _tab = tab;
+      _visitedTabs.add(tab);
+    });
+  }
+
   void _refresh() {
     ref.invalidate(hqCompaniesProvider);
     ref.invalidate(hqBalancesProvider);
     ref.invalidate(hqBankAccountsProvider);
-    ref.read(hqTransactionsProvider.notifier).fetchInitial();
+    if (_visitedTabs.contains(_HqTab.summary)) {
+      ref.invalidate(hqMonthlySummaryProvider);
+    }
+    if (_visitedTabs.contains(_HqTab.transactions)) {
+      ref.read(hqTransactionsProvider.notifier).fetchInitial();
+    }
   }
 
   @override
@@ -140,14 +153,21 @@ class _HqLedgerScreenState extends ConsumerState<HqLedgerScreen> {
                         label: '계좌별 잔액',
                         icon: Icons.account_balance_outlined,
                         selected: _tab == _HqTab.balance,
-                        onTap: () => setState(() => _tab = _HqTab.balance),
+                        onTap: () => _selectTab(_HqTab.balance),
                       ),
                       const SizedBox(width: 6),
                       _TabButton(
                         label: '거래 내역',
                         icon: Icons.receipt_long_outlined,
                         selected: _tab == _HqTab.transactions,
-                        onTap: () => setState(() => _tab = _HqTab.transactions),
+                        onTap: () => _selectTab(_HqTab.transactions),
+                      ),
+                      const SizedBox(width: 6),
+                      _TabButton(
+                        label: '월별 집계',
+                        icon: Icons.bar_chart_rounded,
+                        selected: _tab == _HqTab.summary,
+                        onTap: () => _selectTab(_HqTab.summary),
                       ),
                     ],
                   ),
@@ -155,10 +175,19 @@ class _HqLedgerScreenState extends ConsumerState<HqLedgerScreen> {
                 Divider(height: 1, color: c.border),
                 Expanded(
                   child: IndexedStack(
-                    index: _tab == _HqTab.balance ? 0 : 1,
-                    children: const [
-                      _BalanceView(),
-                      _TransactionsView(),
+                    index: switch (_tab) {
+                      _HqTab.balance => 0,
+                      _HqTab.transactions => 1,
+                      _HqTab.summary => 2,
+                    },
+                    children: [
+                      const _BalanceView(),
+                      _visitedTabs.contains(_HqTab.transactions)
+                          ? const _TransactionsView()
+                          : const SizedBox.shrink(),
+                      _visitedTabs.contains(_HqTab.summary)
+                          ? const _MonthlySummaryView()
+                          : const SizedBox.shrink(),
                     ],
                   ),
                 ),
@@ -515,6 +544,55 @@ class _TransactionsViewState extends ConsumerState<_TransactionsView> {
     _updateFilter((f) => f.copyWith(search: ''));
   }
 
+  Future<void> _pickCustomDateRange(HqTransactionFilter filter) async {
+    final now = DateTime.now();
+    final firstDate = DateTime(2010);
+    final lastDate = DateTime(2035);
+    DateTime clampDate(DateTime d) =>
+        d.isBefore(firstDate) ? firstDate : (d.isAfter(lastDate) ? lastDate : d);
+    DateTime initialStart = now;
+    DateTime initialEnd = now;
+    if (filter.customFromDate != null) {
+      initialStart = DateTime.tryParse(filter.customFromDate!) ?? now;
+    }
+    if (filter.customToDate != null) {
+      initialEnd = DateTime.tryParse(filter.customToDate!) ?? initialStart;
+    }
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: firstDate,
+      lastDate: lastDate,
+      initialDateRange: DateTimeRange(
+        start: clampDate(initialStart),
+        end: clampDate(initialEnd.isBefore(initialStart) ? initialStart : initialEnd),
+      ),
+      builder: (context, child) {
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        final c = context.colors;
+        return Theme(
+          data: Theme.of(context).copyWith(
+            colorScheme: (isDark ? ColorScheme.dark : ColorScheme.light)(
+              primary: c.accentCorp,
+              onPrimary: Colors.white,
+              surface: c.bgCard,
+              onSurface: c.textPrimary,
+            ),
+          ),
+          child: child!,
+        );
+      },
+    );
+    if (picked != null && mounted) {
+      _updateFilter(
+        (f) => f.copyWith(
+          preset: HqDatePreset.custom,
+          customFromDate: () => _dateFmt.format(picked.start),
+          customToDate: () => _dateFmt.format(picked.end),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.colors;
@@ -582,11 +660,29 @@ class _TransactionsViewState extends ConsumerState<_TransactionsView> {
                 child: Row(
                   children: [
                     for (final p in HqDatePreset.values) ...[
-                      _SmallChip(
-                        label: p.label,
-                        selected: filter.preset == p,
-                        onTap: () => _updateFilter((f) => f.copyWith(preset: p)),
-                      ),
+                      if (p == HqDatePreset.custom)
+                        _SmallChip(
+                          label: filter.preset == HqDatePreset.custom &&
+                                  filter.customFromDate != null &&
+                                  filter.customToDate != null
+                              ? '${filter.customFromDate!.substring(5)} ~ ${filter.customToDate!.substring(5)}'
+                              : p.label,
+                          icon: Icons.calendar_month_outlined,
+                          selected: filter.preset == HqDatePreset.custom,
+                          onTap: () => _pickCustomDateRange(filter),
+                        )
+                      else
+                        _SmallChip(
+                          label: p.label,
+                          selected: filter.preset == p,
+                          onTap: () => _updateFilter(
+                            (f) => f.copyWith(
+                              preset: p,
+                              customFromDate: () => null,
+                              customToDate: () => null,
+                            ),
+                          ),
+                        ),
                       const SizedBox(width: 4),
                     ],
                   ],
@@ -762,6 +858,29 @@ class _TransactionCard extends StatelessWidget {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),
+                    if (!tx.isBalanced) ...[
+                      const SizedBox(height: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF59E0B).withAlpha(30),
+                          borderRadius: BorderRadius.circular(3),
+                          border: Border.all(
+                            color: const Color(0xFFF59E0B).withAlpha(140),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: const Text(
+                          '차액/미분류',
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFFD97706),
+                          ),
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 4),
                     Text(
                       [
@@ -881,6 +1000,38 @@ class _HqTransactionDetailSheet extends StatelessWidget {
             const SizedBox(height: 12),
             Divider(color: c.border, height: 1),
             const SizedBox(height: 14),
+            if (!tx.isBalanced) ...[
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF59E0B).withAlpha(25),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: const Color(0xFFF59E0B).withAlpha(120),
+                    width: 0.8,
+                  ),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded,
+                        size: 16, color: Color(0xFFD97706)),
+                    SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '은행 거래 금액과 회계 분개 합계가 일치하지 않는 미분류/차액 전표입니다.',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFB45309),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             _SheetInfoRow(
               label: '거래 구분',
               value: sortLabel,
@@ -1019,6 +1170,558 @@ class _SheetInfoRow extends StatelessWidget {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+// ── 월별 자금 집계 ───────────────────────────────────────────────────────────
+
+class _MonthlySummaryView extends ConsumerWidget {
+  const _MonthlySummaryView();
+
+  void _shiftMonth(WidgetRef ref, DateTime current, int delta) {
+    final next = DateTime(current.year, current.month + delta, 1);
+    final now = DateTime.now();
+    final thisMonth = DateTime(now.year, now.month, 1);
+    if (next.isAfter(thisMonth)) return;
+    ref.read(hqSummaryMonthProvider.notifier).state = next;
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.colors;
+    final month = ref.watch(hqSummaryMonthProvider);
+    final summaryAsync = ref.watch(hqMonthlySummaryProvider);
+    final now = DateTime.now();
+    final isCurrentMonth = month.year == now.year && month.month == now.month;
+    final monthLabel = '${month.year}년 ${month.month}월';
+
+    return Column(
+      children: [
+        Container(
+          color: c.bgCard,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          child: Row(
+            children: [
+              IconButton(
+                icon: const Icon(Icons.chevron_left_rounded, size: 22),
+                color: c.textPrimary,
+                tooltip: '이전 달',
+                onPressed: () => _shiftMonth(ref, month, -1),
+              ),
+              Expanded(
+                child: Text(
+                  monthLabel,
+                  textAlign: TextAlign.center,
+                  style: AppTextStyles.titleSm.copyWith(
+                    color: c.textPrimary,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.chevron_right_rounded, size: 22),
+                color: isCurrentMonth ? c.textDisabled : c.textPrimary,
+                tooltip: '다음 달',
+                onPressed: isCurrentMonth ? null : () => _shiftMonth(ref, month, 1),
+              ),
+            ],
+          ),
+        ),
+        Divider(height: 1, color: c.border),
+        Expanded(
+          child: RefreshIndicator(
+            color: c.accentCorp,
+            onRefresh: () async {
+              ref.invalidate(hqMonthlySummaryProvider);
+              await ref
+                  .read(hqMonthlySummaryProvider.future)
+                  .catchError((_) => null);
+            },
+            child: summaryAsync.when(
+              loading: () =>
+                  const Center(child: CircularProgressIndicator(strokeWidth: 2)),
+              error: (e, _) => ListView(
+                children: [
+                  const SizedBox(height: 80),
+                  ErrorView(
+                    message: '월별 자금 집계를 불러오지 못했습니다.',
+                    subMessage: e.toString().replaceFirst('Exception: ', ''),
+                    onRetry: () => ref.invalidate(hqMonthlySummaryProvider),
+                  ),
+                ],
+              ),
+              data: (summary) {
+                if (summary == null) {
+                  return ListView(
+                    children: const [
+                      SizedBox(height: 80),
+                      ErrorView.empty(message: '조회 가능한 월별 집계 데이터가 없습니다.'),
+                    ],
+                  );
+                }
+                return ListView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  padding: const EdgeInsets.all(12),
+                  children: [
+                    _SummaryKpiCard(summary: summary),
+                    const SizedBox(height: 10),
+                    _SummarySectionCard(
+                      title: '수입 · 영업수익',
+                      accent: _incomeColor,
+                      section: summary.revenue,
+                    ),
+                    const SizedBox(height: 8),
+                    _SummarySectionCard(
+                      title: '수입 · 기타수입',
+                      accent: const Color(0xFF0D9488),
+                      section: summary.incomeOther,
+                    ),
+                    const SizedBox(height: 8),
+                    _SummarySectionCard(
+                      title: '지출 · 영업비용',
+                      accent: _expenseColor,
+                      section: summary.cost,
+                    ),
+                    const SizedBox(height: 8),
+                    _SummarySectionCard(
+                      title: '지출 · 기타지출',
+                      accent: const Color(0xFFF59E0B),
+                      section: summary.expenseOther,
+                    ),
+                    if (summary.hasSideItems) ...[
+                      const SizedBox(height: 10),
+                      _SummarySideCard(summary: summary),
+                    ],
+                    if (summary.affiliates.isNotEmpty) ...[
+                      const SizedBox(height: 10),
+                      _SummaryAffiliatesCard(affiliates: summary.affiliates),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SummaryKpiCard extends StatelessWidget {
+  final HqMonthlySummaryModel summary;
+  const _SummaryKpiCard({required this.summary});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: c.bgCard,
+        border: Border.all(color: c.border, width: 0.8),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('기초 잔액',
+                        style: AppTextStyles.caption.copyWith(color: c.textMuted)),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${_won.format(summary.openingBalance)} 원',
+                      style: AppTextStyles.bodySm.copyWith(
+                        color: c.textSecond,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text('기말 잔액',
+                        style: AppTextStyles.caption.copyWith(color: c.textMuted)),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${_won.format(summary.closingBalance)} 원',
+                      style: AppTextStyles.titleSm.copyWith(
+                        color: c.textPrimary,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Divider(height: 1, color: c.border),
+          const SizedBox(height: 10),
+          _PeriodRow(
+            label: '총 수입',
+            amounts: summary.incomeTotal,
+            color: _incomeColor,
+            bold: true,
+          ),
+          const SizedBox(height: 4),
+          _PeriodRow(
+            label: '총 지출',
+            amounts: summary.expenseTotal,
+            color: _expenseColor,
+            bold: true,
+          ),
+          const SizedBox(height: 4),
+          _PeriodRow(
+            label: '영업 순수지',
+            amounts: summary.operatingNet,
+            color: summary.operatingNet.cur >= 0 ? _incomeColor : _expenseColor,
+          ),
+          const SizedBox(height: 4),
+          _PeriodRow(
+            label: '총 순수지',
+            amounts: summary.net,
+            color: summary.net.cur >= 0 ? _incomeColor : _expenseColor,
+            bold: true,
+          ),
+          const SizedBox(height: 6),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              Text(
+                '당월 / 전월 / 당해누계',
+                style: AppTextStyles.caption.copyWith(
+                  color: c.textMuted,
+                  fontSize: 10,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PeriodRow extends StatelessWidget {
+  final String label;
+  final HqPeriodAmounts amounts;
+  final Color color;
+  final bool bold;
+
+  const _PeriodRow({
+    required this.label,
+    required this.amounts,
+    required this.color,
+    this.bold = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Row(
+      children: [
+        SizedBox(
+          width: 72,
+          child: Text(
+            label,
+            style: AppTextStyles.caption.copyWith(
+              color: c.textSecond,
+              fontWeight: bold ? FontWeight.bold : FontWeight.normal,
+            ),
+          ),
+        ),
+        Expanded(
+          child: Text(
+            _won.format(amounts.cur),
+            textAlign: TextAlign.end,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: bold ? FontWeight.bold : FontWeight.w600,
+              color: color,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            _won.format(amounts.prev),
+            textAlign: TextAlign.end,
+            style: AppTextStyles.caption.copyWith(
+              color: c.textMuted,
+              fontSize: 11,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            _won.format(amounts.ytd),
+            textAlign: TextAlign.end,
+            style: AppTextStyles.caption.copyWith(
+              color: c.textSecond,
+              fontSize: 11,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _SummarySectionCard extends StatelessWidget {
+  final String title;
+  final Color accent;
+  final HqMonthlySummarySection section;
+
+  const _SummarySectionCard({
+    required this.title,
+    required this.accent,
+    required this.section,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Material(
+      color: c.bgCard,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(6),
+        side: BorderSide(color: c.border, width: 0.8),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+          childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+          title: Row(
+            children: [
+              Container(width: 3, height: 14, color: accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  title,
+                  style: AppTextStyles.bodySm.copyWith(
+                    color: c.textPrimary,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              Text(
+                '${_won.format(section.total.cur)} 원',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold,
+                  color: accent,
+                ),
+              ),
+            ],
+          ),
+          subtitle: Padding(
+            padding: const EdgeInsets.only(left: 11, top: 2),
+            child: Text(
+              '전월 ${_won.format(section.total.prev)} · 누계 ${_won.format(section.total.ytd)}',
+              style: AppTextStyles.caption.copyWith(
+                color: c.textMuted,
+                fontSize: 10.5,
+              ),
+            ),
+          ),
+          children: section.groups.isEmpty
+              ? [
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '해당 항목 내역이 없습니다.',
+                      style: AppTextStyles.caption.copyWith(color: c.textMuted),
+                    ),
+                  ),
+                ]
+              : [
+                  for (final group in section.groups) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6, bottom: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              group.name,
+                              style: AppTextStyles.caption.copyWith(
+                                color: c.textPrimary,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            _won.format(group.cur),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.bold,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    for (final row in group.rows)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8, bottom: 3),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                row.name,
+                                style: AppTextStyles.caption.copyWith(
+                                  color: c.textSecond,
+                                  fontSize: 11,
+                                ),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            Text(
+                              _won.format(row.cur),
+                              style: AppTextStyles.caption.copyWith(
+                                color: c.textSecond,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    Divider(height: 8, color: c.border.withAlpha(120)),
+                  ],
+                ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SummarySideCard extends StatelessWidget {
+  final HqMonthlySummaryModel summary;
+  const _SummarySideCard({required this.summary});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: c.bgCard,
+        border: Border.all(color: c.border, width: 0.8),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '참고 항목 (집계 제외 / 검산)',
+            style: AppTextStyles.bodySm.copyWith(
+              color: c.textPrimary,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (!summary.transferIn.isAllZero)
+            _PeriodRow(label: '이체 입금', amounts: summary.transferIn, color: c.textSecond),
+          if (!summary.transferOut.isAllZero)
+            _PeriodRow(label: '이체 출금', amounts: summary.transferOut, color: c.textSecond),
+          if (!summary.cancelIn.isAllZero)
+            _PeriodRow(label: '취소 입금', amounts: summary.cancelIn, color: c.textSecond),
+          if (!summary.cancelOut.isAllZero)
+            _PeriodRow(label: '취소 출금', amounts: summary.cancelOut, color: c.textSecond),
+          if (!summary.unclassifiedIn.isAllZero)
+            _PeriodRow(
+              label: '미분류 입금',
+              amounts: summary.unclassifiedIn,
+              color: const Color(0xFFD97706),
+            ),
+          if (!summary.unclassifiedOut.isAllZero)
+            _PeriodRow(
+              label: '미분류 출금',
+              amounts: summary.unclassifiedOut,
+              color: const Color(0xFFD97706),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SummaryAffiliatesCard extends StatelessWidget {
+  final List<HqAffiliateFlow> affiliates;
+  const _SummaryAffiliatesCard({required this.affiliates});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.colors;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: c.bgCard,
+        border: Border.all(color: c.border, width: 0.8),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '관계사/프로젝트 자금이동',
+            style: AppTextStyles.bodySm.copyWith(
+              color: c.textPrimary,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (final aff in affiliates)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          aff.label,
+                          style: AppTextStyles.caption.copyWith(
+                            color: c.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        Text(
+                          '당월 순액 ${_won.format(aff.cur.net)} · 누계 ${_won.format(aff.ytd.net)}',
+                          style: AppTextStyles.caption.copyWith(
+                            color: c.textMuted,
+                            fontSize: 10.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Text(
+                    '${aff.cur.net >= 0 ? '+' : ''}${_won.format(aff.cur.net)}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: aff.cur.net >= 0 ? _incomeColor : _expenseColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
     );

@@ -395,7 +395,7 @@ void main() {
   });
 
   group('extractDioDetailMessage', () {
-    test('returns fallback when response data is non-Map (HTML/List/null)', () {
+    test('extracts detail/error/message/list/field errors and falls back for HTML/null', () {
       final req = RequestOptions(path: '/api/v1/test/');
       final htmlErr = DioException(
         requestOptions: req,
@@ -410,10 +410,10 @@ void main() {
         response: Response(
           requestOptions: req,
           statusCode: 400,
-          data: ['오류 1'],
+          data: ['정산 마감일(2026-11-30) 이전의 거래는 수정할 수 없습니다.'],
         ),
       );
-      final mapErr = DioException(
+      final detailErr = DioException(
         requestOptions: req,
         response: Response(
           requestOptions: req,
@@ -421,10 +421,46 @@ void main() {
           data: {'detail': '권한이 없습니다.'},
         ),
       );
+      final errorKeyErr = DioException(
+        requestOptions: req,
+        response: Response(
+          requestOptions: req,
+          statusCode: 400,
+          data: {'error': 'valid integer project parameter is required'},
+        ),
+      );
+      final messageErr = DioException(
+        requestOptions: req,
+        response: Response(
+          requestOptions: req,
+          statusCode: 400,
+          data: {'message': '처리에 실패했습니다.'},
+        ),
+      );
+      final fieldErr = DioException(
+        requestOptions: req,
+        response: Response(
+          requestOptions: req,
+          statusCode: 400,
+          data: {'content': ['이 필드는 100자 이하여야 합니다.']},
+        ),
+      );
 
       expect(extractDioDetailMessage(htmlErr, '기본 오류'), '기본 오류');
-      expect(extractDioDetailMessage(listErr, '기본 오류'), '기본 오류');
-      expect(extractDioDetailMessage(mapErr, '기본 오류'), '권한이 없습니다.');
+      expect(
+        extractDioDetailMessage(listErr, '기본 오류'),
+        '정산 마감일(2026-11-30) 이전의 거래는 수정할 수 없습니다.',
+      );
+      expect(extractDioDetailMessage(detailErr, '기본 오류'), '권한이 없습니다.');
+      expect(
+        extractDioDetailMessage(errorKeyErr, '기본 오류'),
+        'valid integer project parameter is required',
+      );
+      expect(extractDioDetailMessage(messageErr, '기본 오류'), '처리에 실패했습니다.');
+      expect(
+        extractDioDetailMessage(fieldErr, '기본 오류'),
+        '이 필드는 100자 이하여야 합니다.',
+      );
     });
   });
 }

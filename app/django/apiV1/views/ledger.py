@@ -1,5 +1,9 @@
+import calendar
 import logging
-from datetime import datetime
+from collections import defaultdict
+from datetime import date, datetime
+
+from dateutil.relativedelta import relativedelta
 
 logger = logging.getLogger(__name__)
 
@@ -926,6 +930,7 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
             'destroy': 'ledger.delete',
             'validate_balance': 'ledger.read',
             'balance_by_account': 'ledger.read',
+            'monthly_cashflow': 'ledger.read',
         }.get(self.action, 'ledger.read')
 
     def get_queryset(self):
@@ -1115,6 +1120,107 @@ class ProjectBankTransactionViewSet(viewsets.ModelViewSet):
             result = result.exclude(balance=0)
 
         return Response(list(result))
+
+    @action(detail=False, methods=['get'])
+    def monthly_cashflow(self, request):
+        """프로젝트 월별 캐시플로우 집계 (직불 계좌 기본 제외, transfer/cancel 분개 제외)"""
+        project = request.query_params.get('project')
+        p_id = _parse_int(project)
+        if p_id is None:
+            return Response(
+                {'error': 'valid integer project parameter is required'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_months = request.query_params.get('months')
+        months = _parse_int(raw_months) if raw_months not in (None, '') else 6
+        if months is None:
+            return Response(
+                {'error': 'months must be integer'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        months = max(1, min(months, 24))
+
+        directpay = (
+            request.query_params.get('direct')
+            or request.query_params.get('bank_account__directpay')
+            or '0'
+        )
+        include_directpay = str(directpay).lower() in ('i', 'true', '1')
+
+        today = timezone.localdate()
+        start_month = today.replace(day=1) - relativedelta(months=months - 1)
+        end_date = date(today.year, today.month, calendar.monthrange(today.year, today.month)[1])
+
+        buckets = {}
+        month_keys = []
+        for i in range(months):
+            cur = start_month + relativedelta(months=i)
+            ym = f'{cur.year:04d}-{cur.month:02d}'
+            month_keys.append(ym)
+            buckets[ym] = {
+                'year_month': ym,
+                'month_label': f'{cur.month}월',
+                'income': 0,
+                'expense': 0,
+                'balance': 0,
+            }
+
+        user = request.user
+        is_privileged = user.is_superuser or getattr(user, 'work_manager', False)
+        if not is_privileged and p_id not in set(get_accessible_project_ids(user)):
+            month_list = [buckets[k] for k in month_keys]
+            return Response({
+                'project': p_id,
+                'months': month_list,
+                'current_month': month_list[-1],
+            })
+
+        tx_qs = ProjectBankTransaction.objects.filter(
+            project_id=p_id,
+            deal_date__gte=start_month,
+            deal_date__lte=end_date,
+        ).exclude(
+            project__issue_project__status='9'
+        )
+        if not include_directpay:
+            tx_qs = tx_qs.filter(bank_account__directpay=False)
+
+        tx_rows = list(tx_qs.values('transaction_id', 'deal_date', 'sort_id', 'amount'))
+        tx_ids = [row['transaction_id'] for row in tx_rows if row['transaction_id']]
+
+        excluded_by_tx = defaultdict(int)
+        if tx_ids:
+            excluded_entries = ProjectAccountingEntry.objects.filter(
+                project_id=p_id,
+                transaction_id__in=tx_ids,
+                account__category__in=('transfer', 'cancel'),
+            ).values('transaction_id').annotate(excluded_total=Sum('amount'))
+            for row in excluded_entries:
+                excluded_by_tx[row['transaction_id']] = row['excluded_total'] or 0
+
+        for row in tx_rows:
+            ym = row['deal_date'].strftime('%Y-%m')
+            bucket = buckets.get(ym)
+            if bucket is None:
+                continue
+            effective = max(0, (row['amount'] or 0) - excluded_by_tx.get(row['transaction_id'], 0))
+            if row['sort_id'] == 1:
+                bucket['income'] += effective
+            elif row['sort_id'] == 2:
+                bucket['expense'] += effective
+
+        month_list = []
+        for k in month_keys:
+            b = buckets[k]
+            b['balance'] = b['income'] - b['expense']
+            month_list.append(b)
+
+        return Response({
+            'project': p_id,
+            'months': month_list,
+            'current_month': month_list[-1],
+        })
 
     @action(detail=False, methods=['get'])
     def daily_transactions(self, request):

@@ -8,6 +8,7 @@ import '../../../core/providers/permission_provider.dart';
 import '../../../core/providers/project_provider.dart';
 import '../../../core/theme/app_colors_extension.dart';
 import '../../../core/widgets/error_view.dart';
+import '../data/models/ledger_models.dart';
 import '../providers/ledger_provider.dart';
 import 'widgets/account_balance_card.dart';
 import 'widgets/cashflow_mini_chart_card.dart';
@@ -38,17 +39,6 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
     // 화면 재진입 시 유지된 검색어 필터와 입력창 표시를 일치시킴
     _searchController.text = ref.read(ledgerSearchQueryProvider);
     _transactionsScrollController.addListener(_onTransactionsScroll);
-
-    // ── 화면 진입 시 현재 선택된 프로젝트 기준으로 최신 데이터 동기화 ──
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        ref.invalidate(ledgerOverallAggregateProvider);
-        ref.invalidate(monthlyCashflowChartProvider);
-        ref.invalidate(projectBankAccountsProvider);
-        ref.invalidate(ledgerBalanceByAccountProvider);
-        ref.read(projectTransactionsProvider.notifier).fetchInitial();
-      }
-    });
   }
 
   @override
@@ -190,31 +180,18 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
 
   @override
   Widget build(BuildContext context) {
-    // ── 🔄 프로젝트 변경 감지 리스너: 프로젝트가 변경되면 출납 내역 및 자금 집계, 계좌 목록을 즉시 자동 갱신 ──
+    // ── 🔄 프로젝트 변경 감지 리스너: 검색 입력 컨트롤러만 정리 (프로바이더는 watch로 자동 갱신) ──
     ref.listen(selectedRealEstateProjectProvider, (previous, next) {
       if (previous?.realProjectId != next?.realProjectId) {
         _debounceTimer?.cancel();
         _searchController.clear();
-        ref.invalidate(ledgerOverallAggregateProvider);
-        ref.invalidate(monthlyCashflowChartProvider);
-        ref.invalidate(projectBankAccountsProvider);
-        ref.invalidate(ledgerBalanceByAccountProvider);
-        ref.read(ledgerSearchQueryProvider.notifier).state = '';
-        ref.read(ledgerSelectedBankAccFilterProvider.notifier).state = null;
-        ref.read(projectTransactionsProvider.notifier).fetchInitial();
       }
     });
 
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-    final canRead = ref.can(Perm.ledgerRead, projectSlug: selectedProject?.slug);
-    final aggregateAsync = ref.watch(ledgerOverallAggregateProvider);
-    final currentTab = ref.watch(ledgerCurrentSubTabProvider);
-    final bankAccountsAsync = ref.watch(projectBankAccountsProvider);
-    final sortFilter = ref.watch(ledgerSortFilterProvider);
-    final selectedBankAcc = ref.watch(ledgerSelectedBankAccFilterProvider);
-    final datePreset = ref.watch(ledgerDatePresetProvider);
-    final fromDate = ref.watch(ledgerFromDateFilterProvider);
-    final toDate = ref.watch(ledgerToDateFilterProvider);
+    final isAccessLoading = ref.watch(ledgerAccessLoadingProvider);
+    final canRead = selectedProject != null &&
+        ref.can(Perm.ledgerRead, projectSlug: selectedProject.slug);
 
     return Scaffold(
       backgroundColor: context.colors.bgPrimary,
@@ -295,39 +272,27 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
                     ],
                   ),
                 ),
-                IconButton(
-                  onPressed: () {
-                    ref.invalidate(ledgerOverallAggregateProvider);
-                    ref.invalidate(monthlyCashflowChartProvider);
-                    ref.invalidate(ledgerBalanceByAccountProvider);
-                    ref.invalidate(projectBankAccountsProvider);
-                    ref.read(projectTransactionsProvider.notifier).fetchInitial();
-                  },
-                  icon: const Icon(Icons.refresh_rounded, size: 18),
-                  tooltip: '새로고침',
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(),
-                  color: context.colors.textSecond,
-                ),
+                if (!isAccessLoading && canRead)
+                  IconButton(
+                    onPressed: () {
+                      ref.invalidate(projectMonthlyCashflowProvider);
+                      ref.invalidate(ledgerBalanceByAccountProvider);
+                      ref.invalidate(projectBankAccountsProvider);
+                      ref.read(projectTransactionsProvider.notifier).fetchInitial();
+                    },
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    tooltip: '새로고침',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    color: context.colors.textSecond,
+                  ),
               ],
             ),
           ),
           Divider(color: context.colors.border, height: 1),
 
-          // ── 아래부터 스크롤 가능한 본문 영역 (CustomScrollView) ───────────────
-          if (!canRead)
-            const Expanded(
-              child: Center(
-                child: Padding(
-                  padding: EdgeInsets.all(24.0),
-                  child: ErrorView.empty(
-                    message: '회계 자금 내역을 조회할 권한이 없습니다.',
-                    subMessage: '관리자에게 [회계 자금 조회] 권한(ledger.read)을 요청해 주세요.',
-                  ),
-                ),
-              ),
-            )
-          else if (selectedProject == null)
+          // ── 아래부터 권한/프로젝트 가드 후에만 데이터 프로바이더 구독 ───────────────
+          if (selectedProject == null)
             Expanded(
               child: Center(
                 child: Column(
@@ -357,18 +322,47 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
                 ),
               ),
             )
+          else if (isAccessLoading)
+            const Expanded(
+              child: Center(
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            )
+          else if (!canRead)
+            const Expanded(
+              child: Center(
+                child: Padding(
+                  padding: EdgeInsets.all(24.0),
+                  child: ErrorView.empty(
+                    message: '회계 자금 내역을 조회할 권한이 없습니다.',
+                    subMessage: '관리자에게 [회계 자금 조회] 권한(ledger.read)을 요청해 주세요.',
+                    icon: Icons.lock_outline_rounded,
+                  ),
+                ),
+              ),
+            )
           else
             Expanded(
-              child: RefreshIndicator(
-                color: context.colors.accentProject,
-                onRefresh: () async {
-                  ref.invalidate(ledgerOverallAggregateProvider);
-                  ref.invalidate(monthlyCashflowChartProvider);
-                  ref.invalidate(ledgerBalanceByAccountProvider);
-                  ref.invalidate(projectBankAccountsProvider);
-                  await ref.read(projectTransactionsProvider.notifier).fetchInitial();
-                },
-                child: CustomScrollView(
+              child: Consumer(
+                builder: (context, ref, _) {
+                  final aggregateAsync = ref.watch(ledgerOverallAggregateProvider);
+                  final currentTab = ref.watch(ledgerCurrentSubTabProvider);
+                  final bankAccountsAsync = ref.watch(projectBankAccountsProvider);
+                  final sortFilter = ref.watch(ledgerSortFilterProvider);
+                  final selectedBankAcc = ref.watch(ledgerSelectedBankAccFilterProvider);
+                  final datePreset = ref.watch(ledgerDatePresetProvider);
+                  final fromDate = ref.watch(ledgerFromDateFilterProvider);
+                  final toDate = ref.watch(ledgerToDateFilterProvider);
+
+                  return RefreshIndicator(
+                    color: context.colors.accentProject,
+                    onRefresh: () async {
+                      ref.invalidate(projectMonthlyCashflowProvider);
+                      ref.invalidate(ledgerBalanceByAccountProvider);
+                      ref.invalidate(projectBankAccountsProvider);
+                      await ref.read(projectTransactionsProvider.notifier).fetchInitial();
+                    },
+                    child: CustomScrollView(
                 controller: _transactionsScrollController,
                 physics: const AlwaysScrollableScrollPhysics(),
                 slivers: [
@@ -395,25 +389,25 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
                             children: [
                               _KpiItem(
                                 label: '총 잔고액',
-                                value: _formatToBillion(aggregate.totalBalance),
+                                value: formatLedgerCompactKrw(aggregate.totalBalance),
                                 color: const Color(0xFF38BDF8),
                               ),
                               _divider(),
                               _KpiItem(
                                 label: '당월 입금',
-                                value: _formatToBillion(aggregate.monthIncome),
+                                value: formatLedgerCompactKrw(aggregate.monthIncome),
                                 color: const Color(0xFF10B981),
                               ),
                               _divider(),
                               _KpiItem(
                                 label: '당월 지출',
-                                value: _formatToBillion(aggregate.monthExpense),
+                                value: formatLedgerCompactKrw(aggregate.monthExpense),
                                 color: const Color(0xFFEF4444),
                               ),
                               _divider(),
                               _KpiItem(
                                 label: '당월 수지차',
-                                value: _formatToBillion(aggregate.monthBalance),
+                                value: formatLedgerCompactKrw(aggregate.monthBalance),
                                 color: aggregate.monthBalance >= 0
                                     ? const Color(0xFF10B981)
                                     : const Color(0xFFEF4444),
@@ -511,38 +505,44 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
                                 border: Border.all(
                                     color: context.colors.border, width: 0.8),
                               ),
-                              child: TextField(
-                                controller: _searchController,
-                                onChanged: _onSearchChanged,
-                                style: AppTextStyles.bodySecond.copyWith(
-                                  color: context.colors.textPrimary,
-                                  fontSize: 13,
-                                ),
-                                decoration: InputDecoration(
-                                  isDense: true,
-                                  hintText: '적요, 거래처, 계정과목, 메모 검색...',
-                                  hintStyle: AppTextStyles.bodySecond.copyWith(
-                                    color: context.colors.textMuted,
-                                    fontSize: 12.5,
-                                  ),
-                                  prefixIcon: Icon(
-                                    Icons.search_rounded,
-                                    size: 18,
-                                    color: context.colors.textMuted,
-                                  ),
-                                  suffixIcon: _searchController.text.isNotEmpty
-                                      ? IconButton(
-                                          icon: const Icon(
-                                              Icons.clear_rounded,
-                                              size: 16),
-                                          color: context.colors.textMuted,
-                                          onPressed: _onClearSearch,
-                                        )
-                                      : null,
-                                  border: InputBorder.none,
-                                  contentPadding:
-                                      const EdgeInsets.symmetric(vertical: 9),
-                                ),
+                              child: ValueListenableBuilder<TextEditingValue>(
+                                valueListenable: _searchController,
+                                builder: (context, value, _) {
+                                  return TextField(
+                                    controller: _searchController,
+                                    onChanged: _onSearchChanged,
+                                    style: AppTextStyles.bodySecond.copyWith(
+                                      color: context.colors.textPrimary,
+                                      fontSize: 13,
+                                    ),
+                                    decoration: InputDecoration(
+                                      isDense: true,
+                                      hintText: '적요, 거래처, 계정과목, 메모 검색...',
+                                      hintStyle: AppTextStyles.bodySecond.copyWith(
+                                        color: context.colors.textMuted,
+                                        fontSize: 12.5,
+                                      ),
+                                      prefixIcon: Icon(
+                                        Icons.search_rounded,
+                                        size: 18,
+                                        color: context.colors.textMuted,
+                                      ),
+                                      suffixIcon: value.text.isNotEmpty
+                                          ? IconButton(
+                                              icon: const Icon(
+                                                  Icons.clear_rounded,
+                                                  size: 16),
+                                              color: context.colors.textMuted,
+                                              tooltip: '검색어 지우기',
+                                              onPressed: _onClearSearch,
+                                            )
+                                          : null,
+                                      border: InputBorder.none,
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(vertical: 9),
+                                    ),
+                                  );
+                                },
                               ),
                             ),
                             const SizedBox(height: 8),
@@ -846,8 +846,10 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
                   ),
                 ],
               ),
+            );
+                },
+              ),
             ),
-          ),
         ],
       ),
     );
@@ -948,7 +950,12 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
                 final acc = items[index];
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 12),
-                  child: AccountBalanceCard(item: acc),
+                  child: AccountBalanceCard(
+                    item: acc,
+                    onTap: acc.bankId == null
+                        ? null
+                        : () => _openTransactionsForAccount(acc.bankId!),
+                  ),
                 );
               },
               childCount: items.length,
@@ -982,7 +989,13 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
                 final acc = imprestItems[index];
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 12),
-                  child: AccountBalanceCard(item: acc, isImprest: true),
+                  child: AccountBalanceCard(
+                    item: acc,
+                    isImprest: true,
+                    onTap: acc.bankId == null
+                        ? null
+                        : () => _openTransactionsForAccount(acc.bankId!),
+                  ),
                 );
               },
               childCount: imprestItems.length,
@@ -993,18 +1006,11 @@ class _LedgerScreenState extends ConsumerState<LedgerScreen> {
     );
   }
 
-  String _formatToBillion(int amount) {
-    if (amount == 0) return '0원';
-    final isNegative = amount < 0;
-    final absAmount = amount.abs();
-    final double billion = absAmount / 100000000;
-    final prefix = isNegative ? '-' : '';
-
-    if (billion >= 10000) {
-      final double trillion = billion / 10000;
-      return '$prefix${trillion.toStringAsFixed(1)}조원';
-    }
-    return '$prefix${billion.toStringAsFixed(1)}억원';
+  void _openTransactionsForAccount(int bankId) {
+    ref.read(ledgerSelectedBankAccFilterProvider.notifier).state = bankId;
+    ref.read(ledgerCurrentSubTabProvider.notifier).state =
+        LedgerSubTab.transactions;
+    ref.read(projectTransactionsProvider.notifier).fetchInitial();
   }
 
   Widget _divider() {

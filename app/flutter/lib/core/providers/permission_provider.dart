@@ -1,9 +1,20 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../features/project/data/models/project_model.dart';
 import '../../features/project/providers/project_provider.dart';
+import '../constants/permissions.dart';
 import '../models/user_model.dart';
 import 'auth_provider.dart';
 import 'project_provider.dart';
+
+// ── 공개 워크스페이스 비멤버 기본 열람 허용 권한 (Vue WORK_CORE_READ_PERMS와 100% 동일) ──
+const _workCoreReadPerms = <String>{
+  Perm.meetingRead,
+  Perm.issueRead,
+  Perm.newsRead,
+  Perm.docsRead,
+  Perm.forumRead,
+  Perm.calendarRead,
+};
 
 // ── 전역 권한 집합 (사용자가 멤버로 속한 모든 프로젝트 권한 병합 — Vue의 globalPermSet과 100% 동일) ──
 
@@ -64,8 +75,8 @@ bool _evaluatePermission({
     if (target == null) {
       return false;
     }
-    // 공개 워크스페이스 읽기 요청 허용 (HQ 권한 제외)
-    if (!isHqPerm && target.isPublic && _isReadOnlyPerm(code)) {
+    // 공개 워크스페이스 읽기 요청 허용 (WORK_CORE 읽기 권한 한정 — HQ/부동산 기밀 읽기 제외)
+    if (!isHqPerm && target.isPublic && _workCoreReadPerms.contains(code)) {
       return true;
     }
     return target.myPerms.contains(code);
@@ -82,7 +93,9 @@ bool _evaluatePermission({
     if (isAdmin) {
       return true;
     }
-    if (!isHqPerm && selectedWorkspace.isPublic && _isReadOnlyPerm(code)) {
+    if (!isHqPerm &&
+        selectedWorkspace.isPublic &&
+        _workCoreReadPerms.contains(code)) {
       return true;
     }
     return selectedWorkspace.myPerms.contains(code);
@@ -175,10 +188,20 @@ extension WidgetRefPermissionX on WidgetRef {
 }
 
 extension RefPermissionX on Ref {
-  /// Ref (Provider 내부)용 can 헬퍼
+  /// Ref (Provider 내부)용 can 헬퍼 (`watch` 기반)
   bool can(String code, {String? projectSlug, bool global = false}) {
     return _evaluateWithGetter(
       watch,
+      code: code,
+      projectSlug: projectSlug,
+      global: global,
+    );
+  }
+
+  /// Notifier 메서드 내부 1회성 권한 확인 (`read` 기반)
+  bool canOnce(String code, {String? projectSlug, bool global = false}) {
+    return _evaluateWithGetter(
+      read,
       code: code,
       projectSlug: projectSlug,
       global: global,

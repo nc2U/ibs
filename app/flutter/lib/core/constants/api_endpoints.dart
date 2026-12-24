@@ -46,11 +46,22 @@ abstract class ApiEndpoints {
   static const String contracts     = '/api/v1/contract/';
 
   // ── Ledger ───────────────────────────────────────
-  static const String ledgers            = '/api/v1/ledger/';
-  static const String companies          = '/api/v1/company/';
-  static const String hqBankAccounts     = '/api/v1/ledger/company-bank-account/';
-  static const String hqTransactions     = '/api/v1/ledger/company-transaction/';
-  static const String hqBalanceByAccount = '/api/v1/ledger/company-transaction/balance_by_account/';
+  static const String companies            = '/api/v1/company/';
+  static const String hqBankAccounts       = '/api/v1/ledger/company-bank-account/';
+  static const String hqTransactions       = '/api/v1/ledger/company-transaction/';
+  static const String hqBalanceByAccount   = '/api/v1/ledger/company-transaction/balance_by_account/';
+  static const String hqMonthlySummary     = '/api/v1/ledger/company-transaction/monthly_summary/';
+  static const String projectBankAccounts  = '/api/v1/ledger/project-bank-account/';
+  static const String projectTransactions  = '/api/v1/ledger/project-transaction/';
+  static const String projectTransactionDetail = '/api/v1/ledger/project-transaction/{id}/';
+  static const String projectBalanceByAccount  = '/api/v1/ledger/project-transaction/balance_by_account/';
+  static const String projectMonthlyCashflow   = '/api/v1/ledger/project-transaction/monthly_cashflow/';
+  static const String projectCompositeTransactionDetail = '/api/v1/ledger/project-composite-transaction/{id}/';
+  static const String ledgerPayments       = '/api/v1/ledger/payment/';
+  static const String ledgerPaymentDetail  = '/api/v1/ledger/payment/{id}/';
+  static const String ledgerAllPayments    = '/api/v1/ledger/all-payment/';
+  static const String ledgerPaymentSummary = '/api/v1/ledger/payment-summary/';
+  static const String ledgerOverallSummary = '/api/v1/ledger/overall-summary/';
 
   // ── Company Philosophy ───────────────────────────
   static const String companyPhilosophyCurrent = '/api/v1/company-philosophy/current/';

@@ -1,6 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../../core/api/api_client.dart';
+import '../../../../core/constants/api_endpoints.dart';
 import '../../../../core/providers/dio_provider.dart';
 import 'models/ledger_models.dart';
 
@@ -19,20 +20,24 @@ class LedgerRepository {
   Future<List<ProjectBankAccountModel>> fetchProjectBankAccounts(int projectId) async {
     try {
       final response = await dio.get(
-        '/api/v1/ledger/project-bank-account/',
+        ApiEndpoints.projectBankAccounts,
         queryParameters: {'project': projectId, 'is_hide': false, 'inactive': false, 'limit': 500},
       );
       final List<dynamic> results = response.data is Map && response.data.containsKey('results')
           ? response.data['results']
           : (response.data is List ? response.data : []);
-      return results.map((json) => ProjectBankAccountModel.fromJson(json)).toList();
-    } catch (e) {
-      return [];
+      return results
+          .whereType<Map<String, dynamic>>()
+          .map(ProjectBankAccountModel.fromJson)
+          .toList();
+    } on DioException catch (e) {
+      throw Exception(extractDioDetailMessage(e, '프로젝트 계좌 목록을 불러오지 못했습니다.'));
     }
   }
 
   /// 1-2. 프로젝트 거래 전표 적요 및 비고(프로젝트 메모) 수정 (PATCH)
-  Future<bool> updateTransactionNoteAndContent({
+  /// 실패 시 서버 상세 에러 메시지(정산 마감일, 권한, 유효성 검증)를 포함한 Exception throw
+  Future<void> updateTransactionNoteAndContent({
     required int pk,
     String? content,
     String? note,
@@ -43,12 +48,14 @@ class LedgerRepository {
       if (note != null) data['note'] = note;
 
       final response = await dio.patch(
-        '/api/v1/ledger/project-transaction/$pk/',
+        ApiEndpoints.resolve(ApiEndpoints.projectTransactionDetail, {'id': pk}),
         data: data,
       );
-      return response.statusCode == 200;
-    } catch (e) {
-      return false;
+      if (response.statusCode != 200) {
+        throw Exception('전표 저장에 실패했습니다. (HTTP ${response.statusCode})');
+      }
+    } on DioException catch (e) {
+      throw Exception(extractDioDetailMessage(e, '전표 저장에 실패했습니다.'));
     }
   }
 
@@ -86,7 +93,7 @@ class LedgerRepository {
       }
 
       final response = await dio.get(
-        '/api/v1/ledger/project-transaction/',
+        ApiEndpoints.projectTransactions,
         queryParameters: queryParams,
       );
 
@@ -94,7 +101,10 @@ class LedgerRepository {
       final List<dynamic> results = data is Map && data.containsKey('results')
           ? data['results']
           : (data is List ? data : []);
-      final items = results.map((json) => ProjectTransactionItemModel.fromJson(json)).toList();
+      final items = results
+          .whereType<Map<String, dynamic>>()
+          .map(ProjectTransactionItemModel.fromJson)
+          .toList();
       final bool hasMore = data is Map && data.containsKey('next')
           ? data['next'] != null
           : items.length >= limit;
@@ -105,70 +115,20 @@ class LedgerRepository {
     }
   }
 
-  /// 2-1. 프로젝트 거래 전표 목록 조회 (집계/차트용)
-  Future<List<ProjectTransactionItemModel>> fetchProjectTransactions({
-    required int projectId,
-    String? search,
-    String? sort,
-    int? bankAccount,
-    String? fromDate,
-    String? toDate,
-    int page = 1,
-    int limit = 10,
-  }) async {
-    try {
-      final res = await fetchProjectTransactionsPage(
-        projectId: projectId,
-        search: search,
-        sort: sort,
-        bankAccount: bankAccount,
-        fromDate: fromDate,
-        toDate: toDate,
-        page: page,
-        limit: limit,
-      );
-      return res.items;
-    } catch (_) {
-      return [];
-    }
-  }
-
-  /// 2-2. 조건에 맞는 거래 전체 조회 (집계/차트용, 전 페이지 순회로 누락 방지)
-  Future<List<ProjectTransactionItemModel>> fetchAllProjectTransactions({
-    required int projectId,
-    String? sort,
-    String? fromDate,
-    String? toDate,
-    int pageSize = 1000,
-    int maxPages = 20,
-  }) async {
-    final all = <ProjectTransactionItemModel>[];
-    for (var page = 1; page <= maxPages; page++) {
-      final res = await fetchProjectTransactionsPage(
-        projectId: projectId,
-        sort: sort,
-        fromDate: fromDate,
-        toDate: toDate,
-        page: page,
-        limit: pageSize,
-      );
-      all.addAll(res.items);
-      if (!res.hasMore) break;
-    }
-    return all;
-  }
-
   /// 3. 계좌별 잔액 현황 조회 (/api/v1/ledger/project-transaction/balance_by_account/?project={projectId})
   Future<List<ProjectBalanceByAccountModel>> fetchBalanceByAccount(int projectId) async {
     try {
       final response = await dio.get(
-        '/api/v1/ledger/project-transaction/balance_by_account/',
+        ApiEndpoints.projectBalanceByAccount,
         queryParameters: {'project': projectId},
       );
 
       if (response.data is List) {
         final List<dynamic> list = response.data;
-        return list.map((json) => ProjectBalanceByAccountModel.fromJson(json)).toList();
+        return list
+            .whereType<Map<String, dynamic>>()
+            .map(ProjectBalanceByAccountModel.fromJson)
+            .toList();
       }
       return [];
     } on DioException catch (e) {
@@ -176,72 +136,24 @@ class LedgerRepository {
     }
   }
 
-  /// 4. 회계 자금 총괄 KPI 계산 (100% 팩트 기반: 총 잔고액 | 당월 입금 | 당월 지출 | 당월 수지차)
-  Future<LedgerOverallAggregateModel?> fetchLedgerAggregate(int projectId) async {
+  /// 4. 프로젝트 월별 캐시플로우 집계 조회 (직불 계좌 및 transfer/cancel 제외)
+  Future<ProjectMonthlyCashflowModel> fetchMonthlyCashflow(
+    int projectId, {
+    int months = 6,
+  }) async {
     try {
-      final now = DateTime.now();
-      final monthStr = '${now.year}-${now.month.toString().padLeft(2, '0')}';
-      final lastDay = DateTime(now.year, now.month + 1, 0).day.toString().padLeft(2, '0');
-      final fromDate = '$monthStr-01';
-      final toDate = '$monthStr-$lastDay';
-
-      // 1. 계좌별 잔액 조회 (모든 프로젝트 계좌 실시간 가용 잔액)
-      final balancesFuture = fetchBalanceByAccount(projectId).catchError((_) => <ProjectBalanceByAccountModel>[]);
-
-      // 2. 당월 입금 거래 내역 조회 (sort=1, 당월 일자 범위 지정)
-      final monthIncomeFuture = fetchAllProjectTransactions(
-        projectId: projectId,
-        sort: '1',
-        fromDate: fromDate,
-        toDate: toDate,
+      final response = await dio.get(
+        ApiEndpoints.projectMonthlyCashflow,
+        queryParameters: {'project': projectId, 'months': months},
       );
-
-      // 3. 당월 출금 거래 내역 조회 (sort=2, 당월 일자 범위 지정)
-      final monthExpenseFuture = fetchAllProjectTransactions(
-        projectId: projectId,
-        sort: '2',
-        fromDate: fromDate,
-        toDate: toDate,
-      );
-
-      final results = await Future.wait([
-        balancesFuture,
-        monthIncomeFuture,
-        monthExpenseFuture,
-      ]);
-
-      final balances = results[0] as List<ProjectBalanceByAccountModel>;
-      final incTransactions = results[1] as List<ProjectTransactionItemModel>;
-      final expTransactions = results[2] as List<ProjectTransactionItemModel>;
-
-      int totalBalance = 0;
-      for (final item in balances) {
-        totalBalance += item.balance;
+      if (response.data is Map<String, dynamic>) {
+        return ProjectMonthlyCashflowModel.fromJson(
+          response.data as Map<String, dynamic>,
+        );
       }
-
-      // 당월(YYYY-MM)에 해당하는 실제 거래 금액만 필터링하여 합산
-      int monthIncome = 0;
-      for (final tx in incTransactions) {
-        if (tx.dealDate.startsWith(monthStr)) {
-          monthIncome += tx.amount;
-        }
-      }
-
-      int monthExpense = 0;
-      for (final tx in expTransactions) {
-        if (tx.dealDate.startsWith(monthStr)) {
-          monthExpense += tx.amount;
-        }
-      }
-
-      return LedgerOverallAggregateModel(
-        totalBalance: totalBalance,
-        monthIncome: monthIncome,
-        monthExpense: monthExpense,
-        monthBalance: monthIncome - monthExpense,
-      );
-    } catch (e) {
-      return null;
+      return const ProjectMonthlyCashflowModel(months: []);
+    } on DioException catch (e) {
+      throw Exception(extractDioDetailMessage(e, '월별 캐시플로우 현황을 불러오지 못했습니다.'));
     }
   }
 }

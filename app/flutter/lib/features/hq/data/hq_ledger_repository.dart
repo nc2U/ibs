@@ -119,4 +119,28 @@ class HqLedgerRepository {
       throw Exception(extractDioDetailMessage(e, '거래 내역을 불러오지 못했습니다.'));
     }
   }
+
+  /// 월별 자금 집계 조회 (/api/v1/ledger/company-transaction/monthly_summary/)
+  Future<HqMonthlySummaryModel> fetchMonthlySummary({
+    required int companyId,
+    required String fromDate,
+    required String toDate,
+  }) async {
+    try {
+      final res = await dio.get(
+        ApiEndpoints.hqMonthlySummary,
+        queryParameters: {
+          'company': companyId,
+          'from_date': fromDate,
+          'to_date': toDate,
+        },
+      );
+      if (res.data is Map<String, dynamic>) {
+        return HqMonthlySummaryModel.fromJson(res.data as Map<String, dynamic>);
+      }
+      throw Exception('월별 자금 집계 응답 형식이 올바르지 않습니다.');
+    } on DioException catch (e) {
+      throw Exception(extractDioDetailMessage(e, '월별 자금 집계를 불러오지 못했습니다.'));
+    }
+  }
 }

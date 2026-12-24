@@ -15,6 +15,8 @@ class HqCompanyModel {
   final String? shortName;
   final bool isDefault;
   final int? comIssueProject;
+  final List<int> comIssueProjects;
+  final bool isHqLocked;
 
   const HqCompanyModel({
     required this.pk,
@@ -22,18 +24,26 @@ class HqCompanyModel {
     this.shortName,
     this.isDefault = false,
     this.comIssueProject,
+    this.comIssueProjects = const [],
+    this.isHqLocked = false,
   });
 
   String get displayName =>
       (shortName != null && shortName!.trim().isNotEmpty) ? shortName! : name;
 
   factory HqCompanyModel.fromJson(Map<String, dynamic> json) {
+    final rawProjects = json['com_issue_projects'];
+    final parsedProjects = rawProjects is List
+        ? rawProjects.whereType<num>().map((e) => e.toInt()).toList()
+        : const <int>[];
     return HqCompanyModel(
       pk: json['pk'] as int? ?? 0,
       name: json['name']?.toString() ?? '',
       shortName: json['short_name']?.toString(),
       isDefault: json['is_default'] == true,
       comIssueProject: json['com_issue_project'] as int?,
+      comIssueProjects: parsedProjects,
+      isHqLocked: json['is_hq_locked'] == true,
     );
   }
 }
@@ -200,4 +210,268 @@ class HqTransactionPage {
   final bool hasMore;
 
   const HqTransactionPage({required this.items, required this.hasMore});
+}
+
+// ── 본사 월별 자금 집계 모델 (/api/v1/ledger/company-transaction/monthly_summary/) ──
+
+class HqPeriodAmounts {
+  final int prev;
+  final int cur;
+  final int ytd;
+
+  const HqPeriodAmounts({
+    this.prev = 0,
+    this.cur = 0,
+    this.ytd = 0,
+  });
+
+  bool get isAllZero => prev == 0 && cur == 0 && ytd == 0;
+
+  factory HqPeriodAmounts.fromJson(dynamic json) {
+    if (json is! Map) return const HqPeriodAmounts();
+    return HqPeriodAmounts(
+      prev: _toInt(json['prev']),
+      cur: _toInt(json['cur']),
+      ytd: _toInt(json['ytd']),
+    );
+  }
+}
+
+class HqMonthlySummaryRow {
+  final int account;
+  final String code;
+  final String name;
+  final String category;
+  final int prev;
+  final int cur;
+  final int ytd;
+
+  const HqMonthlySummaryRow({
+    required this.account,
+    required this.code,
+    required this.name,
+    required this.category,
+    this.prev = 0,
+    this.cur = 0,
+    this.ytd = 0,
+  });
+
+  factory HqMonthlySummaryRow.fromJson(Map<String, dynamic> json) {
+    return HqMonthlySummaryRow(
+      account: _toInt(json['account']),
+      code: json['code']?.toString() ?? '',
+      name: json['name']?.toString() ?? '',
+      category: json['category']?.toString() ?? '',
+      prev: _toInt(json['prev']),
+      cur: _toInt(json['cur']),
+      ytd: _toInt(json['ytd']),
+    );
+  }
+}
+
+class HqMonthlySummaryGroup {
+  final String name;
+  final List<HqMonthlySummaryRow> rows;
+  final int prev;
+  final int cur;
+  final int ytd;
+
+  const HqMonthlySummaryGroup({
+    required this.name,
+    this.rows = const [],
+    this.prev = 0,
+    this.cur = 0,
+    this.ytd = 0,
+  });
+
+  factory HqMonthlySummaryGroup.fromJson(Map<String, dynamic> json) {
+    final rawRows = json['rows'];
+    return HqMonthlySummaryGroup(
+      name: json['name']?.toString() ?? '',
+      rows: rawRows is List
+          ? rawRows
+              .whereType<Map<String, dynamic>>()
+              .map(HqMonthlySummaryRow.fromJson)
+              .toList()
+          : const [],
+      prev: _toInt(json['prev']),
+      cur: _toInt(json['cur']),
+      ytd: _toInt(json['ytd']),
+    );
+  }
+}
+
+class HqMonthlySummarySection {
+  final List<HqMonthlySummaryGroup> groups;
+  final HqPeriodAmounts total;
+
+  const HqMonthlySummarySection({
+    this.groups = const [],
+    this.total = const HqPeriodAmounts(),
+  });
+
+  factory HqMonthlySummarySection.fromJson(dynamic json) {
+    if (json is! Map) return const HqMonthlySummarySection();
+    final rawGroups = json['groups'];
+    return HqMonthlySummarySection(
+      groups: rawGroups is List
+          ? rawGroups
+              .whereType<Map<String, dynamic>>()
+              .map(HqMonthlySummaryGroup.fromJson)
+              .toList()
+          : const [],
+      total: HqPeriodAmounts.fromJson(json['total']),
+    );
+  }
+}
+
+class HqAffiliateFlowPeriod {
+  final int lend;
+  final int collect;
+  final int borrow;
+  final int repay;
+  final int otherIn;
+  final int otherOut;
+  final int net;
+
+  const HqAffiliateFlowPeriod({
+    this.lend = 0,
+    this.collect = 0,
+    this.borrow = 0,
+    this.repay = 0,
+    this.otherIn = 0,
+    this.otherOut = 0,
+    this.net = 0,
+  });
+
+  factory HqAffiliateFlowPeriod.fromJson(dynamic json) {
+    if (json is! Map) return const HqAffiliateFlowPeriod();
+    return HqAffiliateFlowPeriod(
+      lend: _toInt(json['lend']),
+      collect: _toInt(json['collect']),
+      borrow: _toInt(json['borrow']),
+      repay: _toInt(json['repay']),
+      otherIn: _toInt(json['other_in']),
+      otherOut: _toInt(json['other_out']),
+      net: _toInt(json['net']),
+    );
+  }
+}
+
+class HqAffiliateFlow {
+  final int affiliate;
+  final String label;
+  final String sort;
+  final HqAffiliateFlowPeriod cur;
+  final HqAffiliateFlowPeriod ytd;
+
+  const HqAffiliateFlow({
+    required this.affiliate,
+    required this.label,
+    required this.sort,
+    this.cur = const HqAffiliateFlowPeriod(),
+    this.ytd = const HqAffiliateFlowPeriod(),
+  });
+
+  factory HqAffiliateFlow.fromJson(Map<String, dynamic> json) {
+    return HqAffiliateFlow(
+      affiliate: _toInt(json['affiliate']),
+      label: json['label']?.toString() ?? '',
+      sort: json['sort']?.toString() ?? '',
+      cur: HqAffiliateFlowPeriod.fromJson(json['cur']),
+      ytd: HqAffiliateFlowPeriod.fromJson(json['ytd']),
+    );
+  }
+}
+
+class HqMonthlySummaryModel {
+  final int company;
+  final String fromDate;
+  final String toDate;
+  final int openingBalance;
+  final int closingBalance;
+  final HqMonthlySummarySection revenue;
+  final HqMonthlySummarySection incomeOther;
+  final HqPeriodAmounts incomeTotal;
+  final HqMonthlySummarySection cost;
+  final HqMonthlySummarySection expenseOther;
+  final HqPeriodAmounts expenseTotal;
+  final HqPeriodAmounts operatingNet;
+  final HqPeriodAmounts net;
+  final HqPeriodAmounts transferIn;
+  final HqPeriodAmounts transferOut;
+  final HqPeriodAmounts cancelIn;
+  final HqPeriodAmounts cancelOut;
+  final HqPeriodAmounts unclassifiedIn;
+  final HqPeriodAmounts unclassifiedOut;
+  final List<HqAffiliateFlow> affiliates;
+
+  const HqMonthlySummaryModel({
+    required this.company,
+    required this.fromDate,
+    required this.toDate,
+    this.openingBalance = 0,
+    this.closingBalance = 0,
+    this.revenue = const HqMonthlySummarySection(),
+    this.incomeOther = const HqMonthlySummarySection(),
+    this.incomeTotal = const HqPeriodAmounts(),
+    this.cost = const HqMonthlySummarySection(),
+    this.expenseOther = const HqMonthlySummarySection(),
+    this.expenseTotal = const HqPeriodAmounts(),
+    this.operatingNet = const HqPeriodAmounts(),
+    this.net = const HqPeriodAmounts(),
+    this.transferIn = const HqPeriodAmounts(),
+    this.transferOut = const HqPeriodAmounts(),
+    this.cancelIn = const HqPeriodAmounts(),
+    this.cancelOut = const HqPeriodAmounts(),
+    this.unclassifiedIn = const HqPeriodAmounts(),
+    this.unclassifiedOut = const HqPeriodAmounts(),
+    this.affiliates = const [],
+  });
+
+  bool get hasSideItems =>
+      !transferIn.isAllZero ||
+      !transferOut.isAllZero ||
+      !cancelIn.isAllZero ||
+      !cancelOut.isAllZero ||
+      !unclassifiedIn.isAllZero ||
+      !unclassifiedOut.isAllZero;
+
+  factory HqMonthlySummaryModel.fromJson(Map<String, dynamic> json) {
+    final income = json['income'] is Map ? json['income'] as Map : const {};
+    final expense = json['expense'] is Map ? json['expense'] as Map : const {};
+    final transfer = json['transfer'] is Map ? json['transfer'] as Map : const {};
+    final cancel = json['cancel'] is Map ? json['cancel'] as Map : const {};
+    final unclassified =
+        json['unclassified'] is Map ? json['unclassified'] as Map : const {};
+    final rawAff = json['affiliates'];
+
+    return HqMonthlySummaryModel(
+      company: _toInt(json['company']),
+      fromDate: json['from_date']?.toString() ?? '',
+      toDate: json['to_date']?.toString() ?? '',
+      openingBalance: _toInt(json['opening_balance']),
+      closingBalance: _toInt(json['closing_balance']),
+      revenue: HqMonthlySummarySection.fromJson(income['revenue']),
+      incomeOther: HqMonthlySummarySection.fromJson(income['other']),
+      incomeTotal: HqPeriodAmounts.fromJson(income['total']),
+      cost: HqMonthlySummarySection.fromJson(expense['cost']),
+      expenseOther: HqMonthlySummarySection.fromJson(expense['other']),
+      expenseTotal: HqPeriodAmounts.fromJson(expense['total']),
+      operatingNet: HqPeriodAmounts.fromJson(json['operating_net']),
+      net: HqPeriodAmounts.fromJson(json['net']),
+      transferIn: HqPeriodAmounts.fromJson(transfer['in']),
+      transferOut: HqPeriodAmounts.fromJson(transfer['out']),
+      cancelIn: HqPeriodAmounts.fromJson(cancel['in']),
+      cancelOut: HqPeriodAmounts.fromJson(cancel['out']),
+      unclassifiedIn: HqPeriodAmounts.fromJson(unclassified['in']),
+      unclassifiedOut: HqPeriodAmounts.fromJson(unclassified['out']),
+      affiliates: rawAff is List
+          ? rawAff
+              .whereType<Map<String, dynamic>>()
+              .map(HqAffiliateFlow.fromJson)
+              .toList()
+          : const [],
+    );
+  }
 }

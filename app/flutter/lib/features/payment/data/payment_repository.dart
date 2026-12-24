@@ -1,5 +1,7 @@
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/api/api_client.dart';
+import '../../../../core/constants/api_endpoints.dart';
 import '../../../../core/providers/dio_provider.dart';
 import 'models/payment_models.dart';
 
@@ -35,7 +37,7 @@ class PaymentRepository {
   ) async {
     try {
       final response = await dio.get(
-        '/api/v1/ledger/payment-summary/',
+        ApiEndpoints.ledgerPaymentSummary,
         queryParameters: {'project': projectId},
       );
 
@@ -120,7 +122,7 @@ class PaymentRepository {
       }
 
       final response = await dio.get(
-        '/api/v1/ledger/payment/',
+        ApiEndpoints.ledgerPayments,
         queryParameters: queryParams,
       );
 
@@ -153,7 +155,7 @@ class PaymentRepository {
   ) async {
     try {
       final response = await dio.get(
-        '/api/v1/ledger/overall-summary/',
+        ApiEndpoints.ledgerOverallSummary,
         queryParameters: {'project': projectId},
       );
 
@@ -179,7 +181,7 @@ class PaymentRepository {
   }) async {
     try {
       final response = await dio.get(
-        '/api/v1/ledger/all-payment/',
+        ApiEndpoints.ledgerAllPayments,
         queryParameters: {
           'project': projectId,
           'contract': contractId,
@@ -232,46 +234,70 @@ class PaymentRepository {
   }
 
   /// 5. 계약 및 납부회차 매칭 업데이트 (PATCH /api/v1/ledger/payment/{paymentPk}/)
-  Future<bool> updateContractPayment({
+  /// 1순위 복합거래 PATCH 시 403(ledger.update 미보유)인 경우에만 2순위 ContractPayment PATCH 폴백.
+  /// 400 등 도메인 검증 오류(정산 마감일, 초과납부 등)는 즉시 서버 메시지와 함께 반환.
+  Future<({bool ok, String? error})> updateContractPayment({
     required int paymentPk,
     int? contractId,
     int? installmentOrderId,
     int? bankTransactionId,
     int? accountingEntryId,
   }) async {
-    try {
-      // 1순위: 복합 거래 수정이 필요한 경우 (bankTransactionId + accountingEntryId가 있을 때 웹 방식과 호환)
-      if (bankTransactionId != null && accountingEntryId != null) {
-        try {
-          final patchData = <String, dynamic>{
-            'accounting_entries': [
-              {
-                'pk': accountingEntryId,
-                if (contractId != null) 'contract': contractId,
-                'installment_order': installmentOrderId,
-              },
-            ],
-          };
-          await dio.patch(
-            '/api/v1/ledger/project-composite-transaction/$bankTransactionId/',
-            data: patchData,
+    // 1순위: 복합 거래 수정이 필요한 경우 (bankTransactionId + accountingEntryId가 있을 때 웹 방식과 호환)
+    if (bankTransactionId != null && accountingEntryId != null) {
+      try {
+        final patchData = <String, dynamic>{
+          'accounting_entries': [
+            {
+              'pk': accountingEntryId,
+              if (contractId != null) 'contract': contractId,
+              'installment_order': installmentOrderId,
+            },
+          ],
+        };
+        await dio.patch(
+          ApiEndpoints.resolve(
+            ApiEndpoints.projectCompositeTransactionDetail,
+            {'id': bankTransactionId},
+          ),
+          data: patchData,
+        );
+        return (ok: true, error: null);
+      } on DioException catch (e) {
+        if (e.response?.statusCode != 403) {
+          return (
+            ok: false,
+            error: extractDioDetailMessage(e, '매칭 저장에 실패했습니다.'),
           );
-          return true;
-        } catch (_) {
-          // ledger.update 권한이 없고 payment.update 권한만 있는 경우 2순위로 폴백
         }
+        // ledger.update 권한이 없고 payment.update 권한만 있는 경우 2순위로 폴백
+      } catch (e) {
+        return (ok: false, error: e.toString().replaceFirst('Exception: ', ''));
       }
+    }
 
-      // 2순위: ContractPayment 직접 PATCH (payment.update 권한 사용, null 회차 해제 지원)
+    // 2순위: ContractPayment 직접 PATCH (payment.update 권한 사용, null 회차 해제 지원)
+    try {
       final data = <String, dynamic>{
         if (contractId != null) 'contract': contractId,
         'installment_order': installmentOrderId,
       };
 
-      await dio.patch('/api/v1/ledger/payment/$paymentPk/', data: data);
-      return true;
+      await dio.patch(
+        ApiEndpoints.resolve(
+          ApiEndpoints.ledgerPaymentDetail,
+          {'id': paymentPk},
+        ),
+        data: data,
+      );
+      return (ok: true, error: null);
+    } on DioException catch (e) {
+      return (
+        ok: false,
+        error: extractDioDetailMessage(e, '매칭 저장에 실패했습니다.'),
+      );
     } catch (e) {
-      return false;
+      return (ok: false, error: e.toString().replaceFirst('Exception: ', ''));
     }
   }
 

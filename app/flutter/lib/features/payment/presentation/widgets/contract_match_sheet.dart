@@ -122,7 +122,7 @@ class _ContractMatchBottomSheetState
           )
         : widget.paymentItem.contractId;
 
-    final success = await ref
+    final result = await ref
         .read(paymentTransactionsProvider.notifier)
         .matchPayment(
           paymentPk: widget.paymentItem.pk,
@@ -134,7 +134,7 @@ class _ContractMatchBottomSheetState
 
     if (mounted) {
       setState(() => _isSaving = false);
-      if (success) {
+      if (result.ok) {
         Navigator.pop(context);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -151,9 +151,10 @@ class _ContractMatchBottomSheetState
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              _selectedContract != null
-                  ? '계약 매칭 저장에 실패했습니다. 다시 시도해 주세요.'
-                  : '회차 변경 저장에 실패했습니다. 다시 시도해 주세요.',
+              result.error ??
+                  (_selectedContract != null
+                      ? '계약 매칭 저장에 실패했습니다. 다시 시도해 주세요.'
+                      : '회차 변경 저장에 실패했습니다. 다시 시도해 주세요.'),
             ),
             backgroundColor: context.colors.error,
             behavior: SnackBarBehavior.floating,

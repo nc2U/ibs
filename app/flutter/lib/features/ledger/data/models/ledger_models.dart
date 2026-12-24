@@ -1,4 +1,29 @@
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
+
+final _compactWonFmt = NumberFormat('#,###');
+
+/// KPI용 금액 축약 포맷 (1억 미만 왜곡 방지: 원/만원/억원/조원 분기)
+String formatLedgerCompactKrw(int amount) {
+  if (amount == 0) return '0원';
+  final isNegative = amount < 0;
+  final absAmount = amount.abs();
+  final prefix = isNegative ? '-' : '';
+
+  if (absAmount < 10000) {
+    return '$prefix${_compactWonFmt.format(absAmount)}원';
+  }
+  if (absAmount < 100000000) {
+    final manwon = (absAmount / 10000).round();
+    return '$prefix${_compactWonFmt.format(manwon)}만원';
+  }
+  final double billion = absAmount / 100000000;
+  if (billion >= 10000) {
+    final double trillion = billion / 10000;
+    return '$prefix${trillion.toStringAsFixed(1)}조원';
+  }
+  return '$prefix${billion.toStringAsFixed(1)}억원';
+}
 
 int _parseInt(dynamic val) {
   if (val == null) return 0;
@@ -52,8 +77,9 @@ class ProjectBankAccountModel {
 /// 💳 2. 프로젝트 거래 전표(출납) 모델 (/api/v1/ledger/project-transaction/)
 class ProjectTransactionItemModel {
   final int pk;
+  final String? transactionId;
   final int project;
-  final String? sort;           // '1': 입금/수입, '2': 출금/지출, '3': 대체/이체
+  final String? sort;           // '1': 입금/수입, '2': 출금/지출
   final String? sortName;
   final String? accountName;
   final String? content;
@@ -63,10 +89,13 @@ class ProjectTransactionItemModel {
   final int amount;
   final String dealDate;
   final String? note;
+  final String? creatorName;
+  final bool isBalanced;
   final List<ProjectAccountingEntryModel> accountingEntries;
 
   ProjectTransactionItemModel({
     required this.pk,
+    this.transactionId,
     required this.project,
     this.sort,
     this.sortName,
@@ -78,13 +107,16 @@ class ProjectTransactionItemModel {
     required this.amount,
     required this.dealDate,
     this.note,
+    this.creatorName,
+    this.isBalanced = true,
     this.accountingEntries = const [],
   });
 
   factory ProjectTransactionItemModel.fromJson(Map<String, dynamic> json) {
     final entries = (json['accounting_entries'] is List)
         ? (json['accounting_entries'] as List)
-            .map((e) => ProjectAccountingEntryModel.fromJson(e))
+            .whereType<Map<String, dynamic>>()
+            .map(ProjectAccountingEntryModel.fromJson)
             .toList()
         : <ProjectAccountingEntryModel>[];
 
@@ -96,26 +128,34 @@ class ProjectTransactionItemModel {
       firstAccount = entries.first.accountName;
     }
 
+    final sortStr = json['sort']?.toString();
+    final rawSortName = json['sort_desc'] ?? json['sort_name'];
+    final resolvedSortName = (rawSortName != null && rawSortName.toString().trim().isNotEmpty)
+        ? rawSortName.toString().trim()
+        : (sortStr == '1' ? '입금' : (sortStr == '2' ? '출금' : '기타'));
+
     return ProjectTransactionItemModel(
       pk: json['pk'] ?? json['id'] ?? 0,
+      transactionId: json['transaction_id']?.toString(),
       project: json['project'] ?? 0,
-      sort: json['sort']?.toString(),
-      sortName: json['sort_desc'] ?? json['sort_name'] ?? (json['sort'] == '1' ? '입금' : json['sort'] == '2' ? '출금' : '대체'),
-      accountName: firstAccount ?? json['account_name'],
+      sort: sortStr,
+      sortName: resolvedSortName,
+      accountName: firstAccount ?? json['account_name']?.toString(),
       content: json['content']?.toString(),
       trader: firstTrader ?? json['trader']?.toString(),
-      bankAccountId: json['bank_account'] is int ? json['bank_account'] : null,
-      bankAccountName: json['bank_account_desc'] ?? json['bank_account_name'],
+      bankAccountId: json['bank_account'] is int ? json['bank_account'] as int : null,
+      bankAccountName: (json['bank_account_desc'] ?? json['bank_account_name'])?.toString(),
       amount: _parseInt(json['amount']),
       dealDate: json['deal_date']?.toString() ?? '',
       note: json['note']?.toString(),
+      creatorName: json['creator_name']?.toString(),
+      isBalanced: json.containsKey('is_balanced') ? json['is_balanced'] == true : true,
       accountingEntries: entries,
     );
   }
 
   bool get isIncome => sort == '1';
   bool get isExpense => sort == '2';
-  bool get isTransfer => sort == '3';
 
   /// 계정과목 표출 텍스트 (예: '복리후생비', '소방 공사비 외 2건')
   String get displayAccountName {
@@ -186,9 +226,12 @@ class ProjectTransactionItemModel {
 class ProjectAccountingEntryModel {
   final int pk;
   final int? accountId;
+  final String? accountCode;
   final String? accountName;
+  final String? accountFullPath;
   final int amount;
   final String? trader;
+  final String? evidenceTypeDisplay;
   final bool isPayment;
   final int? contractId;
   final String? contractDisplay;
@@ -197,9 +240,12 @@ class ProjectAccountingEntryModel {
   ProjectAccountingEntryModel({
     required this.pk,
     this.accountId,
+    this.accountCode,
     this.accountName,
+    this.accountFullPath,
     required this.amount,
     this.trader,
+    this.evidenceTypeDisplay,
     this.isPayment = false,
     this.contractId,
     this.contractDisplay,
@@ -209,12 +255,22 @@ class ProjectAccountingEntryModel {
   factory ProjectAccountingEntryModel.fromJson(Map<String, dynamic> json) {
     return ProjectAccountingEntryModel(
       pk: json['pk'] ?? json['id'] ?? 0,
-      accountId: json['account'] is int ? json['account'] : (json['account'] is Map ? json['account']['pk'] : null),
-      accountName: json['account_name'] ?? json['account_desc'] ?? (json['account'] is Map ? json['account']['name'] : null),
+      accountId: json['account'] is int
+          ? json['account'] as int
+          : (json['account'] is Map ? json['account']['pk'] as int? : null),
+      accountCode: json['account_code']?.toString(),
+      accountName: (json['account_name'] ??
+              json['account_desc'] ??
+              (json['account'] is Map ? json['account']['name'] : null))
+          ?.toString(),
+      accountFullPath: json['account_full_path']?.toString(),
       amount: _parseInt(json['amount']),
       trader: json['trader']?.toString(),
+      evidenceTypeDisplay: json['evidence_type_display']?.toString(),
       isPayment: json['is_payment'] == true,
-      contractId: json['contract'] is int ? json['contract'] : (json['contract'] is Map ? json['contract']['pk'] : null),
+      contractId: json['contract'] is int
+          ? json['contract'] as int
+          : (json['contract'] is Map ? json['contract']['pk'] as int? : null),
       contractDisplay: json['contract_display']?.toString(),
       contractorDisplay: json['contractor_display']?.toString(),
     );
@@ -301,5 +357,48 @@ class MonthlyCashflowItemModel {
     required this.expense,
     required this.balance,
   });
+
+  factory MonthlyCashflowItemModel.fromJson(Map<String, dynamic> json) {
+    final ym = json['year_month']?.toString() ?? '';
+    final label = json['month_label']?.toString() ?? '';
+    final inc = _parseInt(json['income']);
+    final exp = _parseInt(json['expense']);
+    return MonthlyCashflowItemModel(
+      yearMonth: ym,
+      monthLabel: label,
+      income: inc,
+      expense: exp,
+      balance: json.containsKey('balance') ? _parseInt(json['balance']) : (inc - exp),
+    );
+  }
+}
+
+/// 📊 7. 프로젝트 월별 캐시플로우 API 응답 모델
+class ProjectMonthlyCashflowModel {
+  final List<MonthlyCashflowItemModel> months;
+  final MonthlyCashflowItemModel? currentMonth;
+
+  const ProjectMonthlyCashflowModel({
+    required this.months,
+    this.currentMonth,
+  });
+
+  factory ProjectMonthlyCashflowModel.fromJson(Map<String, dynamic> json) {
+    final rawMonths = json['months'];
+    final months = rawMonths is List
+        ? rawMonths
+            .whereType<Map<String, dynamic>>()
+            .map(MonthlyCashflowItemModel.fromJson)
+            .toList()
+        : <MonthlyCashflowItemModel>[];
+    final rawCur = json['current_month'];
+    final cur = rawCur is Map<String, dynamic>
+        ? MonthlyCashflowItemModel.fromJson(rawCur)
+        : (months.isNotEmpty ? months.last : null);
+    return ProjectMonthlyCashflowModel(
+      months: months,
+      currentMonth: cur,
+    );
+  }
 }
 

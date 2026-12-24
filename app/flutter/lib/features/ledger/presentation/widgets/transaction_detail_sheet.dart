@@ -52,6 +52,7 @@ class TransactionDetailSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
     final canEditNote = ref.can(Perm.ledgerUpdate, projectSlug: selectedProject?.slug);
+    final canReadPayment = ref.can(Perm.paymentRead, projectSlug: selectedProject?.slug);
 
     return SafeArea(
       child: SingleChildScrollView(
@@ -110,6 +111,39 @@ class TransactionDetailSheet extends ConsumerWidget {
             Divider(color: context.colors.border, height: 1),
             const SizedBox(height: 14),
 
+            if (!item.isBalanced) ...[
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFF59E0B).withAlpha(25),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: const Color(0xFFF59E0B).withAlpha(120),
+                    width: 0.8,
+                  ),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded,
+                        size: 16, color: Color(0xFFD97706)),
+                    SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '은행 거래 금액과 회계 분개 합계가 일치하지 않는 미분류/차액 전표입니다.',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFB45309),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+
             // 상세 내용
             _DetailRow(
               label: '거래 구분',
@@ -133,6 +167,8 @@ class TransactionDetailSheet extends ConsumerWidget {
               _DetailRow(label: '대표 계정과목', value: item.accountName!),
             if (item.note != null && item.note!.isNotEmpty)
               _DetailRow(label: '비고 / 메모', value: item.note!),
+            if (item.creatorName != null && item.creatorName!.trim().isNotEmpty)
+              _DetailRow(label: '등록자', value: item.creatorName!.trim()),
 
             // 복식분개 항목이 있는 경우
             if (item.accountingEntries.isNotEmpty) ...[
@@ -145,48 +181,62 @@ class TransactionDetailSheet extends ConsumerWidget {
                 ),
               ),
               const SizedBox(height: 6),
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: context.colors.bgSurface,
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Column(
-                  children: item.accountingEntries.map((e) {
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 2),
-                      child: Row(
+              for (final e in item.accountingEntries)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 6),
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: context.colors.bgSurface,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: context.colors.border, width: 0.7),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            e.accountName ?? '계정',
-                            style: AppTextStyles.caption.copyWith(
-                              color: context.colors.textPrimary,
-                            ),
-                          ),
-                          if (e.trader != null && e.trader!.isNotEmpty) ...[
-                            const SizedBox(width: 6),
-                            Text(
-                              '(${e.trader})',
+                          Expanded(
+                            child: Text(
+                              (e.accountFullPath != null &&
+                                      e.accountFullPath!.trim().isNotEmpty)
+                                  ? e.accountFullPath!.trim()
+                                  : (e.accountName ?? '계정과목 미지정'),
                               style: AppTextStyles.caption.copyWith(
-                                color: context.colors.textMuted,
-                                fontSize: 11,
+                                color: context.colors.textPrimary,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
-                          ],
-                          const Spacer(),
+                          ),
+                          const SizedBox(width: 8),
                           Text(
                             '${_currencyFormat.format(e.amount)}원',
                             style: AppTextStyles.caption.copyWith(
-                              color: context.colors.textPrimary,
+                              color: item.sortColor,
                               fontWeight: FontWeight.bold,
                             ),
                           ),
                         ],
                       ),
-                    );
-                  }).toList(),
+                      if ((e.trader?.trim().isNotEmpty ?? false) ||
+                          (e.evidenceTypeDisplay?.trim().isNotEmpty ?? false)) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          [
+                            if (e.trader?.trim().isNotEmpty ?? false)
+                              '거래처: ${e.trader!.trim()}',
+                            if (e.evidenceTypeDisplay?.trim().isNotEmpty ?? false)
+                              '증빙: ${e.evidenceTypeDisplay!.trim()}',
+                          ].join(' · '),
+                          style: AppTextStyles.caption.copyWith(
+                            color: context.colors.textMuted,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
                 ),
-              ),
             ],
 
             const SizedBox(height: 14),
@@ -262,8 +312,8 @@ class TransactionDetailSheet extends ConsumerWidget {
                   ],
                 ),
 
-                // 3. 순수 분양대금(분담금, is_payment=true) 수납건인 경우: 계약건 납부목록 전체보기 연동
-                if (item.paymentContractEntry != null) ...[
+                // 3. 순수 분양대금(분담금, is_payment=true) 수납건인 경우: 계약건 납부목록 전체보기 연동 (payment.read 권한 체크)
+                if (canReadPayment && item.paymentContractEntry != null) ...[
                   const SizedBox(height: 8),
                   SizedBox(
                     width: double.infinity,
@@ -278,8 +328,11 @@ class TransactionDetailSheet extends ConsumerWidget {
                         padding: const EdgeInsets.symmetric(vertical: 10),
                       ),
                       onPressed: () async {
+                        final rootContext =
+                            Navigator.of(context, rootNavigator: true).context;
+                        final messenger = ScaffoldMessenger.of(rootContext);
                         final container = ProviderScope.containerOf(
-                          Navigator.of(context, rootNavigator: true).context,
+                          rootContext,
                           listen: false,
                         );
                         Navigator.pop(context);
@@ -296,8 +349,18 @@ class TransactionDetailSheet extends ConsumerWidget {
                         }
 
                         if (targetContract == null && contractEntry.contractId != null) {
-                          final contractRepo = container.read(contractRepositoryProvider);
-                          targetContract = await contractRepo.fetchContractDetail(contractEntry.contractId!);
+                          try {
+                            final contractRepo = container.read(contractRepositoryProvider);
+                            targetContract = await contractRepo.fetchContractDetail(contractEntry.contractId!);
+                          } catch (_) {
+                            messenger.showSnackBar(
+                              const SnackBar(
+                                content: Text('계약 정보를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.'),
+                                behavior: SnackBarBehavior.floating,
+                              ),
+                            );
+                            return;
+                          }
                         }
 
                         if (targetContract != null) {

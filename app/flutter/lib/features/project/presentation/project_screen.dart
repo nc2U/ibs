@@ -50,6 +50,20 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
         ),
       );
     }
+    if (module == ProjectActiveModule.ledger) {
+      final canLedger = ref.canOnce(Perm.ledgerRead, projectSlug: currentProj?.slug);
+      if (!canLedger) {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('회계 자금 조회 권한(ledger.read)이 없습니다.'),
+            duration: Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
+    }
     if (module == ProjectActiveModule.sales) {
       final canSales = ref.canAnyOnce([
         Perm.salesRead,
@@ -118,6 +132,12 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
             slug: next.slug,
           ),
         );
+      } else if (activeModule == ProjectActiveModule.ledger) {
+        final hasLedgerPerm = ref.canOnce(Perm.ledgerRead, projectSlug: next.slug);
+        if (!hasLedgerPerm) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
+        }
       } else if (activeModule == ProjectActiveModule.sales) {
         final hasSalesPerm = ref.canAnyOnce([
           Perm.salesRead,
@@ -136,6 +156,8 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
     final isRealEstateProject =
         selectedProject != null && selectedProject.type == '2';
+    final canLedger = isRealEstateProject &&
+        ref.can(Perm.ledgerRead, projectSlug: selectedProject.slug);
     final canSales = isRealEstateProject &&
         ref.canAny([
           Perm.salesRead,
@@ -769,9 +791,22 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
               tags: const ['계좌 거래', '사업비 정산', '캐시플로우', '자금 집행'],
               icon: Icons.account_balance_wallet_outlined,
               accentColor: const Color(0xFFFBBF24), // Amber Gold
-              isEnabled: isRealEstateProject,
-              onTap: () => _openSubModule(ProjectActiveModule.ledger),
-              onDisabledTap: () => _handleDisabledModuleTap('회계 자금 관리'),
+              isEnabled: canLedger,
+              onTap: () => _openSubModule(ProjectActiveModule.ledger, selectedProject),
+              onDisabledTap: () {
+                if (!isRealEstateProject) {
+                  _handleDisabledModuleTap('회계 자금 관리');
+                } else {
+                  ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('회계 자금 조회 권한(ledger.read)이 없습니다.'),
+                      duration: Duration(seconds: 2),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                }
+              },
             ),
             const SizedBox(height: 10),
 

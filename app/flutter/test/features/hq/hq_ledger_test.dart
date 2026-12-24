@@ -48,11 +48,13 @@ class FakeHqLedgerRepository implements HqLedgerRepository {
   };
 
   Map<int, List<HqTransactionModel>> transactionsByCompany = const {};
+  Map<int, HqMonthlySummaryModel> monthlySummaryByCompany = const {};
 
   int fetchCompaniesCalls = 0;
   final List<({int companyId, String date, bool excludeZeroBalance})> balanceCalls = [];
   final List<({int companyId, int page, int? bankAccount, String? search, String? sort})>
       transactionCalls = [];
+  final List<({int companyId, String fromDate, String toDate})> monthlySummaryCalls = [];
 
   Completer<HqTransactionPage>? nextTransactionsCompleter;
   Object? throwOnTransactionPage;
@@ -140,6 +142,49 @@ class FakeHqLedgerRepository implements HqLedgerRepository {
           .toList();
     }
     return HqTransactionPage(items: list, hasMore: false);
+  }
+
+  @override
+  Future<HqMonthlySummaryModel> fetchMonthlySummary({
+    required int companyId,
+    required String fromDate,
+    required String toDate,
+  }) async {
+    monthlySummaryCalls.add((
+      companyId: companyId,
+      fromDate: fromDate,
+      toDate: toDate,
+    ));
+    return monthlySummaryByCompany[companyId] ??
+        HqMonthlySummaryModel(
+          company: companyId,
+          fromDate: fromDate,
+          toDate: toDate,
+          openingBalance: 1000000,
+          closingBalance: 2500000,
+          incomeTotal: const HqPeriodAmounts(prev: 1000000, cur: 2000000, ytd: 10000000),
+          expenseTotal: const HqPeriodAmounts(prev: 400000, cur: 500000, ytd: 3000000),
+          operatingNet: const HqPeriodAmounts(prev: 600000, cur: 1500000, ytd: 7000000),
+          net: const HqPeriodAmounts(prev: 600000, cur: 1500000, ytd: 7000000),
+          revenue: const HqMonthlySummarySection(
+            total: HqPeriodAmounts(prev: 1000000, cur: 2000000, ytd: 10000000),
+            groups: [
+              HqMonthlySummaryGroup(
+                name: '매출액',
+                cur: 2000000,
+                rows: [
+                  HqMonthlySummaryRow(
+                    account: 1,
+                    code: '4101',
+                    name: '용역매출',
+                    category: 'revenue',
+                    cur: 2000000,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        );
   }
 }
 
@@ -655,6 +700,137 @@ void main() {
       await tester.pumpWidget(buildHomeTab(hasHqAccess: false));
       await tester.pumpAndSettle();
       expect(find.text('본사 관리'), findsNothing);
+    });
+  });
+
+  group('7. 잠금 HQ 필터링 / 다중 HQ 워크스페이스 / 월별 집계 / 미균형 배지', () {
+    test('슈퍼유저는 isHqLocked 회사를 제외하고 비슈퍼유저는 comIssueProjects로 다중 HQ 매칭', () async {
+      final repo = FakeHqLedgerRepository()
+        ..companies = const [
+          HqCompanyModel(
+            pk: 1,
+            name: '잠금회사',
+            comIssueProject: 10,
+            comIssueProjects: [],
+            isHqLocked: true,
+          ),
+          HqCompanyModel(
+            pk: 2,
+            name: '정상회사A',
+            isDefault: true,
+            comIssueProject: 20,
+            comIssueProjects: [20, 21],
+          ),
+          HqCompanyModel(
+            pk: 3,
+            name: '정상회사B',
+            comIssueProject: 30,
+            comIssueProjects: [30],
+          ),
+        ];
+
+      final adminC = ProviderContainer(
+        overrides: [
+          hqLedgerRepositoryProvider.overrideWithValue(repo),
+          currentUserProvider.overrideWith((ref) async => _adminUser),
+          myProjectsProvider.overrideWith((ref) async => const []),
+        ],
+      );
+      addTearDown(adminC.dispose);
+      await adminC.read(currentUserProvider.future);
+      await adminC.read(hqCompaniesProvider.future);
+      expect(
+        adminC.read(hqAccessibleCompaniesProvider).valueOrNull?.map((c) => c.pk).toList(),
+        [2, 3],
+      );
+
+      // 두 번째 본사 워크스페이스(21)에서만 권한이 있어도 회사A(2)만 노출되고 회사B(3)는 노출되지 않음
+      final staffC = ProviderContainer(
+        overrides: [
+          hqLedgerRepositoryProvider.overrideWithValue(repo),
+          currentUserProvider.overrideWith((ref) async => _staffUser),
+          myProjectsProvider.overrideWith((ref) async => const [
+                ProjectModel(
+                  pk: 21,
+                  type: '1',
+                  status: '1',
+                  myPerms: [Perm.hqLedgerRead],
+                ),
+              ]),
+        ],
+      );
+      addTearDown(staffC.dispose);
+      await staffC.read(currentUserProvider.future);
+      await staffC.read(myProjectsProvider.future);
+      await staffC.read(hqCompaniesProvider.future);
+      expect(
+        staffC.read(hqAccessibleCompaniesProvider).valueOrNull?.map((c) => c.pk).toList(),
+        [2],
+      );
+    });
+
+    test('HqDatePreset.today 및 custom 범위 계산', () {
+      final (fromToday, toToday) = HqDatePreset.today.range;
+      expect(fromToday, isNotNull);
+      expect(fromToday, toToday);
+
+      const customFilter = HqTransactionFilter(
+        preset: HqDatePreset.custom,
+        customFromDate: '2026-10-01',
+        customToDate: '2026-10-15',
+      );
+      expect(customFilter.effectiveRange, ('2026-10-01', '2026-10-15'));
+    });
+
+    testWidgets('월별 집계 탭 렌더링 및 이전 달 이동, 미균형 거래 배지 표시', (tester) async {
+      final repo = FakeHqLedgerRepository()
+        ..transactionsByCompany = const {
+          1: [
+            HqTransactionModel(
+              pk: 50,
+              dealDate: '2026-12-10',
+              amount: 100000,
+              sortId: 2,
+              content: '미분류 테스트 거래',
+              isBalanced: false,
+            ),
+          ],
+        };
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            hqLedgerRepositoryProvider.overrideWithValue(repo),
+            currentUserProvider.overrideWith((ref) async => _adminUser),
+            myProjectsProvider.overrideWith((ref) async => const []),
+          ],
+          child: MaterialApp(
+            theme: _testTheme(),
+            home: const HqLedgerScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 초기에는 거래/월별집계 탭을 지연 마운트하여 API 미호출
+      expect(repo.monthlySummaryCalls, isEmpty);
+      expect(repo.transactionCalls, isEmpty);
+
+      // 거래 내역 탭 -> 미균형 경고 배지 노출
+      await tester.tap(find.text('거래 내역'));
+      await tester.pumpAndSettle();
+      expect(find.text('차액/미분류'), findsOneWidget);
+
+      // 월별 집계 탭 이동 -> KPI 및 이전 달 이동 검증
+      await tester.tap(find.text('월별 집계'));
+      await tester.pumpAndSettle();
+      expect(repo.monthlySummaryCalls.length, 1);
+      expect(find.text('기말 잔액'), findsOneWidget);
+      expect(find.text('수입 · 영업수익'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('이전 달'));
+      await tester.pumpAndSettle();
+      expect(repo.monthlySummaryCalls.length, 2);
     });
   });
 }

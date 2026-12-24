@@ -215,7 +215,7 @@ class PaymentTransactionsNotifier
   }
 
   /// 계약/회차 매칭 실행 후 목록 새로고침
-  Future<bool> matchPayment({
+  Future<({bool ok, String? error})> matchPayment({
     required int paymentPk,
     int? contractId,
     int? installmentOrderId,
@@ -223,7 +223,7 @@ class PaymentTransactionsNotifier
     int? accountingEntryId,
   }) async {
     final repository = ref.read(paymentRepositoryProvider);
-    final success = await repository.updateContractPayment(
+    final result = await repository.updateContractPayment(
       paymentPk: paymentPk,
       contractId: contractId,
       installmentOrderId: installmentOrderId,
@@ -231,7 +231,7 @@ class PaymentTransactionsNotifier
       accountingEntryId: accountingEntryId,
     );
 
-    if (success && mounted) {
+    if (result.ok && mounted) {
       // 목록 및 집계 갱신
       fetchInitial();
       ref.read(paymentContractListProvider.notifier).fetchInitial();
@@ -252,7 +252,7 @@ class PaymentTransactionsNotifier
         }
       }
     }
-    return success;
+    return result;
   }
 }
 

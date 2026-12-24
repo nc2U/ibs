@@ -406,14 +406,14 @@ String getDioErrorMessage(Object error) {
     final response = error.response;
     if (response?.data != null) {
       final dynamic data = response!.data;
-      if (data is Map<String, dynamic>) {
-        if (data.containsKey('detail')) {
+      if (data is Map) {
+        if (data['detail'] != null) {
           return data['detail'].toString();
         }
-        if (data.containsKey('message')) {
+        if (data['message'] != null) {
           return data['message'].toString();
         }
-        if (data.containsKey('error')) {
+        if (data['error'] != null) {
           return data['error'].toString();
         }
         // 필드별 유효성 검사 에러 (예: {'category': ['이 필드는 null일 수 없습니다.']})
@@ -421,13 +421,15 @@ String getDioErrorMessage(Object error) {
         data.forEach((key, val) {
           if (val is List && val.isNotEmpty) {
             messages.add('$key: ${val.first}');
-          } else if (val is String) {
+          } else if (val is String && val.trim().isNotEmpty) {
             messages.add('$key: $val');
           }
         });
         if (messages.isNotEmpty) {
           return messages.join('\n');
         }
+      } else if (data is List && data.isNotEmpty) {
+        return data.first.toString();
       } else if (data is String && data.isNotEmpty) {
         return data;
       }
@@ -443,11 +445,30 @@ String getDioErrorMessage(Object error) {
   return error.toString();
 }
 
-/// DioException 응답 본문이 Map 인 경우에만 `detail` 메시지를 안전하게 추출
+/// DioException 응답 본문에서 DRF 오류 메시지(`detail`/`error`/`message`/필드 검증/리스트)를 안전하게 추출
 String extractDioDetailMessage(DioException e, String fallback) {
   final data = e.response?.data;
-  if (data is Map && data['detail'] != null) {
-    return data['detail'].toString();
+  if (data is Map) {
+    for (final key in const ['detail', 'error', 'message']) {
+      final val = data[key];
+      if (val != null && val.toString().trim().isNotEmpty) {
+        return val.toString();
+      }
+    }
+    final messages = <String>[];
+    data.forEach((key, val) {
+      if (val is List && val.isNotEmpty) {
+        messages.add(val.first.toString());
+      } else if (val is String && val.trim().isNotEmpty) {
+        messages.add(val);
+      }
+    });
+    if (messages.isNotEmpty) {
+      return messages.join('\n');
+    }
+  } else if (data is List && data.isNotEmpty && data.first != null) {
+    final msg = data.first.toString().trim();
+    if (msg.isNotEmpty) return msg;
   }
   return fallback;
 }

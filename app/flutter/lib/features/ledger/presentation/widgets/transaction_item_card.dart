@@ -70,6 +70,28 @@ class TransactionItemCard extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 8),
+                    if (!item.isBalanced) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF59E0B).withAlpha(30),
+                          borderRadius: BorderRadius.circular(3),
+                          border: Border.all(
+                            color: const Color(0xFFF59E0B).withAlpha(140),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: const Text(
+                          '차액/미분류',
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFFD97706),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
                     Expanded(
                       child: Text(
                         item.bankAccountName ?? '프로젝트 계좌',
@@ -91,7 +113,7 @@ class TransactionItemCard extends StatelessWidget {
                     ),
                     const SizedBox(width: 4),
                     Icon(
-                      Icons.more_vert_rounded,
+                      Icons.chevron_right_rounded,
                       size: 18,
                       color: context.colors.textMuted,
                     ),

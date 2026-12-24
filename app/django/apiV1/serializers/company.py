@@ -29,6 +29,8 @@ class CompanySerializer(serializers.ModelSerializer):
     departments = DepartsInCompanySerializer(many=True, read_only=True)
     grades = GradesInCompanySerializer(source='ranks', many=True, read_only=True)
     com_issue_project = serializers.SerializerMethodField(read_only=True)
+    com_issue_projects = serializers.SerializerMethodField(read_only=True)
+    is_hq_locked = serializers.SerializerMethodField(read_only=True)
 
     representative_name = serializers.CharField(source='get_representative_staff_name', read_only=True)
 
@@ -36,15 +38,33 @@ class CompanySerializer(serializers.ModelSerializer):
         model = Company
         fields = ('pk', 'name', 'en_name', 'short_name', 'ceo', 'representative_name', 'tax_number', 'org_number',
                   'business_cond', 'business_even', 'es_date', 'op_date', 'zipcode', 'address1',
-                  'address2', 'address3', 'phone', 'fax', 'email', 'departments', 'grades', 'com_issue_project', 'is_default')
+                  'address2', 'address3', 'phone', 'fax', 'email', 'departments', 'grades',
+                  'com_issue_project', 'com_issue_projects', 'is_hq_locked', 'is_default')
 
     @staticmethod
-    def get_com_issue_project(obj):
+    def _get_hq_issue_projects(obj):
         prefetched = getattr(obj, '_hq_issue_projects', None)
         if prefetched is not None:
-            return prefetched[0].pk if prefetched else None
-        issue_project = IssueProject.objects.filter(company=obj, type='1').first()
-        return issue_project.pk if issue_project else None
+            return prefetched
+        return list(IssueProject.objects.filter(company=obj, type='1').order_by('id'))
+
+    @classmethod
+    def get_com_issue_project(cls, obj):
+        projects = cls._get_hq_issue_projects(obj)
+        active = [p for p in projects if p.status != '9']
+        if active:
+            return active[0].pk
+        return projects[0].pk if projects else None
+
+    @classmethod
+    def get_com_issue_projects(cls, obj):
+        projects = cls._get_hq_issue_projects(obj)
+        return [p.pk for p in projects if p.status != '9']
+
+    @classmethod
+    def get_is_hq_locked(cls, obj):
+        projects = cls._get_hq_issue_projects(obj)
+        return bool(projects) and all(p.status == '9' for p in projects)
 
 
 class LogoSerializer(serializers.ModelSerializer):

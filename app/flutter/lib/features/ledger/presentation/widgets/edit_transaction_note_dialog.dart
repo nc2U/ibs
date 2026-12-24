@@ -59,16 +59,16 @@ class _EditTransactionNoteDialogState
   Future<void> _save() async {
     setState(() => _isLoading = true);
     final repo = ref.read(ledgerRepositoryProvider);
-    final success = await repo.updateTransactionNoteAndContent(
-      pk: widget.item.pk,
-      content: _contentCtrl.text.trim(),
-      note: _noteCtrl.text.trim(),
-    );
+    try {
+      await repo.updateTransactionNoteAndContent(
+        pk: widget.item.pk,
+        content: _contentCtrl.text.trim(),
+        note: _noteCtrl.text.trim(),
+      );
 
-    if (!mounted) return;
-    setState(() => _isLoading = false);
+      if (!mounted) return;
+      setState(() => _isLoading = false);
 
-    if (success) {
       Navigator.pop(context);
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -81,10 +81,13 @@ class _EditTransactionNoteDialogState
       } else {
         ref.read(projectTransactionsProvider.notifier).reloadLoaded();
       }
-    } else {
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      final message = e.toString().replaceFirst('Exception: ', '');
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: const Text('저장에 실패했습니다. 권한을 확인해주세요.'),
+          content: Text(message.isNotEmpty ? message : '전표 저장에 실패했습니다.'),
           backgroundColor: context.colors.error,
           behavior: SnackBarBehavior.floating,
         ),
@@ -133,6 +136,7 @@ class _EditTransactionNoteDialogState
             const SizedBox(height: 6),
             TextField(
               controller: _contentCtrl,
+              maxLength: 100,
               style: AppTextStyles.bodySecond.copyWith(color: context.colors.textPrimary),
               decoration: InputDecoration(
                 isDense: true,

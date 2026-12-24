@@ -160,5 +160,37 @@ void main() {
       expect(ref.canOnce(Perm.hqLedgerRead, projectSlug: 'active'), isTrue);
       expect(ref.canOnce(Perm.hqLedgerRead, global: true), isTrue);
     });
+
+    testWidgets('public workspace only grants WORK_CORE read perms, not ledger/contract/payment/sales/site read', (
+      WidgetTester tester,
+    ) async {
+      final ref = await pumpProbe(
+        tester,
+        user: regularUser,
+        myProjects: const [
+          ProjectModel(
+            pk: 20,
+            name: 'PublicProject',
+            slug: 'public-project',
+            type: '2',
+            status: '1',
+            isPublic: true,
+            myPerms: [],
+          ),
+        ],
+      );
+
+      // WORK_CORE read permissions are allowed on public workspaces
+      expect(ref.canOnce(Perm.issueRead, projectSlug: 'public-project'), isTrue);
+      expect(ref.canOnce(Perm.meetingRead, projectSlug: 'public-project'), isTrue);
+      expect(ref.canOnce(Perm.docsRead, projectSlug: 'public-project'), isTrue);
+
+      // Domain-confidential read permissions must remain denied without explicit grant
+      expect(ref.canOnce(Perm.ledgerRead, projectSlug: 'public-project'), isFalse);
+      expect(ref.canOnce(Perm.contractRead, projectSlug: 'public-project'), isFalse);
+      expect(ref.canOnce(Perm.paymentRead, projectSlug: 'public-project'), isFalse);
+      expect(ref.canOnce(Perm.salesRead, projectSlug: 'public-project'), isFalse);
+      expect(ref.canOnce(Perm.siteRead, projectSlug: 'public-project'), isFalse);
+    });
   });
 }

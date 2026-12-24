@@ -8,6 +8,7 @@ import '../../data/models/ledger_models.dart';
 class AccountBalanceCard extends StatelessWidget {
   final ProjectBalanceByAccountModel item;
   final bool isImprest;
+  final VoidCallback? onTap;
 
   static final NumberFormat _currencyFormat = NumberFormat('#,###');
 
@@ -15,6 +16,7 @@ class AccountBalanceCard extends StatelessWidget {
     super.key,
     required this.item,
     this.isImprest = false,
+    this.onTap,
   });
 
   @override
@@ -38,9 +40,13 @@ class AccountBalanceCard extends StatelessWidget {
         ],
       ),
       clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
           // 헤더
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
@@ -194,10 +200,36 @@ class AccountBalanceCard extends StatelessWidget {
                       ],
                     ),
                   ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Text(
+                      '당일 +${_currencyFormat.format(item.dateInc)} / -${_currencyFormat.format(item.dateOut)}',
+                      style: AppTextStyles.caption.copyWith(
+                        color: context.colors.textSecond,
+                        fontSize: 11,
+                      ),
+                    ),
+                    if (onTap != null) ...[
+                      const Spacer(),
+                      Text(
+                        '거래 보기',
+                        style: AppTextStyles.caption.copyWith(
+                          color: themeColor,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Icon(Icons.chevron_right_rounded, size: 15, color: themeColor),
+                    ],
+                  ],
+                ),
               ],
             ),
           ),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }

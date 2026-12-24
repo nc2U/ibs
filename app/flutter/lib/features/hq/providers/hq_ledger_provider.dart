@@ -36,8 +36,9 @@ final hqAccessibleCompaniesProvider =
   final hasAccess = ref.watch(hqAccessProvider);
 
   return companiesAsync.whenData((companies) {
+    final activeCompanies = companies.where((c) => !c.isHqLocked).toList();
     if (user?.isSuperuser == true) {
-      return companies;
+      return activeCompanies;
     }
 
     final allowedIssueProjectPks = myProjects
@@ -48,21 +49,30 @@ final hqAccessibleCompaniesProvider =
         .map((p) => p.pk)
         .toSet();
 
-    final primary = companies
+    final primary = activeCompanies
         .where((c) =>
-            c.comIssueProject != null &&
-            allowedIssueProjectPks.contains(c.comIssueProject))
+            c.comIssueProjects.any(allowedIssueProjectPks.contains) ||
+            (c.comIssueProject != null &&
+                allowedIssueProjectPks.contains(c.comIssueProject)))
         .toList();
     if (primary.isNotEmpty) return primary;
 
+    // 회사에 HQ 워크스페이스 매핑이 하나라도 존재하면 타 회사 노출 폴백 금지
+    final hasAnyHqLink = activeCompanies
+        .any((c) => c.comIssueProject != null || c.comIssueProjects.isNotEmpty);
+    if (hasAnyHqLink) {
+      return const [];
+    }
+
     // 레거시/미연결 단일 회사 폴백
     if (allowedIssueProjectPks.isNotEmpty) {
-      final unlinked =
-          companies.where((c) => c.comIssueProject == null).toList();
+      final unlinked = activeCompanies
+          .where((c) => c.comIssueProject == null && c.comIssueProjects.isEmpty)
+          .toList();
       if (unlinked.isNotEmpty) return unlinked;
     }
 
-    return hasAccess ? companies : const [];
+    return hasAccess ? activeCompanies : const [];
   });
 });
 
@@ -112,24 +122,51 @@ final hqBalancesProvider =
       );
 });
 
+/// 월별 집계 대상 연월 (기본값: 이번 달 1일)
+final hqSummaryMonthProvider = StateProvider.autoDispose<DateTime>((ref) {
+  final now = DateTime.now();
+  return DateTime(now.year, now.month, 1);
+});
+
+/// 본사 월별 자금 집계
+final hqMonthlySummaryProvider =
+    FutureProvider.autoDispose<HqMonthlySummaryModel?>((ref) async {
+  final companyId = ref.watch(hqEffectiveCompanyIdProvider);
+  if (companyId == null) return null;
+  final month = ref.watch(hqSummaryMonthProvider);
+  final fmt = DateFormat('yyyy-MM-dd');
+  final fromDate = fmt.format(DateTime(month.year, month.month, 1));
+  final toDate = fmt.format(DateTime(month.year, month.month + 1, 0));
+  return ref.watch(hqLedgerRepositoryProvider).fetchMonthlySummary(
+        companyId: companyId,
+        fromDate: fromDate,
+        toDate: toDate,
+      );
+});
+
 // ── 거래 내역 필터 ───────────────────────────────────────────────────────────
 
-enum HqDatePreset { thisMonth, lastMonth, last3Months, thisYear, all }
+enum HqDatePreset { today, thisMonth, lastMonth, last3Months, thisYear, all, custom }
 
 extension HqDatePresetX on HqDatePreset {
   String get label => switch (this) {
+        HqDatePreset.today => '오늘',
         HqDatePreset.thisMonth => '이번달',
         HqDatePreset.lastMonth => '지난달',
         HqDatePreset.last3Months => '최근3개월',
         HqDatePreset.thisYear => '올해',
         HqDatePreset.all => '전체기간',
+        HqDatePreset.custom => '직접선택',
       };
 
-  /// (from, to) — 둘 다 null이면 전체기간
+  /// (from, to) — 둘 다 null이면 전체기간 (custom은 filter의 customFromDate/customToDate 사용)
   (String?, String?) get range {
     final f = DateFormat('yyyy-MM-dd');
     final now = DateTime.now();
     switch (this) {
+      case HqDatePreset.today:
+        final todayStr = f.format(now);
+        return (todayStr, todayStr);
       case HqDatePreset.thisMonth:
         return (
           f.format(DateTime(now.year, now.month, 1)),
@@ -148,6 +185,7 @@ extension HqDatePresetX on HqDatePreset {
       case HqDatePreset.thisYear:
         return ('${now.year}-01-01', '${now.year}-12-31');
       case HqDatePreset.all:
+      case HqDatePreset.custom:
         return (null, null);
     }
   }
@@ -158,25 +196,41 @@ class HqTransactionFilter {
   final String sort; // '' 전체, '1' 입금, '2' 출금
   final int? bankAccount;
   final String search;
+  final String? customFromDate;
+  final String? customToDate;
 
   const HqTransactionFilter({
     this.preset = HqDatePreset.thisMonth,
     this.sort = '',
     this.bankAccount,
     this.search = '',
+    this.customFromDate,
+    this.customToDate,
   });
+
+  (String?, String?) get effectiveRange {
+    if (preset == HqDatePreset.custom) {
+      return (customFromDate, customToDate);
+    }
+    return preset.range;
+  }
 
   HqTransactionFilter copyWith({
     HqDatePreset? preset,
     String? sort,
     int? Function()? bankAccount,
     String? search,
+    String? Function()? customFromDate,
+    String? Function()? customToDate,
   }) {
     return HqTransactionFilter(
       preset: preset ?? this.preset,
       sort: sort ?? this.sort,
       bankAccount: bankAccount != null ? bankAccount() : this.bankAccount,
       search: search ?? this.search,
+      customFromDate:
+          customFromDate != null ? customFromDate() : this.customFromDate,
+      customToDate: customToDate != null ? customToDate() : this.customToDate,
     );
   }
 }
@@ -296,7 +350,7 @@ class HqTransactionsNotifier extends StateNotifier<HqTransactionsState> {
 
   Future<HqTransactionPage> _load(int companyId, int page) {
     final filter = _ref.read(hqTransactionFilterProvider);
-    final (from, to) = filter.preset.range;
+    final (from, to) = filter.effectiveRange;
     return _ref.read(hqLedgerRepositoryProvider).fetchTransactions(
           companyId: companyId,
           sort: filter.sort,

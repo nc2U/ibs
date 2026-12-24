@@ -3077,6 +3077,183 @@ class LedgerAuditHardeningRegressionTests(LedgerTestBase):
         self.assertIsNotNone(wb_budget.active)
 
 
+class ProjectMonthlyCashflowAPITest(LedgerTestBase):
+    """프로젝트 월별 캐시플로우 API 및 CompanySerializer HQ 메타 테스트"""
+
+    def _grant_ledger_read(self, user, issue_project):
+        role, _ = Role.objects.get_or_create(
+            name='ledger_reader_role',
+            defaults={'category': 'ibs_pr_manage', 'creator': self.admin_user},
+        )
+        perm, _ = Permission.objects.get_or_create(
+            code='ledger.read',
+            defaults={'name': '원장 조회', 'category': 'ibs_pr_manage'},
+        )
+        role.permissions.add(perm)
+        member, _ = Member.objects.get_or_create(project=issue_project, user=user)
+        member.roles.add(role)
+
+    def test_monthly_cashflow_filters_directpay_transfer_cancel_and_keeps_unclassified(self):
+        from django.utils import timezone
+        from dateutil.relativedelta import relativedelta
+
+        today = timezone.localdate()
+        this_month_day = today.replace(day=1)
+        prev_month_day = this_month_day - relativedelta(months=1)
+
+        direct_bank = ProjectBankAccount.objects.create(
+            project=self.project_a,
+            bankcode=self.bank_code,
+            alias_name='직불계좌테스트',
+            number='888-111-222',
+            directpay=True,
+        )
+        rev_acc = ProjectAccount.objects.create(
+            code='94101', name='분양수익테스트', category='revenue', direction='deposit', is_active=True
+        )
+        exp_acc = ProjectAccount.objects.create(
+            code='95101', name='공사비테스트', category='expense', direction='withdraw', is_active=True
+        )
+        transfer_acc = ProjectAccount.objects.create(
+            code='96101', name='계좌대체테스트', category='transfer', direction='withdraw', is_active=True
+        )
+        cancel_acc = ProjectAccount.objects.create(
+            code='97101', name='취소계정테스트', category='cancel', direction='deposit', is_active=True
+        )
+
+        # 1. 당월 일반 입금(수익 100만원)
+        tx_inc = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a,
+            deal_date=this_month_day, sort=self.sort_deposit, amount=1_000_000,
+            content='일반수익입금', creator=self.admin_user,
+        )
+        ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_inc.transaction_id,
+            account=rev_acc, amount=1_000_000,
+        )
+
+        # 2. 당월 직불계좌 입금(50만원) — 기본 제외, direct=1 포함
+        ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=direct_bank,
+            deal_date=this_month_day, sort=self.sort_deposit, amount=500_000,
+            content='직불입금', creator=self.admin_user,
+        )
+
+        # 3. 당월 출금 70만원 (비용 40만원 + 내부이체 30만원) -> 유효 출금 40만원
+        tx_out = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a,
+            deal_date=this_month_day, sort=self.sort_withdraw, amount=700_000,
+            content='복합출금', creator=self.admin_user,
+        )
+        ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_out.transaction_id,
+            account=exp_acc, amount=400_000,
+        )
+        ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_out.transaction_id,
+            account=transfer_acc, amount=300_000,
+        )
+
+        # 4. 당월 취소 입금(20만원) -> 전액 제외
+        tx_cancel = ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a,
+            deal_date=this_month_day, sort=self.sort_deposit, amount=200_000,
+            content='취소입금', creator=self.admin_user,
+        )
+        ProjectAccountingEntry.objects.create(
+            project=self.project_a, transaction_id=tx_cancel.transaction_id,
+            account=cancel_acc, amount=200_000,
+        )
+
+        # 5. 전월 미분류 입금(30만원, 분개 없음) -> 포함
+        ProjectBankTransaction.objects.create(
+            project=self.project_a, bank_account=self.bank_acc_a,
+            deal_date=prev_month_day, sort=self.sort_deposit, amount=300_000,
+            content='미분류입금', creator=self.admin_user,
+        )
+
+        self._grant_ledger_read(self.user_a, self.issue_project_a)
+        self.client.force_authenticate(user=self.user_a)
+
+        res = self.client.get(
+            f'/api/v1/ledger/project-transaction/monthly_cashflow/?project={self.project_a.pk}&months=6'
+        )
+        self.assertEqual(res.status_code, http_status.HTTP_200_OK)
+        self.assertEqual(len(res.data['months']), 6)
+        cur = res.data['current_month']
+        self.assertEqual(cur['year_month'], today.strftime('%Y-%m'))
+        self.assertEqual(cur['income'], 1_000_000)
+        self.assertEqual(cur['expense'], 400_000)
+        self.assertEqual(cur['balance'], 600_000)
+        self.assertEqual(res.data['months'][-1], cur)
+        prev = res.data['months'][-2]
+        self.assertEqual(prev['income'], 300_000)
+        self.assertEqual(prev['expense'], 0)
+
+        # direct=1 시 직불계좌 포함
+        res_direct = self.client.get(
+            f'/api/v1/ledger/project-transaction/monthly_cashflow/?project={self.project_a.pk}&months=6&direct=1'
+        )
+        self.assertEqual(res_direct.status_code, http_status.HTTP_200_OK)
+        self.assertEqual(res_direct.data['current_month']['income'], 1_500_000)
+
+    def test_monthly_cashflow_validation_and_permissions(self):
+        # 권한 없는 사용자 403
+        self.client.force_authenticate(user=self.user_b)
+        res_forbidden = self.client.get(
+            f'/api/v1/ledger/project-transaction/monthly_cashflow/?project={self.project_a.pk}'
+        )
+        self.assertEqual(res_forbidden.status_code, http_status.HTTP_403_FORBIDDEN)
+
+        # project 누락 / 비정수 400 (슈퍼유저)
+        self.client.force_authenticate(user=self.admin_user)
+        res_missing = self.client.get('/api/v1/ledger/project-transaction/monthly_cashflow/')
+        self.assertEqual(res_missing.status_code, http_status.HTTP_400_BAD_REQUEST)
+        res_invalid = self.client.get('/api/v1/ledger/project-transaction/monthly_cashflow/?project=abc')
+        self.assertEqual(res_invalid.status_code, http_status.HTTP_400_BAD_REQUEST)
+        res_bad_months = self.client.get(
+            f'/api/v1/ledger/project-transaction/monthly_cashflow/?project={self.project_a.pk}&months=bad'
+        )
+        self.assertEqual(res_bad_months.status_code, http_status.HTTP_400_BAD_REQUEST)
+
+        # 잠금 프로젝트(status='9') 차단
+        self.issue_project_a.status = '9'
+        self.issue_project_a.save(update_fields=['status'])
+        res_locked = self.client.get(
+            f'/api/v1/ledger/project-transaction/monthly_cashflow/?project={self.project_a.pk}'
+        )
+        self.assertEqual(res_locked.status_code, http_status.HTTP_403_FORBIDDEN)
+
+    def test_company_serializer_hq_issue_projects_and_locked_flag(self):
+        from apiV1.serializers.company import CompanySerializer
+
+        extra_hq = IssueProject.objects.create(
+            company=self.company,
+            name='본사 업무 공간 2',
+            slug='hq-workspace-2',
+            type='1',
+            creator=self.admin_user,
+        )
+        data = CompanySerializer(self.company).data
+        self.assertIn(self.hq_issue_project.pk, data['com_issue_projects'])
+        self.assertIn(extra_hq.pk, data['com_issue_projects'])
+        self.assertFalse(data['is_hq_locked'])
+
+        locked_company = Company.objects.create(name='잠금테스트회사')
+        locked_hq = IssueProject.objects.create(
+            company=locked_company,
+            name='잠금 본사',
+            slug='locked-hq',
+            type='1',
+            status='9',
+            creator=self.admin_user,
+        )
+        locked_data = CompanySerializer(locked_company).data
+        self.assertEqual(locked_data['com_issue_projects'], [])
+        self.assertTrue(locked_data['is_hq_locked'])
+        self.assertEqual(locked_data['com_issue_project'], locked_hq.pk)
+
+
 
 
 

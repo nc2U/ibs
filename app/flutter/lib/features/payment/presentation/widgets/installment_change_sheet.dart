@@ -31,7 +31,7 @@ class _InstallmentChangeBottomSheetState
   Future<void> _submitChange() async {
     setState(() => _isSaving = true);
 
-    final success = await ref
+    final result = await ref
         .read(paymentTransactionsProvider.notifier)
         .matchPayment(
           paymentPk: widget.paymentItem.pk,
@@ -43,7 +43,7 @@ class _InstallmentChangeBottomSheetState
 
     if (mounted) {
       setState(() => _isSaving = false);
-      if (success) {
+      if (result.ok) {
         Navigator.pop(context);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -55,7 +55,7 @@ class _InstallmentChangeBottomSheetState
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: const Text('회차 변경 저장에 실패했습니다. 다시 시도해 주세요.'),
+            content: Text(result.error ?? '회차 변경 저장에 실패했습니다. 다시 시도해 주세요.'),
             backgroundColor: context.colors.error,
             behavior: SnackBarBehavior.floating,
           ),

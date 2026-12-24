@@ -94,6 +94,7 @@ abstract class Perm {
   static const String ledgerCreate = 'ledger.create';
   static const String ledgerUpdate = 'ledger.update';
   static const String ledgerDelete = 'ledger.delete';
+  static const String ledgerManage = 'ledger.manage';
 
   // Site permissions
   static const String siteRead   = 'site.read';

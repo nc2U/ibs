@@ -1,6 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/constants/permissions.dart';
 import '../../../../core/providers/auth_provider.dart';
+import '../../../../core/providers/permission_provider.dart';
 import '../../../../core/providers/project_provider.dart';
+import '../../project/providers/project_provider.dart';
 import '../data/ledger_repository.dart';
 import '../data/models/ledger_models.dart';
 
@@ -11,18 +14,32 @@ enum LedgerSubTab {
   imprest,      // 💼 프로젝트 전도금/운영비 관리
 }
 
-/// 현재 선택된 서브 탭
-final ledgerCurrentSubTabProvider =
-    StateProvider<LedgerSubTab>((ref) => LedgerSubTab.transactions);
+/// 프로젝트 원장 권한 로딩 상태 (직접 진입 시 미인가 화면 깜빡임 방지)
+final ledgerAccessLoadingProvider = Provider.autoDispose<bool>((ref) {
+  final userAsync = ref.watch(currentUserProvider);
+  if (userAsync.isLoading) return true;
+  final user = userAsync.valueOrNull;
+  if (user?.isSuperuser == true || user?.workManager == true) return false;
+  return ref.watch(myProjectsProvider).isLoading;
+});
 
-/// 검색어 상태 (프로젝트 전환 시 자동 초기화)
-final ledgerSearchQueryProvider = StateProvider<String>((ref) {
+/// 현재 선택된 서브 탭 (세션/프로젝트 변경 시 초기화)
+final ledgerCurrentSubTabProvider = StateProvider.autoDispose<LedgerSubTab>((ref) {
+  ref.watch(authSessionVersionProvider);
+  ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
+  return LedgerSubTab.transactions;
+});
+
+/// 검색어 상태 (프로젝트/세션 전환 시 자동 초기화)
+final ledgerSearchQueryProvider = StateProvider.autoDispose<String>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
 });
 
-/// 거래 구분 필터 (전체 '', '1': 수입, '2': 지출, '3': 대체)
-final ledgerSortFilterProvider = StateProvider<String>((ref) {
+/// 거래 구분 필터 (전체 '', '1': 수입, '2': 지출)
+final ledgerSortFilterProvider = StateProvider.autoDispose<String>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
 });
@@ -39,74 +56,134 @@ enum LedgerDatePreset {
 }
 
 /// 날짜 프리셋 상태
-final ledgerDatePresetProvider = StateProvider<LedgerDatePreset>((ref) {
+final ledgerDatePresetProvider = StateProvider.autoDispose<LedgerDatePreset>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return LedgerDatePreset.all;
 });
 
 /// 시작일자 필터 (YYYY-MM-DD)
-final ledgerFromDateFilterProvider = StateProvider<String?>((ref) {
+final ledgerFromDateFilterProvider = StateProvider.autoDispose<String?>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return null;
 });
 
 /// 종료일자 필터 (YYYY-MM-DD)
-final ledgerToDateFilterProvider = StateProvider<String?>((ref) {
+final ledgerToDateFilterProvider = StateProvider.autoDispose<String?>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return null;
 });
 
 /// 계좌 필터 (선택된 계좌 ID)
-final ledgerSelectedBankAccFilterProvider = StateProvider<int?>((ref) {
+final ledgerSelectedBankAccFilterProvider = StateProvider.autoDispose<int?>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return null;
 });
 
 /// 프로젝트 은행 계좌 목록 프로바이더
 final projectBankAccountsProvider =
-    FutureProvider<List<ProjectBankAccountModel>>((ref) async {
+    FutureProvider.autoDispose<List<ProjectBankAccountModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-  if (selectedProject == null) return [];
+  if (selectedProject == null ||
+      !ref.can(Perm.ledgerRead, projectSlug: selectedProject.slug)) {
+    return [];
+  }
 
   final repository = ref.watch(ledgerRepositoryProvider);
   return repository.fetchProjectBankAccounts(selectedProject.realProjectId);
 });
 
-/// 자금 총괄 KPI 집계 프로바이더
-final ledgerOverallAggregateProvider =
-    FutureProvider<LedgerOverallAggregateModel?>((ref) async {
-  ref.watch(authSessionVersionProvider);
-  final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-  if (selectedProject == null) return null;
-
-  final repository = ref.watch(ledgerRepositoryProvider);
-  return repository.fetchLedgerAggregate(selectedProject.realProjectId);
-});
-
 /// 계좌별 잔액 현황 목록 프로바이더
 final ledgerBalanceByAccountProvider =
-    FutureProvider<List<ProjectBalanceByAccountModel>>((ref) async {
+    FutureProvider.autoDispose<List<ProjectBalanceByAccountModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-  if (selectedProject == null) return [];
+  if (selectedProject == null ||
+      !ref.can(Perm.ledgerRead, projectSlug: selectedProject.slug)) {
+    return [];
+  }
 
   final repository = ref.watch(ledgerRepositoryProvider);
   return repository.fetchBalanceByAccount(selectedProject.realProjectId);
 });
 
-/// 프로젝트 전도금/운영비 계좌 목록 프로바이더 (is_imprest 플래그 우선 + 운영비/전도금 키워드 폴백)
+/// 📊 최근 6개월 월별 캐시플로우 응답 프로바이더 (백엔드 집계 API 1회 호출)
+final projectMonthlyCashflowProvider =
+    FutureProvider.autoDispose<ProjectMonthlyCashflowModel?>((ref) async {
+  ref.watch(authSessionVersionProvider);
+  final selectedProject = ref.watch(selectedRealEstateProjectProvider);
+  if (selectedProject == null ||
+      !ref.can(Perm.ledgerRead, projectSlug: selectedProject.slug)) {
+    return null;
+  }
+
+  final repository = ref.watch(ledgerRepositoryProvider);
+  return repository.fetchMonthlyCashflow(selectedProject.realProjectId, months: 6);
+});
+
+/// 📊 최근 6개월 월별 캐시플로우 리스트 프로바이더
+final monthlyCashflowChartProvider =
+    Provider.autoDispose<AsyncValue<List<MonthlyCashflowItemModel>>>((ref) {
+  final cashflowAsync = ref.watch(projectMonthlyCashflowProvider);
+  return cashflowAsync.whenData((data) => data?.months ?? const []);
+});
+
+/// 자금 총괄 KPI 집계 프로바이더 (추가 API 호출 없이 잔액/캐시플로우 결과 병합)
+final ledgerOverallAggregateProvider =
+    Provider.autoDispose<AsyncValue<LedgerOverallAggregateModel?>>((ref) {
+  final selectedProject = ref.watch(selectedRealEstateProjectProvider);
+  if (selectedProject == null ||
+      !ref.can(Perm.ledgerRead, projectSlug: selectedProject.slug)) {
+    return const AsyncData(null);
+  }
+
+  final balancesAsync = ref.watch(ledgerBalanceByAccountProvider);
+  final cashflowAsync = ref.watch(projectMonthlyCashflowProvider);
+
+  if (balancesAsync.isLoading || cashflowAsync.isLoading) {
+    return const AsyncLoading();
+  }
+  if (balancesAsync.hasError && cashflowAsync.hasError) {
+    return AsyncError(
+      balancesAsync.error!,
+      balancesAsync.stackTrace ?? StackTrace.current,
+    );
+  }
+
+  final balances = balancesAsync.valueOrNull ?? const <ProjectBalanceByAccountModel>[];
+  int totalBalance = 0;
+  for (final item in balances) {
+    totalBalance += item.balance;
+  }
+
+  final current = cashflowAsync.valueOrNull?.currentMonth;
+  final monthIncome = current?.income ?? 0;
+  final monthExpense = current?.expense ?? 0;
+
+  return AsyncData(
+    LedgerOverallAggregateModel(
+      totalBalance: totalBalance,
+      monthIncome: monthIncome,
+      monthExpense: monthExpense,
+      monthBalance: monthIncome - monthExpense,
+    ),
+  );
+});
+
+/// 프로젝트 전도금/운영비 계좌 목록 프로바이더 (is_imprest 플래그 기준만 사용)
 final ledgerImprestAccountsProvider =
     Provider.autoDispose<AsyncValue<List<ProjectBalanceByAccountModel>>>((ref) {
   final balancesAsync = ref.watch(ledgerBalanceByAccountProvider);
   final bankAccountsAsync = ref.watch(projectBankAccountsProvider);
   final imprestBankIds = <int>{};
-  final imprestAliases = <String>{};
   if (bankAccountsAsync.valueOrNull != null) {
     for (final acc in bankAccountsAsync.valueOrNull!) {
       if (acc.isImprest) {
         imprestBankIds.add(acc.pk);
-        imprestAliases.add(acc.aliasName);
       }
     }
   }
@@ -116,10 +193,7 @@ final ledgerImprestAccountsProvider =
         .where(
           (i) =>
               i.isImprest ||
-              (i.bankId != null && imprestBankIds.contains(i.bankId)) ||
-              imprestAliases.contains(i.bankAcc) ||
-              i.bankAcc.contains('운영비') ||
-              i.bankAcc.contains('전도금'),
+              (i.bankId != null && imprestBankIds.contains(i.bankId)),
         )
         .toList();
   });
@@ -178,10 +252,17 @@ class ProjectTransactionsNotifier
     fetchInitial();
   }
 
+  bool _canReadCurrentProject() {
+    final selectedProject = ref.read(selectedRealEstateProjectProvider);
+    if (selectedProject == null) return false;
+    return ref.canOnce(Perm.ledgerRead, projectSlug: selectedProject.slug);
+  }
+
   Future<void> fetchInitial() async {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null) {
+    if (selectedProject == null || !_canReadCurrentProject()) {
       _generation++;
+      if (!mounted) return;
       state = const ProjectTransactionsState(items: [], hasMore: false);
       return;
     }
@@ -224,7 +305,10 @@ class ProjectTransactionsNotifier
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
-      state = state.copyWith(isLoading: false, error: e.toString());
+      state = state.copyWith(
+        isLoading: false,
+        error: e.toString().replaceFirst('Exception: ', ''),
+      );
     }
   }
 
@@ -232,7 +316,7 @@ class ProjectTransactionsNotifier
     if (state.isLoading || state.isFetchingNextPage || !state.hasMore) return;
 
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null) return;
+    if (selectedProject == null || !_canReadCurrentProject()) return;
 
     final gen = _generation;
     state = state.copyWith(isFetchingNextPage: true, loadMoreFailed: false);
@@ -273,7 +357,7 @@ class ProjectTransactionsNotifier
   /// 현재까지 불러온 페이지를 목록 초기화 없이(스크롤 위치 유지) 다시 조회
   Future<void> reloadLoaded() async {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null || state.isLoading) return;
+    if (selectedProject == null || state.isLoading || !_canReadCurrentProject()) return;
     final gen = ++_generation;
     final loadedPages = state.page;
     final search = ref.read(ledgerSearchQueryProvider);
@@ -311,73 +395,9 @@ class ProjectTransactionsNotifier
   }
 }
 
-final projectTransactionsProvider = StateNotifierProvider<
+final projectTransactionsProvider = StateNotifierProvider.autoDispose<
     ProjectTransactionsNotifier, ProjectTransactionsState>((ref) {
   ref.watch(authSessionVersionProvider);
+  ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return ProjectTransactionsNotifier(ref);
-});
-
-/// 📊 최근 6개월 월별 캐시플로우(수입/지출/수지차) 집계 프로바이더
-final monthlyCashflowChartProvider =
-    FutureProvider<List<MonthlyCashflowItemModel>>((ref) async {
-  ref.watch(authSessionVersionProvider);
-  final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-  if (selectedProject == null) return [];
-
-  final repository = ref.watch(ledgerRepositoryProvider);
-  final now = DateTime.now();
-
-  // 최근 6개월 범위 계산 (현재 월 포함 6개월)
-  final sixMonthsAgo = DateTime(now.year, now.month - 5, 1);
-  final fromDate = '${sixMonthsAgo.year}-${sixMonthsAgo.month.toString().padLeft(2, '0')}-01';
-  final lastDayOfThisMonth = DateTime(now.year, now.month + 1, 0).day;
-  final toDate = '${now.year}-${now.month.toString().padLeft(2, '0')}-${lastDayOfThisMonth.toString().padLeft(2, '0')}';
-
-  // 최근 6개월 전체 거래 조회 (전 페이지 순회)
-  final transactions = await repository.fetchAllProjectTransactions(
-    projectId: selectedProject.realProjectId,
-    fromDate: fromDate,
-    toDate: toDate,
-  );
-
-  // 6개월 월별 버킷 초기화
-  final Map<String, MonthlyCashflowItemModel> monthlyMap = {};
-  for (int i = 5; i >= 0; i--) {
-    final d = DateTime(now.year, now.month - i, 1);
-    final ym = '${d.year}-${d.month.toString().padLeft(2, '0')}';
-    final label = '${d.month}월';
-    monthlyMap[ym] = MonthlyCashflowItemModel(
-      monthLabel: label,
-      yearMonth: ym,
-      income: 0,
-      expense: 0,
-      balance: 0,
-    );
-  }
-
-  // 거래 금액 누적
-  for (final tx in transactions) {
-    if (tx.dealDate.length >= 7) {
-      final ym = tx.dealDate.substring(0, 7);
-      if (monthlyMap.containsKey(ym)) {
-        final current = monthlyMap[ym]!;
-        int inc = current.income;
-        int exp = current.expense;
-        if (tx.sort == '1') {
-          inc += tx.amount;
-        } else if (tx.sort == '2') {
-          exp += tx.amount;
-        }
-        monthlyMap[ym] = MonthlyCashflowItemModel(
-          monthLabel: current.monthLabel,
-          yearMonth: ym,
-          income: inc,
-          expense: exp,
-          balance: inc - exp,
-        );
-      }
-    }
-  }
-
-  return monthlyMap.values.toList();
 });
