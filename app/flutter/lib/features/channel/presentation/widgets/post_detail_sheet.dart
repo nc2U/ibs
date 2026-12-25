@@ -5,6 +5,7 @@ import 'package:flutter_widget_from_html/flutter_widget_from_html.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../../../core/api/api_client.dart';
+import '../../../../core/utils/temp_file_utils.dart';
 import '../../../../core/utils/url_utils.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/constants/permissions.dart';
@@ -251,7 +252,7 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
       final dio = ref.read(dioProvider);
       final tempDir = await getTemporaryDirectory();
       final safeName = sanitizeChannelFileName(file.fileName);
-      final savePath = '${tempDir.path}/$safeName';
+      final savePath = buildTempDocPath(tempDir, safeName);
 
       await dio.download(url, savePath);
 
@@ -290,21 +291,22 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
         ? allForums.where((f) => f.pk == post.forum).firstOrNull
         : null;
     final allProjects = ref.watch(projectListProvider).valueOrNull ?? const [];
-    final postProjectSlug = postForum?.project != null
-        ? allProjects
-            .where((p) => p.pk == postForum!.project)
-            .map((p) => p.slug)
-            .firstOrNull
+    final postProject = postForum?.project != null
+        ? allProjects.where((p) => p.pk == postForum!.project).firstOrNull
         : null;
+    final postProjectSlug = postProject?.slug;
     final targetSlug = postProjectSlug ?? selectedProject?.slug;
+    final targetStatus = postProject?.status ?? selectedProject?.status;
+    final isLockedOrClosed = targetStatus == '2' || targetStatus == '9';
 
     final currentUser = ref.watch(currentUserProvider).valueOrNull;
     final isAuthor = currentUser != null &&
         post.creator != null &&
         (currentUser.pk == post.creator!.pk ||
             currentUser.username == post.creator!.username);
-    final isForumManager = (currentUser?.isSuperuser ?? false) ||
-        (postForum?.manager.contains(currentUser?.pk ?? -1) ?? false);
+    final isForumManager = !isLockedOrClosed &&
+        ((currentUser?.isSuperuser ?? false) ||
+            (postForum?.manager.contains(currentUser?.pk ?? -1) ?? false));
 
     final canUpdate = isAuthor
         ? ref.can(Perm.forumOwnUpdate, projectSlug: targetSlug) ||
@@ -318,10 +320,14 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
             isForumManager
         : ref.can(Perm.forumDelete, projectSlug: targetSlug) || isForumManager;
 
+    final canReact = !isLockedOrClosed &&
+        ref.can(Perm.forumRead, projectSlug: targetSlug);
     final canComment = !post.isHideComment &&
         ref.can(Perm.forumCreate, projectSlug: targetSlug);
 
-    return Container(
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: Container(
       constraints: BoxConstraints(
         maxHeight: MediaQuery.of(context).size.height * 0.9,
       ),
@@ -391,10 +397,14 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
                   const SizedBox(width: 8),
                 ],
                 if (post.forumName.isNotEmpty) ...[
-                  Text(
-                    post.forumName,
-                    style: AppTextStyles.caption.copyWith(
-                      color: context.colors.textSecond,
+                  Flexible(
+                    child: Text(
+                      post.forumName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTextStyles.caption.copyWith(
+                        color: context.colors.textSecond,
+                      ),
                     ),
                   ),
                 ],
@@ -529,7 +539,7 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
                       OutlinedButton.icon(
-                        onPressed: _handleLike,
+                        onPressed: canReact ? _handleLike : null,
                         icon: Icon(
                           post.myLike
                               ? Icons.thumb_up_alt_rounded
@@ -562,7 +572,7 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
                       ),
                       const SizedBox(width: 12),
                       OutlinedButton.icon(
-                        onPressed: _handleBlame,
+                        onPressed: canReact ? _handleBlame : null,
                         icon: Icon(
                           post.myBlame
                               ? Icons.thumb_down_alt_rounded
@@ -676,7 +686,7 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
                             )
                           else
                             ...comments.map(
-                              (c) => _buildCommentTile(c, currentUser),
+                              (c) => _buildCommentTile(c, currentUser, canComment: canComment),
                             ),
                         ],
                       );
@@ -828,11 +838,12 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
             ),
         ],
       ),
+    ),
     );
   }
 
   Widget _buildCommentTile(PostCommentModel c, dynamic currentUser,
-      {bool isReply = false}) {
+      {bool isReply = false, bool canComment = true}) {
     final selectedProject = ref.watch(selectedWorkspaceProvider);
     final postForumPk = widget.post.forum;
     final allForums = ref.watch(allForumsProvider).valueOrNull ?? const <ForumModel>[];
@@ -840,15 +851,16 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
         ? allForums.where((f) => f.pk == postForumPk).firstOrNull
         : null;
     final allProjects = ref.watch(projectListProvider).valueOrNull ?? const [];
-    final postProjectSlug = postForum?.project != null
-        ? allProjects
-            .where((p) => p.pk == postForum!.project)
-            .map((p) => p.slug)
-            .firstOrNull
+    final postProject = postForum?.project != null
+        ? allProjects.where((p) => p.pk == postForum!.project).firstOrNull
         : null;
+    final postProjectSlug = postProject?.slug;
     final targetSlug = postProjectSlug ?? selectedProject?.slug;
-    final isForumManager = (currentUser?.isSuperuser == true) ||
-        (postForum?.manager.contains(currentUser?.pk ?? -1) ?? false);
+    final targetStatus = postProject?.status ?? selectedProject?.status;
+    final isLockedOrClosed = targetStatus == '2' || targetStatus == '9';
+    final isForumManager = !isLockedOrClosed &&
+        ((currentUser?.isSuperuser == true) ||
+            (postForum?.manager.contains(currentUser?.pk ?? -1) ?? false));
     final isCommentAuthor = currentUser != null &&
         c.creator != null &&
         (currentUser.pk == c.creator!.pk ||
@@ -899,7 +911,7 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
                         .copyWith(color: context.colors.textMuted),
                   ),
                   const Spacer(),
-                  if (!isReply)
+                  if (!isReply && canComment)
                     GestureDetector(
                       onTap: () {
                         setState(() {
@@ -940,7 +952,7 @@ class _PostDetailSheetState extends ConsumerState<PostDetailSheet> {
         ),
         if (c.replies.isNotEmpty)
           ...c.replies.map(
-            (r) => _buildCommentTile(r, currentUser, isReply: true),
+            (r) => _buildCommentTile(r, currentUser, isReply: true, canComment: canComment),
           ),
       ],
     );

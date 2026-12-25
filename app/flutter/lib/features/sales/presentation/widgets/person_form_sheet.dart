@@ -6,6 +6,8 @@ import '../../../../core/providers/project_provider.dart';
 import '../../../../core/theme/app_colors_extension.dart';
 import '../../data/models/sales_models.dart';
 import '../../data/sales_repository.dart';
+import '../../../../core/constants/permissions.dart';
+import '../../../../core/providers/permission_provider.dart';
 import '../../providers/sales_provider.dart';
 import 'person_document_sheet.dart';
 
@@ -129,7 +131,7 @@ class _PersonFormSheetState extends ConsumerState<PersonFormSheet> {
       firstDate: firstDate,
       lastDate: lastDate,
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() => _joinDate = picked);
     }
   }
@@ -149,12 +151,17 @@ class _PersonFormSheetState extends ConsumerState<PersonFormSheet> {
       firstDate: firstDate,
       lastDate: lastDate,
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() => _quitDate = picked);
     }
   }
 
   Future<void> _handleSubmit() async {
+    final slug = ref.read(selectedRealEstateProjectProvider)?.slug;
+    if (!ref.canOnce(Perm.salesManage, projectSlug: slug)) {
+      _showToast('영업 인력 관리 권한(sales.manage)이 없습니다.');
+      return;
+    }
     if (!_formKey.currentState!.validate()) return;
     if (_selectedTeamId == null) {
       _showToast('소속 팀을 선택해 주세요.');

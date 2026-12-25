@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:flutter_widget_from_html/flutter_widget_from_html.dart';
 import 'package:markdown/markdown.dart' as md;
 import '../../../../core/api/api_client.dart';
+import '../../../../core/utils/temp_file_utils.dart';
 import '../../../../core/utils/url_utils.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/constants/permissions.dart';
@@ -199,7 +200,7 @@ class _NoticeDetailSheetState extends ConsumerState<NoticeDetailSheet> {
       final dio = ref.read(dioProvider);
       final dir = await getTemporaryDirectory();
       final safeName = sanitizeChannelFileName(file.fileName);
-      final savePath = '${dir.path}/$safeName';
+      final savePath = buildTempDocPath(dir, safeName);
 
       await dio.download(url, savePath);
       final result = await OpenFilex.open(savePath);
@@ -237,7 +238,9 @@ class _NoticeDetailSheetState extends ConsumerState<NoticeDetailSheet> {
         ref.can(Perm.newsComment, projectSlug: notice.project?.slug);
     final currentUser = ref.watch(currentUserProvider).valueOrNull;
 
-    return Container(
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: Container(
       constraints: BoxConstraints(
         maxHeight: MediaQuery.of(context).size.height * 0.88,
       ),
@@ -285,19 +288,23 @@ class _NoticeDetailSheetState extends ConsumerState<NoticeDetailSheet> {
                   const SizedBox(width: 8),
                 ],
                 if (notice.project != null) ...[
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                    decoration: BoxDecoration(
-                      color: context.colors.accentWork.withAlpha(20),
-                      borderRadius: BorderRadius.zero,
-                      border:
-                          Border.all(color: context.colors.accentWork, width: 0.8),
-                    ),
-                    child: Text(
-                      notice.project!.name,
-                      style: AppTextStyles.caption.copyWith(
-                        color: context.colors.accentWork,
+                  Flexible(
+                    child: Container(
+                      padding:
+                          const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: context.colors.accentWork.withAlpha(20),
+                        borderRadius: BorderRadius.zero,
+                        border:
+                            Border.all(color: context.colors.accentWork, width: 0.8),
+                      ),
+                      child: Text(
+                        notice.project!.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTextStyles.caption.copyWith(
+                          color: context.colors.accentWork,
+                        ),
                       ),
                     ),
                   ),
@@ -644,6 +651,7 @@ class _NoticeDetailSheetState extends ConsumerState<NoticeDetailSheet> {
             ),
         ],
       ),
+    ),
     );
   }
 }

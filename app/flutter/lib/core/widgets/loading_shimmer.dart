@@ -19,14 +19,14 @@ class LoadingShimmer extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = context.isDarkMode;
     // 라이트 모드: 부드러운 Slate 200/Slate 100 쉬머
-    // 다크 모드: 기존 다크 카드/보더 쉬머
+    // 다크 모드: 카드 배경(bgCard)과 대비되는 bgSurface/border 쉬머
     final baseColor = isDark
-        ? context.colors.bgCard
+        ? context.colors.bgSurface
         : const Color(0xFFE2E8F0); // Slate 200
     final highlightColor = isDark
         ? context.colors.border
         : const Color(0xFFF8FAFC); // Slate 50
-    final cardBgColor = isDark ? context.colors.bgCard : context.colors.bgCard;
+    final cardBgColor = context.colors.bgCard;
 
     final isCompact = itemHeight < 72;
 

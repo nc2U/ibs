@@ -1,5 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../../core/constants/permissions.dart';
 import '../../../../core/providers/auth_provider.dart';
+import '../../../../core/providers/permission_provider.dart';
 import '../../../../core/providers/project_provider.dart';
 import '../data/contract_repository.dart';
 import '../data/models/contract_models.dart';
@@ -12,21 +14,33 @@ enum ContractSubTab {
 }
 
 /// 현재 선택된 서브 탭 프로바이더
-final contractCurrentSubTabProvider =
-    StateProvider<ContractSubTab>((ref) => ContractSubTab.contracts);
+final contractCurrentSubTabProvider = StateProvider<ContractSubTab>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return ContractSubTab.contracts;
+});
 
 /// 검색어 상태 프로바이더 (프로젝트 전환 시 자동 초기화)
 final contractSearchQueryProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
 });
 
 /// 프로젝트별 계약 집계 현황 프로바이더
 final contractAggregateProvider =
-    FutureProvider<ContractAggregateModel>((ref) async {
+    FutureProvider.autoDispose<ContractAggregateModel>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    return ContractAggregateModel(
+      totalUnits: 0,
+      subsNum: 0,
+      contsNum: 0,
+      nonContsNum: 0,
+    );
+  }
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-  if (selectedProject == null) {
+  if (selectedProject == null ||
+      !ref.can(Perm.contractRead, projectSlug: selectedProject.slug)) {
     return ContractAggregateModel(
       totalUnits: 0,
       subsNum: 0,
@@ -91,7 +105,9 @@ class ValidContractListNotifier extends StateNotifier<ContractPaginationState<Co
 
   Future<void> fetchInitial() async {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null) {
+    if (selectedProject == null ||
+        !ref.read(isAuthenticatedProvider) ||
+        !ref.canOnce(Perm.contractRead, projectSlug: selectedProject.slug)) {
       _generation++;
       if (!mounted) return;
       state = const ContractPaginationState(items: [], hasMore: false);
@@ -199,7 +215,9 @@ class SuccessionListNotifier extends StateNotifier<ContractPaginationState<Succe
 
   Future<void> fetchInitial() async {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null) {
+    if (selectedProject == null ||
+        !ref.read(isAuthenticatedProvider) ||
+        !ref.canOnce(Perm.contractRead, projectSlug: selectedProject.slug)) {
       _generation++;
       if (!mounted) return;
       state = const ContractPaginationState(items: [], hasMore: false);
@@ -307,7 +325,9 @@ class ContractorReleaseListNotifier extends StateNotifier<ContractPaginationStat
 
   Future<void> fetchInitial() async {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null) {
+    if (selectedProject == null ||
+        !ref.read(isAuthenticatedProvider) ||
+        !ref.canOnce(Perm.contractRead, projectSlug: selectedProject.slug)) {
       _generation++;
       if (!mounted) return;
       state = const ContractPaginationState(items: [], hasMore: false);
@@ -406,21 +426,21 @@ class ContractorReleaseListNotifier extends StateNotifier<ContractPaginationStat
 
 /// 유효 계약 목록 프로바이더 (StateNotifierProvider)
 final validContractListProvider =
-    StateNotifierProvider<ValidContractListNotifier, ContractPaginationState<ContractItemModel>>((ref) {
+    StateNotifierProvider.autoDispose<ValidContractListNotifier, ContractPaginationState<ContractItemModel>>((ref) {
   ref.watch(authSessionVersionProvider);
   return ValidContractListNotifier(ref);
 });
 
 /// 권리의무 승계 목록 프로바이더 (StateNotifierProvider)
 final successionListProvider =
-    StateNotifierProvider<SuccessionListNotifier, ContractPaginationState<SuccessionItemModel>>((ref) {
+    StateNotifierProvider.autoDispose<SuccessionListNotifier, ContractPaginationState<SuccessionItemModel>>((ref) {
   ref.watch(authSessionVersionProvider);
   return SuccessionListNotifier(ref);
 });
 
 /// 계약 해약/해지 목록 프로바이더 (StateNotifierProvider)
 final contractorReleaseListProvider =
-    StateNotifierProvider<ContractorReleaseListNotifier, ContractPaginationState<ContractorReleaseItemModel>>((ref) {
+    StateNotifierProvider.autoDispose<ContractorReleaseListNotifier, ContractPaginationState<ContractorReleaseItemModel>>((ref) {
   ref.watch(authSessionVersionProvider);
   return ContractorReleaseListNotifier(ref);
 });
@@ -463,6 +483,7 @@ final unitTypesProvider = FutureProvider.autoDispose<List<UnitTypeItemModel>>((r
 
 /// 🔲 동호수 배치도 선택된 동 ID 상태 프로바이더 (프로젝트 전환 시 자동 초기화)
 final selectedBuildingUnitIdProvider = StateProvider<int?>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return null;
 });

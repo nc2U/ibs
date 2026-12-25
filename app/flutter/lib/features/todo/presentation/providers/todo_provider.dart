@@ -40,14 +40,17 @@ class TodoListNotifier extends AsyncNotifier<List<TodoItem>> {
   Future<void> refresh({bool showLoading = false}) async {
     final userId = ref.read(currentUserIdProvider);
     if (userId == null) return;
+    final session = ref.read(authSessionVersionProvider);
     final hasExistingData = state.hasValue;
     if (showLoading || !hasExistingData) {
       state = const AsyncLoading();
     }
     try {
       final list = await _fetchTodos(userId);
+      if (ref.read(authSessionVersionProvider) != session) return;
       state = AsyncData(list);
     } catch (e, st) {
+      if (ref.read(authSessionVersionProvider) != session) return;
       if (!hasExistingData || showLoading) {
         state = AsyncError(e, st);
       }
@@ -79,6 +82,10 @@ class TodoListNotifier extends AsyncNotifier<List<TodoItem>> {
   /// 완료/미완료 토글 (낙관적 업데이트)
   Future<bool> toggleCompleted(TodoItem item) async {
     final previousList = state.valueOrNull ?? [];
+    final originalIndex = previousList.indexWhere((t) => t.pk == item.pk);
+    if (originalIndex < 0) return false;
+    final originalItem = previousList[originalIndex];
+    final session = ref.read(authSessionVersionProvider);
     final updatedList = previousList.map((t) {
       if (t.pk == item.pk) {
         return t.copyWith(completed: !t.completed);
@@ -91,11 +98,19 @@ class TodoListNotifier extends AsyncNotifier<List<TodoItem>> {
 
     try {
       final repo = ref.read(todoRepositoryProvider);
-      await repo.updateTodo(id: item.pk, completed: !item.completed);
+      await repo.updateTodo(id: item.pk, completed: !originalItem.completed);
       return true;
     } catch (_) {
-      // 실패 시 롤백
-      state = AsyncData(previousList);
+      // 동시 수정 사항을 덮어쓰지 않도록 해당 항목만 롤백
+      if (ref.read(authSessionVersionProvider) == session) {
+        final latest = state.valueOrNull;
+        if (latest != null) {
+          final restored = latest
+              .map((t) => t.pk == item.pk ? originalItem : t)
+              .toList();
+          state = AsyncData(restored);
+        }
+      }
       return false;
     }
   }
@@ -106,6 +121,10 @@ class TodoListNotifier extends AsyncNotifier<List<TodoItem>> {
     if (trimmed.isEmpty) return false;
 
     final previousList = state.valueOrNull ?? [];
+    final originalIndex = previousList.indexWhere((t) => t.pk == id);
+    if (originalIndex < 0) return false;
+    final originalItem = previousList[originalIndex];
+    final session = ref.read(authSessionVersionProvider);
     final updatedList = previousList.map((t) {
       if (t.pk == id) {
         return t.copyWith(title: trimmed);
@@ -120,7 +139,14 @@ class TodoListNotifier extends AsyncNotifier<List<TodoItem>> {
       await repo.updateTodo(id: id, title: trimmed);
       return true;
     } catch (_) {
-      state = AsyncData(previousList);
+      if (ref.read(authSessionVersionProvider) == session) {
+        final latest = state.valueOrNull;
+        if (latest != null) {
+          final restored =
+              latest.map((t) => t.pk == id ? originalItem : t).toList();
+          state = AsyncData(restored);
+        }
+      }
       return false;
     }
   }
@@ -128,6 +154,10 @@ class TodoListNotifier extends AsyncNotifier<List<TodoItem>> {
   /// 할일 삭제 (소프트 삭제)
   Future<bool> deleteTodo(int id) async {
     final previousList = state.valueOrNull ?? [];
+    final originalIndex = previousList.indexWhere((t) => t.pk == id);
+    if (originalIndex < 0) return false;
+    final originalItem = previousList[originalIndex];
+    final session = ref.read(authSessionVersionProvider);
     final updatedList = previousList.where((t) => t.pk != id).toList();
 
     // 낙관적 즉시 제거
@@ -138,7 +168,15 @@ class TodoListNotifier extends AsyncNotifier<List<TodoItem>> {
       await repo.softDeleteTodo(id);
       return true;
     } catch (_) {
-      state = AsyncData(previousList);
+      if (ref.read(authSessionVersionProvider) == session) {
+        final latest = state.valueOrNull;
+        if (latest != null && !latest.any((t) => t.pk == id)) {
+          final restored = [...latest];
+          final insertAt = originalIndex.clamp(0, restored.length);
+          restored.insert(insertAt, originalItem);
+          state = AsyncData(restored);
+        }
+      }
       return false;
     }
   }

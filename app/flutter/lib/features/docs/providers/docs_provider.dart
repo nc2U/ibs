@@ -82,6 +82,7 @@ class DocsListNotifier extends AsyncNotifier<DocumentListResponseModel> {
     final repo = ref.watch(docsRepositoryProvider);
 
     Future.microtask(() {
+      if (!ref.exists(docsLoadMoreFailedProvider)) return;
       ref.read(docsLoadMoreFailedProvider.notifier).state = false;
     });
     final issueProjectId = ctx.project?.pk;
@@ -98,12 +99,36 @@ class DocsListNotifier extends AsyncNotifier<DocumentListResponseModel> {
   Future<void> refresh() async {
     _currentPage = 1;
     _isLoadingMore = false;
+    final session = ref.read(authSessionVersionProvider);
     ref.read(docsLoadMoreFailedProvider.notifier).state = false;
     final prev = state.value;
+    if (!ref.read(isAuthenticatedProvider)) {
+      state = const AsyncValue.data(DocumentListResponseModel(count: 0, results: []));
+      return;
+    }
+    final repo = ref.read(docsRepositoryProvider);
+    final issueProjectId = ref.read(docsContextProvider).project?.pk;
+    final docType = ref.read(docTypeFilterProvider);
+    final category = ref.read(docCategoryFilterProvider);
+    final search = ref.read(docsSearchProvider);
     try {
-      final updated = await build();
+      final updated = await repo.fetchDocuments(
+        issueProject: issueProjectId,
+        docType: docType,
+        category: category,
+        search: search,
+        page: 1,
+      );
+      if (ref.read(authSessionVersionProvider) != session ||
+          ref.read(docsContextProvider).project?.pk != issueProjectId ||
+          ref.read(docTypeFilterProvider) != docType ||
+          ref.read(docCategoryFilterProvider) != category ||
+          ref.read(docsSearchProvider) != search) {
+        return;
+      }
       state = AsyncValue.data(updated);
     } catch (e, st) {
+      if (ref.read(authSessionVersionProvider) != session) return;
       if (prev != null) {
         state = AsyncValue.data(prev);
       } else {
@@ -121,6 +146,7 @@ class DocsListNotifier extends AsyncNotifier<DocumentListResponseModel> {
     ref.read(docsLoadMoreFailedProvider.notifier).state = false;
 
     final repo = ref.read(docsRepositoryProvider);
+    final session = ref.read(authSessionVersionProvider);
     final initialProjectId = ref.read(docsContextProvider).project?.pk;
     final initialSearch = ref.read(docsSearchProvider);
     final initialDocType = ref.read(docTypeFilterProvider);
@@ -136,7 +162,8 @@ class DocsListNotifier extends AsyncNotifier<DocumentListResponseModel> {
         page: _currentPage,
       );
 
-      // 경쟁 상태 방지: 비동기 대기 중 필터/검색어가 바뀌었으면 폐기
+      // 경쟁 상태 방지: 비동기 대기 중 세션/필터/검색어가 바뀌었으면 폐기
+      if (ref.read(authSessionVersionProvider) != session) return;
       final currentProjectId = ref.read(docsContextProvider).project?.pk;
       final currentSearch = ref.read(docsSearchProvider);
       final currentDocType = ref.read(docTypeFilterProvider);
@@ -159,11 +186,14 @@ class DocsListNotifier extends AsyncNotifier<DocumentListResponseModel> {
         ),
       );
     } catch (_) {
+      if (ref.read(authSessionVersionProvider) != session) return;
       _currentPage--;
       ref.read(docsLoadMoreFailedProvider.notifier).state = true;
     } finally {
       _isLoadingMore = false;
-      ref.read(docsLoadingMoreProvider.notifier).state = false;
+      if (ref.read(authSessionVersionProvider) == session) {
+        ref.read(docsLoadingMoreProvider.notifier).state = false;
+      }
     }
   }
 }

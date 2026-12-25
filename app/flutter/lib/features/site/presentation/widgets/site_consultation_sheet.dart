@@ -463,6 +463,19 @@ class _SiteOwnerConsultationDialogState extends ConsumerState<_SiteOwnerConsulta
   }
 
   Future<void> _submit() async {
+    final selectedProject = ref.read(selectedRealEstateProjectProvider);
+    final canMutate = _isEditing
+        ? ref.canOnce(Perm.siteUpdate, projectSlug: selectedProject?.slug)
+        : ref.canOnce(Perm.siteCreate, projectSlug: selectedProject?.slug);
+    if (!canMutate) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(_isEditing ? '상담 이력 수정 권한(site.update)이 없습니다.' : '상담 이력 등록 권한(site.create)이 없습니다.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
     if (_titleController.text.trim().isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('상담 제목을 입력하세요.'), behavior: SnackBarBehavior.floating),
@@ -579,7 +592,7 @@ class _SiteOwnerConsultationDialogState extends ConsumerState<_SiteOwnerConsulta
                         firstDate: DateTime(2000),
                         lastDate: DateTime(2100),
                       );
-                      if (picked != null) {
+                      if (picked != null && mounted) {
                         setState(() => _date = DateFormat('yyyy-MM-dd').format(picked));
                       }
                     },

@@ -102,7 +102,10 @@ class _WorkScreenState extends ConsumerState<WorkScreen>
       if (_isDocsView) {
         if (next != null) {
           final isDocEnabled = next.module?.document ?? true;
-          if (!isDocEnabled) {
+          final isLocked = next.status == '9';
+          final canReadDocs =
+              ref.canOnce(Perm.docsRead, projectSlug: next.slug);
+          if (!isDocEnabled || isLocked || !canReadDocs) {
             _closeDocsView();
             return;
           }

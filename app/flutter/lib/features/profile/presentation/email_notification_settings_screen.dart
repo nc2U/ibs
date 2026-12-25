@@ -25,6 +25,7 @@ class _EmailNotificationSettingsScreenState
   bool _autoWatchCreated = true;
   bool _autoWatchAssigned = true;
   Set<int> _subscribedProjectIds = {};
+  bool _subscriptionsLoadFailed = false;
 
   bool _isLoading = true;
   bool _isSaving = false;
@@ -52,6 +53,7 @@ class _EmailNotificationSettingsScreenState
     }
 
     // 구독 프로젝트 목록 조회
+    _subscriptionsLoadFailed = false;
     if (user != null) {
       final dio = ref.read(dioProvider);
       try {
@@ -70,8 +72,11 @@ class _EmailNotificationSettingsScreenState
               .whereType<int>()
               .toSet();
           _subscribedProjectIds = pids;
+        } else {
+          _subscriptionsLoadFailed = true;
         }
       } catch (e) {
+        _subscriptionsLoadFailed = true;
         if (kDebugMode) debugPrint('⚠️ [EmailNotification] 구독 프로젝트 로드 실패: $e');
       }
     }
@@ -125,13 +130,15 @@ class _EmailNotificationSettingsScreenState
           },
         );
       }
-      await dio.post(
-        '/api/v1/project-subscription/bulk-update/',
-        data: {
-          'user': user.pk,
-          'project_ids': _subscribedProjectIds.toList(),
-        },
-      );
+      if (!_subscriptionsLoadFailed) {
+        await dio.post(
+          '/api/v1/project-subscription/bulk-update/',
+          data: {
+            'user': user.pk,
+            'project_ids': _subscribedProjectIds.toList(),
+          },
+        );
+      }
 
       // 사용자 정보 프로바이더 무효화 및 재조회
       ref.invalidate(currentUserProvider);
@@ -459,7 +466,32 @@ class _EmailNotificationSettingsScreenState
                           style: AppTextStyles.caption.copyWith(color: context.colors.textMuted, fontSize: 11.5),
                         ),
                         const SizedBox(height: 10),
-                        if (_subscribedProjectIds.isEmpty) ...[
+                        if (_subscriptionsLoadFailed) ...[
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(12),
+                            color: context.colors.error.withAlpha(20),
+                            child: Row(
+                              children: [
+                                Icon(Icons.error_outline_rounded, size: 16, color: context.colors.error),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    '기존 구독 목록을 불러오지 못해 저장 시 구독 정보는 변경되지 않습니다.',
+                                    style: AppTextStyles.caption.copyWith(color: context.colors.error),
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: () {
+                                    setState(() => _isLoading = true);
+                                    _loadInitialData();
+                                  },
+                                  child: const Text('재시도'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ] else if (_subscribedProjectIds.isEmpty) ...[
                           Container(
                             width: double.infinity,
                             padding: const EdgeInsets.symmetric(vertical: 14),

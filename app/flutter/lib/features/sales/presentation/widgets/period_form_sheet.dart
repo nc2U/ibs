@@ -5,6 +5,9 @@ import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/theme/app_colors_extension.dart';
 import '../../data/models/sales_models.dart';
 import '../../data/sales_repository.dart';
+import '../../../../core/constants/permissions.dart';
+import '../../../../core/providers/permission_provider.dart';
+import '../../../../core/providers/project_provider.dart';
 import '../../providers/sales_provider.dart';
 
 /// 수수료 정산 회차 등록 / 수정 바텀시트 열기 함수
@@ -117,13 +120,14 @@ class _PeriodFormSheetState extends ConsumerState<PeriodFormSheet> {
       firstDate: firstDate,
       lastDate: lastDate,
       builder: (ctx, child) {
+        final isDark = Theme.of(ctx).brightness == Brightness.dark;
         return Theme(
           data: Theme.of(ctx).copyWith(
-            colorScheme: ColorScheme.light(
+            colorScheme: (isDark ? ColorScheme.dark : ColorScheme.light)(
               primary: const Color(0xFF6366F1),
               onPrimary: Colors.white,
-              surface: context.colors.bgCard,
-              onSurface: context.colors.textPrimary,
+              surface: ctx.colors.bgCard,
+              onSurface: ctx.colors.textPrimary,
             ),
           ),
           child: child!,
@@ -131,7 +135,7 @@ class _PeriodFormSheetState extends ConsumerState<PeriodFormSheet> {
       },
     );
 
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() {
         if (type == 0) {
           _startDate = picked;
@@ -148,6 +152,13 @@ class _PeriodFormSheetState extends ConsumerState<PeriodFormSheet> {
   }
 
   Future<void> _handleSave() async {
+    final slug = ref.read(selectedRealEstateProjectProvider)?.slug;
+    if (!ref.canOnce(Perm.salesSettle, projectSlug: slug)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('정산 회차 관리 권한(sales.settle)이 없습니다.')),
+      );
+      return;
+    }
     if (!_formKey.currentState!.validate()) return;
     if (_startDate == null || _endDate == null) {
       ScaffoldMessenger.of(context).showSnackBar(

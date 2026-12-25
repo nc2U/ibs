@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../../core/api/api_client.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/providers/dio_provider.dart';
+import '../../../core/utils/temp_file_utils.dart';
 import 'models/letter_model.dart';
 
 final letterRepositoryProvider = Provider<LetterRepository>((ref) {
@@ -108,10 +109,9 @@ class LetterRepository {
 
     final tempDir = await getTemporaryDirectory();
     final rawNumber = documentNumber.trim().isNotEmpty ? documentNumber.trim() : '공문_$id';
-    final sanitizedNumber = rawNumber
-        .replaceAll('..', '_')
-        .replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
-    final filePath = '${tempDir.path}/$sanitizedNumber.pdf';
+    final sanitizedNumber = sanitizeTempFilename(rawNumber, fallback: '공문_$id')
+        .replaceAll(RegExp(r'\s+'), '_');
+    final filePath = buildTempDocPath(tempDir, '$sanitizedNumber.pdf');
     final file = File(filePath);
     await file.writeAsBytes(res.data!);
     return filePath;
@@ -124,13 +124,7 @@ class LetterRepository {
       final res = await _dio.post(url);
       return res.data as Map<String, dynamic>;
     } on DioException catch (e) {
-      final data = e.response?.data;
-      final msg = (data is Map && data['detail'] != null)
-          ? data['detail'].toString()
-          : (data is Map && data['error'] != null)
-              ? data['error'].toString()
-              : '전자결재 상신에 실패했습니다.';
-      throw Exception(msg);
+      throw Exception(extractDioDetailMessage(e, '전자결재 상신에 실패했습니다.'));
     }
   }
 }

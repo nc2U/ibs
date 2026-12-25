@@ -4,6 +4,9 @@ import 'package:intl/intl.dart';
 import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/theme/app_colors_extension.dart';
 import '../../data/models/payment_models.dart';
+import '../../../../core/constants/permissions.dart';
+import '../../../../core/providers/permission_provider.dart';
+import '../../../../core/providers/project_provider.dart';
 import '../../providers/payment_provider.dart';
 
 /// 🗓️ 순수 납부 회차 변경 / 지정 전용 바텀시트 (2번 탭 계약건별 납부 전용)
@@ -29,6 +32,16 @@ class _InstallmentChangeBottomSheetState
   }
 
   Future<void> _submitChange() async {
+    final selectedProject = ref.read(selectedRealEstateProjectProvider);
+    if (!ref.canOnce(Perm.paymentUpdate, projectSlug: selectedProject?.slug)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('회차 변경 권한(payment.update)이 없습니다.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
     setState(() => _isSaving = true);
 
     final result = await ref

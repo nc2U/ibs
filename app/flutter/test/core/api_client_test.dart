@@ -463,4 +463,92 @@ void main() {
       );
     });
   });
+
+  group('Batch 1 AuthInterceptor / Retry / Error masking hardening', () {
+    test('invalidateSession during in-flight refresh prevents token resurrection', () async {
+      final storage = _FakeTokenStorage()
+        ..accessToken = 'old-access'
+        ..refreshToken = 'old-refresh';
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      final interceptor = AuthInterceptor(dio: dio, tokenStorage: storage);
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        // Simulate logout / account switch happening while refresh HTTP call is in flight
+        interceptor.invalidateSession();
+        storage.accessToken = 'new-user-access';
+        storage.refreshToken = 'new-user-refresh';
+        return ResponseBody.fromString(
+          jsonEncode({'access': 'stale-access', 'refresh': 'stale-refresh'}),
+          200,
+          headers: {Headers.contentTypeHeader: ['application/json']},
+        );
+      });
+
+      final outcome = await interceptor.refreshSessionTokenOutcome();
+      expect(outcome, RefreshSessionOutcome.authExpired);
+      expect(storage.accessToken, 'new-user-access');
+      expect(storage.refreshToken, 'new-user-refresh');
+    });
+
+    test('refreshSessionTokenOutcome distinguishes authExpired vs transientError', () async {
+      final storage = _FakeTokenStorage()
+        ..accessToken = 'a'
+        ..refreshToken = 'r';
+      final dio500 = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio500.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        return ResponseBody.fromString('server error', 500);
+      });
+      final i500 = AuthInterceptor(dio: dio500, tokenStorage: storage);
+      expect(await i500.refreshSessionTokenOutcome(), RefreshSessionOutcome.transientError);
+
+      final dio401 = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio401.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        return ResponseBody.fromString(jsonEncode({'detail': 'expired'}), 401);
+      });
+      final i401 = AuthInterceptor(dio: dio401, tokenStorage: storage);
+      expect(await i401.refreshSessionTokenOutcome(), RefreshSessionOutcome.authExpired);
+    });
+
+    test('RetryInterceptor skips ResponseType.stream requests', () async {
+      var calls = 0;
+      final dio = Dio(BaseOptions(baseUrl: 'https://ibs.dyibs.com'));
+      dio.httpClientAdapter = _FakeHttpClientAdapter((options) async {
+        calls++;
+        throw DioException.receiveTimeout(
+          timeout: const Duration(seconds: 1),
+          requestOptions: options,
+        );
+      });
+      dio.interceptors.add(
+        RetryInterceptor(
+          dio: dio,
+          maxRetries: 2,
+          initialDelay: const Duration(milliseconds: 1),
+        ),
+      );
+
+      await expectLater(
+        dio.get<ResponseBody>(
+          '/api/v1/notifications/stream/',
+          options: Options(responseType: ResponseType.stream),
+        ),
+        throwsA(isA<DioException>()),
+      );
+      expect(calls, 1);
+    });
+
+    test('getDioErrorMessage masks HTML error bodies', () {
+      final req = RequestOptions(path: '/api/v1/test/');
+      final htmlErr = DioException(
+        requestOptions: req,
+        response: Response(
+          requestOptions: req,
+          statusCode: 502,
+          data: '<!DOCTYPE html><html><body>502 Bad Gateway</body></html>',
+        ),
+      );
+      final msg = getDioErrorMessage(htmlErr);
+      expect(msg.toLowerCase().contains('<html'), isFalse);
+      expect(msg.toLowerCase().contains('<!doctype'), isFalse);
+    });
+  });
 }

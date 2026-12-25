@@ -27,26 +27,40 @@ class OfflineBanner extends ConsumerWidget {
             child: AnimatedContainer(
               duration: const Duration(milliseconds: 300),
               height: isOffline ? (36 + topInset) : 0,
-              padding: EdgeInsets.only(top: isOffline ? topInset : 0),
               child: isOffline
-                  ? Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        const Icon(Icons.wifi_off_rounded,
-                            color: Colors.white, size: 16),
-                        const SizedBox(width: 8),
-                        Text(
-                          '네트워크 연결이 끊겼습니다.',
-                          style: AppTextStyles.bodySm
-                              .copyWith(color: Colors.white, height: 1),
+                  ? SingleChildScrollView(
+                      physics: const NeverScrollableScrollPhysics(),
+                      child: Padding(
+                        padding: EdgeInsets.only(top: topInset),
+                        child: SizedBox(
+                          height: 36,
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              const Icon(Icons.wifi_off_rounded,
+                                  color: Colors.white, size: 16),
+                              const SizedBox(width: 8),
+                              Text(
+                                '네트워크 연결이 끊겼습니다.',
+                                style: AppTextStyles.bodySm
+                                    .copyWith(color: Colors.white, height: 1),
+                              ),
+                            ],
+                          ),
                         ),
-                      ],
+                      ),
                     )
                   : const SizedBox.shrink(),
             ),
           ),
         ),
-        Expanded(child: child),
+        Expanded(
+          child: MediaQuery.removePadding(
+            context: context,
+            removeTop: isOffline,
+            child: child,
+          ),
+        ),
       ],
     );
   }

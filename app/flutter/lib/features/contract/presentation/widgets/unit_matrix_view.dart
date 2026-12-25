@@ -10,6 +10,8 @@ import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/providers/project_provider.dart';
 import '../../../../core/services/share_helper.dart';
 import '../../../../core/theme/app_colors_extension.dart';
+import '../../../../core/utils/format_utils.dart';
+import '../../../../core/utils/temp_file_utils.dart';
 import '../../data/contract_repository.dart';
 import '../../data/models/contract_models.dart';
 import '../../providers/contract_provider.dart';
@@ -165,8 +167,8 @@ class UnitMatrixView extends ConsumerWidget {
 
       // 임시 디렉토리에 파일 저장
       final tempDir = await getTemporaryDirectory();
-      final file = File('${tempDir.path}/$fileName');
-      await file.writeAsBytes(excelBytes);
+      final file = File(buildTempDocPath(tempDir, fileName));
+      await file.writeAsBytes(excelBytes, flush: true);
 
       if (!context.mounted) return;
 
@@ -213,7 +215,15 @@ class UnitMatrixView extends ConsumerWidget {
                   subtitle: const Text('스마트폰 스프레드시트 앱으로 확인', style: TextStyle(fontSize: 11.5)),
                   onTap: () async {
                     Navigator.pop(dialogCtx);
-                    await OpenFilex.open(file.path);
+                    final openResult = await OpenFilex.open(file.path);
+                    if (openResult.type != ResultType.done && context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('파일 열기 상태: ${openResult.message}'),
+                          behavior: SnackBarBehavior.floating,
+                        ),
+                      );
+                    }
                   },
                 ),
                 ListTile(
@@ -441,7 +451,7 @@ class UnitMatrixView extends ConsumerWidget {
                   _buildInfoRow(
                     context,
                     '기준 분양가',
-                    '${(uType!.averagePrice! / 100000000).toStringAsFixed(2)} 억원 (${NumberFormat('#,###').format(uType.averagePrice)}원)',
+                    '${formatCompactKrw(uType!.averagePrice!)} (${NumberFormat('#,###').format(uType.averagePrice)}원)',
                     color: const Color(0xFF38BDF8),
                     isBold: true,
                   ),
@@ -456,7 +466,7 @@ class UnitMatrixView extends ConsumerWidget {
                     _buildInfoRow(
                       context,
                       '계약 공급가액',
-                      '${NumberFormat('#,###').format(unit.contractTotalPrice)} 원 (${(unit.contractTotalPrice! / 100000000).toStringAsFixed(2)}억원)',
+                      '${NumberFormat('#,###').format(unit.contractTotalPrice)} 원 (${formatCompactKrw(unit.contractTotalPrice!)})',
                       color: const Color(0xFF10B981),
                       isBold: true,
                     )
@@ -506,6 +516,13 @@ class UnitMatrixView extends ConsumerWidget {
                               .fetchContractDetail(unit.contractId!);
                           if (contractItem != null && rootCtx.mounted) {
                             ContractActionSheet.show(rootCtx, contract: contractItem);
+                          } else if (rootCtx.mounted) {
+                            ScaffoldMessenger.of(rootCtx).showSnackBar(
+                              const SnackBar(
+                                content: Text('계약 상세 정보를 불러오지 못했습니다.'),
+                                behavior: SnackBarBehavior.floating,
+                              ),
+                            );
                           }
                         },
                       ),

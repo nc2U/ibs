@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import '../../../../core/services/share_helper.dart';
+import '../../../../core/utils/temp_file_utils.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -483,9 +484,17 @@ class SiteFileHelper {
                     // 모바일/데스크톱에서는 로컬 캐시에 저장 후 기본 뷰어 오픈
                     try {
                       final tempDir = await getTemporaryDirectory();
-                      final file = File('${tempDir.path}/$fileName');
-                      await file.writeAsBytes(bytes);
-                      await OpenFilex.open(file.path);
+                      final file = File(buildTempDocPath(tempDir, fileName));
+                      await file.writeAsBytes(bytes, flush: true);
+                      final openResult = await OpenFilex.open(file.path);
+                      if (openResult.type != ResultType.done && context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('파일 열기 상태: ${openResult.message}'),
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                      }
                     } catch (_) {
                       await AppShareHelper.shareXFiles(
                         [XFile.fromData(bytes, name: fileName, mimeType: mimeType)],

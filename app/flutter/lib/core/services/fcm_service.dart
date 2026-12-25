@@ -109,15 +109,29 @@ class FcmService {
     await AppBadgeService.removeBadge();
   }
 
+  static Future<String?> _safeRead(String key) async {
+    try {
+      return await _storage.read(key: key);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> _safeWrite(String key, String value) async {
+    try {
+      await _storage.write(key: key, value: value);
+    } catch (_) {}
+  }
+
   /// 최초 푸시 권한 모달 안내를 표시했는지 여부
   static Future<bool> hasPromptedPushPermission() async {
-    final value = await _storage.read(key: _pushPromptShownKey);
+    final value = await _safeRead(_pushPromptShownKey);
     return value == 'true';
   }
 
   /// 최초 푸시 권한 모달 안내 완료 기록
   static Future<void> markPushPromptShown() async {
-    await _storage.write(key: _pushPromptShownKey, value: 'true');
+    await _safeWrite(_pushPromptShownKey, 'true');
   }
 
   /// OS 기기 설정 화면으로 바로 이동 (알림 권한 거부 상태 시 사용)
@@ -141,7 +155,7 @@ class FcmService {
           settings.authorizationStatus == AuthorizationStatus.authorized ||
               settings.authorizationStatus == AuthorizationStatus.provisional;
 
-      final value = await _storage.read(key: _pushEnabledKey);
+      final value = await _safeRead(_pushEnabledKey);
       if (value == null) {
         return hasOsPermission;
       }
@@ -151,7 +165,7 @@ class FcmService {
       }
       return value == 'true';
     } catch (_) {
-      final value = await _storage.read(key: _pushEnabledKey);
+      final value = await _safeRead(_pushEnabledKey);
       return value == 'true';
     }
   }
@@ -180,29 +194,23 @@ class FcmService {
             badge: true,
             sound: true,
           );
-          if (settings.authorizationStatus == AuthorizationStatus.denied) {
-            await _storage.write(key: _pushEnabledKey, value: 'false');
+          final granted =
+              settings.authorizationStatus == AuthorizationStatus.authorized ||
+                  settings.authorizationStatus == AuthorizationStatus.provisional;
+          if (!granted) {
+            await _safeWrite(_pushEnabledKey, 'false');
             return false;
           }
         } catch (e) {
-          _log('⚠️ [FCM setPushEnabled] 권한 요청 예외 무시: $e');
+          _log('⚠️ [FCM setPushEnabled] 권한 요청 실패: $e');
+          await _safeWrite(_pushEnabledKey, 'false');
+          return false;
         }
 
         // 3. 권한 허용 확인 후 로컬 저장소에 활성 상태 기록
-        await _storage.write(key: _pushEnabledKey, value: 'true');
+        await _safeWrite(_pushEnabledKey, 'true');
 
-        // 4. 백엔드 토큰 등록 시도 (실패하더라도 로컬 켜짐 상태 유지)
-        try {
-          String? fcmToken = await _messaging.getToken();
-          if (fcmToken != null && fcmToken.isNotEmpty) {
-            _log('🔑 [FCM setPushEnabled] FCM Token: $fcmToken');
-            await _registerTokenToServer(dio, fcmToken, isActive: true);
-          }
-        } catch (e) {
-          _log('⚠️ [FCM setPushEnabled] FCM Token 등록 건너뜀 (로컬 알림 모드): $e');
-        }
-
-        // 5. 백그라운드 리스너 초기화
+        // 4. 백그라운드 리스너 및 기기 토큰 등록 초기화 (중복 POST 방지)
         try {
           _isInitialized = false;
           await initialize(dio);
@@ -212,7 +220,15 @@ class FcmService {
 
         return true;
       } else {
-        await _storage.write(key: _pushEnabledKey, value: 'false');
+        await _safeWrite(_pushEnabledKey, 'false');
+        _listenersRegistered = false;
+        _isInitialized = false;
+        await _tokenRefreshSub?.cancel();
+        _tokenRefreshSub = null;
+        await _onMessageSub?.cancel();
+        _onMessageSub = null;
+        await _onMessageOpenedAppSub?.cancel();
+        _onMessageOpenedAppSub = null;
         // 끌 때는 백엔드 기기 토큰을 is_active = false 로 업데이트
         try {
           String? fcmToken = await _messaging.getToken();
@@ -338,7 +354,8 @@ class FcmService {
 
           // 7. 포그라운드(앱 켜진 상태) 메시지 리스너
           await _onMessageSub?.cancel();
-          _onMessageSub = FirebaseMessaging.onMessage.listen((RemoteMessage message) {
+          _onMessageSub = FirebaseMessaging.onMessage.listen((RemoteMessage message) async {
+            if (!await isPushEnabled()) return;
             _log('📩 [FCM] 포그라운드 알림 수신: ${message.notification?.title} / ${message.notification?.body}');
 
             final notification = message.notification;
@@ -429,9 +446,10 @@ class FcmService {
 
       // 1. 채팅 알림
       if (category == 'chat' || targetType == 'chat_room' || targetType == 'chat_message' || roomId.isNotEmpty) {
-        final id = roomId.isNotEmpty ? roomId : targetId;
-        if (id.isNotEmpty) {
-          navContext.push('/chat/$id');
+        final rawId = roomId.isNotEmpty ? roomId : targetId;
+        final parsedRoomId = int.tryParse(rawId);
+        if (parsedRoomId != null && parsedRoomId > 0) {
+          navContext.push('/chat/$parsedRoomId');
           return;
         }
         navContext.push('/chat');
@@ -443,8 +461,9 @@ class FcmService {
           targetType == 'approval_document' ||
           targetType == 'approval_doc' ||
           targetType == 'approval') {
-        if (targetId.isNotEmpty) {
-          navContext.push('/approval/$targetId');
+        final parsedId = int.tryParse(targetId);
+        if (parsedId != null && parsedId > 0) {
+          navContext.push('/approval/$parsedId');
           return;
         }
         navContext.push('/approval');
@@ -452,9 +471,10 @@ class FcmService {
       }
 
       // 3. 업무(이슈) 알림
-      if (category == 'issue' || targetType == 'issue' || targetType == 'work_issue') {
-        if (targetId.isNotEmpty) {
-          navContext.push('/work/issues/$targetId');
+      if (category == 'work' || category == 'issue' || targetType == 'issue' || targetType == 'work_issue') {
+        final parsedId = int.tryParse(targetId);
+        if (parsedId != null && parsedId > 0) {
+          navContext.push('/work/issues/$parsedId');
           return;
         }
         navContext.push('/work/issues');
@@ -463,8 +483,9 @@ class FcmService {
 
       // 4. 회의 알림
       if (category == 'meeting' || targetType == 'meeting') {
-        if (targetId.isNotEmpty) {
-          navContext.push('/work/meetings/$targetId');
+        final parsedId = int.tryParse(targetId);
+        if (parsedId != null && parsedId > 0) {
+          navContext.push('/work/meetings/$parsedId');
           return;
         }
         navContext.push('/work/meetings');

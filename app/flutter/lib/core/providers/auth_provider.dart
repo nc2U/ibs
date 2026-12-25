@@ -47,6 +47,12 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
       final tokenStorage = ref.read(tokenStorageProvider);
       final accessToken = await tokenStorage.getAccessToken();
 
+      // 진행 중인 토큰 리프레시 응답이 로그아웃 후 토큰을 재저장하지 못하도록 세대 무효화
+      for (final interceptor
+          in dio.interceptors.whereType<AuthInterceptor>()) {
+        interceptor.invalidateSession();
+      }
+
       // 유효 토큰이 살아있는 능동 로그아웃일 때만 서버에 FCM 비활성화 요청 (세션 만료 시 401 재귀 방지)
       if (!isSessionExpired && accessToken != null && accessToken.isNotEmpty) {
         await FcmService.deactivateTokenOnLogout(dio);
@@ -54,7 +60,7 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
         await FcmService.resetLocalStateOnLogout();
       }
 
-      await tokenStorage.clearTokens();
+      await tokenStorage.clearTokens(clearBiometric: isSessionExpired);
       if (!kIsWeb) {
         try {
           final tempDir = await getTemporaryDirectory();
@@ -83,6 +89,7 @@ class AuthNotifier extends AsyncNotifier<AuthState> {
   void setAuthenticated(String accessToken) {
     for (final interceptor
         in ref.read(dioProvider).interceptors.whereType<AuthInterceptor>()) {
+      interceptor.invalidateSession();
       interceptor.resetSessionExpiredFlag();
     }
     ref.read(selectedWorkspaceProvider.notifier).state = null;

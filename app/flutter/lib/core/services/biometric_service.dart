@@ -16,7 +16,7 @@ class BiometricService {
       final bool canCheckBiometrics = await _auth.canCheckBiometrics;
       final bool isDeviceSupported = await _auth.isDeviceSupported();
       return canCheckBiometrics && isDeviceSupported;
-    } on PlatformException {
+    } catch (_) {
       return false;
     }
   }
@@ -25,7 +25,7 @@ class BiometricService {
   static Future<List<BiometricType>> getAvailableBiometrics() async {
     try {
       return await _auth.getAvailableBiometrics();
-    } on PlatformException {
+    } catch (_) {
       return [];
     }
   }
@@ -47,17 +47,23 @@ class BiometricService {
 
   /// 사용자가 앱 내에서 생체 인증 결재를 활성화했는지 여부 (기본값: 기기가 지원하면 true)
   static Future<bool> isBiometricEnabled() async {
-    final value = await _storage.read(key: _biometricEnabledKey);
-    if (value == null) {
-      // 초기 설정이 없으면 기기 지원 여부에 따라 기본 활성화
-      return await canAuthenticate();
+    try {
+      final value = await _storage.read(key: _biometricEnabledKey);
+      if (value == null) {
+        // 초기 설정이 없으면 기기 지원 여부에 따라 기본 활성화
+        return await canAuthenticate();
+      }
+      return value == 'true';
+    } catch (_) {
+      return false;
     }
-    return value == 'true';
   }
 
   /// 생체 인증 사용 설정 변경
   static Future<void> setBiometricEnabled(bool enabled) async {
-    await _storage.write(key: _biometricEnabledKey, value: enabled.toString());
+    try {
+      await _storage.write(key: _biometricEnabledKey, value: enabled.toString());
+    } catch (_) {}
   }
 
   /// 생체 인증 실행
@@ -68,17 +74,17 @@ class BiometricService {
     bool forceAuth = false,
   }) async {
     try {
-      final canAuth = await canAuthenticate();
-      if (!canAuth) {
-        return BiometricAuthResult.notAvailable;
-      }
-
+      // 비강제 인증(결재 승인 등)은 설정/기기 미지원 여부를 먼저 검사해 영구 차단을 방지
       if (!forceAuth) {
         final isEnabled = await isBiometricEnabled();
         if (!isEnabled) {
-          // 전자결재 등에서 사용자가 생체인증 기능을 비활성화한 경우 생체 인증 건너뜀
           return BiometricAuthResult.success;
         }
+      }
+
+      final canAuth = await canAuthenticate();
+      if (!canAuth) {
+        return BiometricAuthResult.notAvailable;
       }
 
       final bool didAuthenticate = await _auth.authenticate(

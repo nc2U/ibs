@@ -173,11 +173,12 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
 
   /// ⬆️ 더 오래된 메시지 불러오기 (위로 스크롤 시)
   Future<bool> loadOlder() async {
-    await _initFuture;
-    final msgs = _current;
-    if (_isDisposed || _isLoadingOlder || !_hasMoreOlder || msgs.isEmpty) return false;
+    if (_isDisposed || _isLoadingOlder || !_hasMoreOlder) return false;
     _isLoadingOlder = true;
     try {
+      await _initFuture;
+      final msgs = _current;
+      if (_isDisposed || !_hasMoreOlder || msgs.isEmpty) return false;
       final page = await _repo.fetchMessagePage(roomId, beforeId: msgs.first.id);
       if (_isDisposed) return false;
       _hasMoreOlder = page.hasMore;
@@ -196,11 +197,12 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
 
   /// ⬇️ 과거 구간(window)을 보는 중 아래로 스크롤 시 더 최근 메시지 불러오기
   Future<bool> loadNewer() async {
-    await _initFuture;
-    final msgs = _current;
-    if (_isDisposed || _isLoadingNewer || _atLatest || msgs.isEmpty) return false;
+    if (_isDisposed || _isLoadingNewer || _atLatest) return false;
     _isLoadingNewer = true;
     try {
+      await _initFuture;
+      final msgs = _current;
+      if (_isDisposed || _atLatest || msgs.isEmpty) return false;
       final page = await _repo.fetchMessagePage(roomId, afterId: msgs.last.id);
       if (_isDisposed) return false;
       final existing = _current.map((m) => m.id).toSet();
@@ -318,48 +320,58 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
         combined.contains('not upgraded to websocket');
   }
 
+  bool _isConnecting = false;
+
   Future<void> _connectWebSocket() async {
-    if (_isDisposed || _isConnected || _isForbiddenRoom) return;
-
-    final tokenStorage = _ref.read(tokenStorageProvider);
-    var token = await tokenStorage.getAccessToken();
-    if (_isDisposed) return;
-
-    final shouldRefresh = _needsTokenRefreshOnReconnect ||
-        token == null ||
-        token.isEmpty ||
-        _isJwtExpiredOrExpiring(token);
-    if (shouldRefresh) {
-      _needsTokenRefreshOnReconnect = false;
-      final authInterceptors =
-          _ref.read(dioProvider).interceptors.whereType<AuthInterceptor>();
-      final refreshed = authInterceptors.isNotEmpty
-          ? await authInterceptors.first.refreshSessionToken()
-          : false;
-      if (_isDisposed) return;
-      if (!refreshed) {
-        await tokenStorage.clearTokens();
-        _ref.read(authProvider.notifier).logout(isSessionExpired: true);
-        return;
-      }
-      token = await tokenStorage.getAccessToken();
-    }
-
-    if (_isDisposed || token == null || token.isEmpty) return;
-
-    // WebSocket URL 생성 (JWT는 URL 쿼리가 아닌 Sec-WebSocket-Protocol 헤더로 전달)
-    final baseHttp = appBaseUrl;
-    final wsBase = baseHttp.startsWith('https://')
-        ? baseHttp.replaceFirst('https://', 'wss://')
-        : baseHttp.replaceFirst('http://', 'ws://');
-
-    final wsUri = Uri.parse('$wsBase/ws/chat/$roomId/');
+    if (_isDisposed || _isConnected || _isConnecting || _isForbiddenRoom) return;
+    _isConnecting = true;
+    WebSocketChannel? channel;
 
     try {
+      final tokenStorage = _ref.read(tokenStorageProvider);
+      var token = await tokenStorage.getAccessToken();
+      if (_isDisposed) return;
+
+      final shouldRefresh = _needsTokenRefreshOnReconnect ||
+          token == null ||
+          token.isEmpty ||
+          _isJwtExpiredOrExpiring(token);
+      if (shouldRefresh) {
+        _needsTokenRefreshOnReconnect = false;
+        final authInterceptors =
+            _ref.read(dioProvider).interceptors.whereType<AuthInterceptor>();
+        final outcome = authInterceptors.isNotEmpty
+            ? await authInterceptors.first.refreshSessionTokenOutcome()
+            : RefreshSessionOutcome.transientError;
+        if (_isDisposed) return;
+        if (outcome == RefreshSessionOutcome.authExpired) {
+          await tokenStorage.clearTokens(clearBiometric: true);
+          _ref.read(authProvider.notifier).logout(isSessionExpired: true);
+          return;
+        }
+        if (outcome == RefreshSessionOutcome.transientError) {
+          // 일시적 네트워크 오류/5xx 시 토큰을 보존하고 재연결 예약
+          _needsTokenRefreshOnReconnect = true;
+          _scheduleReconnect();
+          return;
+        }
+        token = await tokenStorage.getAccessToken();
+      }
+
+      if (_isDisposed || token == null || token.isEmpty) return;
+
+      // WebSocket URL 생성 (JWT는 URL 쿼리가 아닌 Sec-WebSocket-Protocol 헤더로 전달)
+      final baseHttp = appBaseUrl;
+      final wsBase = baseHttp.startsWith('https://')
+          ? baseHttp.replaceFirst('https://', 'wss://')
+          : baseHttp.replaceFirst('http://', 'ws://');
+
+      final wsUri = Uri.parse('$wsBase/ws/chat/$roomId/');
+
       _sub?.cancel();
       _channel?.sink.close();
 
-      final channel = WebSocketChannel.connect(
+      channel = WebSocketChannel.connect(
         wsUri,
         protocols: ['Bearer', token],
       );
@@ -377,7 +389,7 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
         onDone: () {
           if (!identical(_channel, channel)) return;
           _isConnected = false;
-          final closeCode = channel.closeCode;
+          final closeCode = channel?.closeCode;
           if (closeCode == 4003) {
             // 방 접근 권한이 없는 경우 재연결 중단
             _isForbiddenRoom = true;
@@ -404,6 +416,8 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
       }
       _hasConnectedOnce = true;
     } catch (e) {
+      // 이미 새 정상 소켓으로 교체되었다면 이전 실패가 새 상태를 덮어쓰지 않도록 무시
+      if (channel != null && !identical(_channel, channel)) return;
       _isConnected = false;
       if (_isDisposed) return;
       if (_isHandshakeAuthOrForbiddenError(e)) {
@@ -419,6 +433,8 @@ class ChatRoomNotifier extends StateNotifier<AsyncValue<List<ChatMessageModel>>>
         return;
       }
       _scheduleReconnect();
+    } finally {
+      _isConnecting = false;
     }
   }
 

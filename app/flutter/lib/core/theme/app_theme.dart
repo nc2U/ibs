@@ -4,8 +4,10 @@ import 'app_colors_extension.dart';
 
 /// IBS 워크스페이스 전역 테마 설정 (Material 3)
 class AppTheme {
-  // ☀️ 라이트 테마
-  static ThemeData get light {
+  // ☀️ 라이트 테마 (매 빌드 재생성 방지 캐시)
+  static final ThemeData light = _buildLight();
+
+  static ThemeData _buildLight() {
     const colors = AppColorsExtension.light;
 
     return ThemeData(
@@ -53,8 +55,10 @@ class AppTheme {
     );
   }
 
-  // 🌙 다크 테마
-  static ThemeData get dark {
+  // 🌙 다크 테마 (매 빌드 재생성 방지 캐시)
+  static final ThemeData dark = _buildDark();
+
+  static ThemeData _buildDark() {
     const colors = AppColorsExtension.dark;
 
     return ThemeData(

@@ -30,32 +30,39 @@ Future<void> main() async {
 
   // 렌더링 파이프라인 오류 발생 시 회색 화면(Grey Screen) 대신 사용자 안내 UI 제공
   ErrorWidget.builder = (FlutterErrorDetails details) {
-    return Material(
-      color: Colors.transparent,
-      child: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.error_outline_rounded, color: Colors.amber, size: 40),
-              const SizedBox(height: 12),
-              const Text(
-                '화면 요소를 불러오는 중 일시적인 오류가 발생했습니다.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
-              ),
-              if (!kReleaseMode) ...[
-                const SizedBox(height: 8),
-                Text(
-                  details.exceptionAsString(),
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11, color: Colors.red),
+    return Directionality(
+      textDirection: TextDirection.ltr,
+      child: Material(
+        color: Colors.transparent,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.error_outline_rounded, color: Colors.amber, size: 40),
+                const SizedBox(height: 12),
+                const Text(
+                  '화면 요소를 불러오는 중 일시적인 오류가 발생했습니다.',
                   textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.grey,
+                  ),
                 ),
+                if (!kReleaseMode) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    details.exceptionAsString(),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 11, color: Colors.red),
+                    textAlign: TextAlign.center,
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),

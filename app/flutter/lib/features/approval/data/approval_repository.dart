@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/models/common_models.dart';
 import '../../../core/providers/dio_provider.dart';
+import '../../../core/utils/temp_file_utils.dart';
 import 'models/approval_model.dart';
 
 class ApprovalRepository {
@@ -233,7 +234,7 @@ class ApprovalRepository {
   Future<List<SimpleUserModel>> fetchActiveUsers() async {
     final res = await _dio.get(
       ApiEndpoints.users,
-      queryParameters: {'is_active': 'true', 'is_system': 'false'},
+      queryParameters: {'is_active': 'true', 'is_system': 'false', 'limit': 500},
     );
     final list = (res.data is List)
         ? res.data as List
@@ -328,12 +329,12 @@ class ApprovalRepository {
   Future<String> downloadDocumentPdf(int docId, String title, {String? pdfUrl}) async {
     final bytes = await fetchDocumentPdfBytes(docId, pdfUrl: pdfUrl);
     final tempDir = await getTemporaryDirectory();
-    var sanitizedTitle = title.replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
+    var sanitizedTitle = sanitizeTempFilename(title, fallback: '결재문서').replaceAll(RegExp(r'\s+'), '_');
     if (sanitizedTitle.length > 50) {
       sanitizedTitle = sanitizedTitle.substring(0, 50);
     }
     if (sanitizedTitle.isEmpty) sanitizedTitle = '결재문서';
-    final filePath = '${tempDir.path}/전자결재_${sanitizedTitle}_#$docId.pdf';
+    final filePath = buildTempDocPath(tempDir, '전자결재_${sanitizedTitle}_#$docId.pdf');
     final file = File(filePath);
     await file.writeAsBytes(bytes, flush: true);
     return filePath;

@@ -147,21 +147,21 @@ class _PostFormSheetState extends ConsumerState<PostFormSheet> {
         allForums.where((f) => f.pk == _selectedForumPk).firstOrNull;
     final allProjects = ref.read(projectListProvider).valueOrNull ?? [];
     final selectedProject = ref.read(selectedWorkspaceProvider);
-    final targetSlug = targetForum?.project != null
-        ? (allProjects
-                .where((p) => p.pk == targetForum!.project)
-                .map((p) => p.slug)
-                .firstOrNull ??
-            selectedProject?.slug)
-        : selectedProject?.slug;
+    final targetProject = targetForum?.project != null
+        ? allProjects.where((p) => p.pk == targetForum!.project).firstOrNull
+        : null;
+    final targetSlug = targetProject?.slug ?? selectedProject?.slug;
+    final targetStatus = targetProject?.status ?? selectedProject?.status;
+    final isLockedOrClosed = targetStatus == '2' || targetStatus == '9';
 
     final currentUser = ref.read(currentUserProvider).valueOrNull;
     final isAuthor = currentUser != null &&
         widget.post?.creator != null &&
         (currentUser.pk == widget.post!.creator!.pk ||
             currentUser.username == widget.post!.creator!.username);
-    final isForumManager = (currentUser?.isSuperuser ?? false) ||
-        (targetForum?.manager.contains(currentUser?.pk ?? -1) ?? false);
+    final isForumManager = !isLockedOrClosed &&
+        ((currentUser?.isSuperuser ?? false) ||
+            (targetForum?.manager.contains(currentUser?.pk ?? -1) ?? false));
 
     final canAction = isEdit
         ? (ref.canOnce(Perm.forumUpdate, projectSlug: targetSlug) ||
@@ -257,20 +257,22 @@ class _PostFormSheetState extends ConsumerState<PostFormSheet> {
         allForums.where((f) => f.pk == _selectedForumPk).firstOrNull;
     final allProjects = ref.watch(projectListProvider).valueOrNull ?? [];
     final selectedProject = ref.watch(selectedWorkspaceProvider);
-    final targetSlug = selectedForum?.project != null
-        ? (allProjects
-                .where((p) => p.pk == selectedForum!.project)
-                .map((p) => p.slug)
-                .firstOrNull ??
-            selectedProject?.slug)
-        : selectedProject?.slug;
+    final selectedProjectObj = selectedForum?.project != null
+        ? allProjects.where((p) => p.pk == selectedForum!.project).firstOrNull
+        : null;
+    final targetSlug = selectedProjectObj?.slug ?? selectedProject?.slug;
+    final targetStatus = selectedProjectObj?.status ?? selectedProject?.status;
+    final isLockedOrClosed = targetStatus == '2' || targetStatus == '9';
     final currentUser = ref.watch(currentUserProvider).valueOrNull;
-    final isForumManager = (currentUser?.isSuperuser ?? false) ||
-        (selectedForum?.manager.contains(currentUser?.pk ?? -1) ?? false);
+    final isForumManager = !isLockedOrClosed &&
+        ((currentUser?.isSuperuser ?? false) ||
+            (selectedForum?.manager.contains(currentUser?.pk ?? -1) ?? false));
     final canManageForum =
         ref.can(Perm.forumManage, projectSlug: targetSlug) || isForumManager;
 
-    return Container(
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.of(context).viewInsets.bottom),
+      child: Container(
       constraints: BoxConstraints(
         maxHeight: MediaQuery.of(context).size.height * 0.9,
       ),
@@ -764,6 +766,7 @@ class _PostFormSheetState extends ConsumerState<PostFormSheet> {
           ),
         ],
       ),
+    ),
     );
   }
 }

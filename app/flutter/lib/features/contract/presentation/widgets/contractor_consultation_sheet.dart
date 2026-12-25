@@ -490,7 +490,7 @@ class _NewConsultationDialogState extends ConsumerState<_NewConsultationDialog> 
                           );
                         },
                       );
-                      if (picked != null) {
+                      if (picked != null && mounted) {
                         setState(() => _selectedDate = picked);
                       }
                     },

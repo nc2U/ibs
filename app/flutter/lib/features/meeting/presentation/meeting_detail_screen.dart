@@ -65,12 +65,20 @@ class _MeetingDetailScreenState extends ConsumerState<MeetingDetailScreen> {
               final project = allProjects
                   .where((p) => p.slug == projectSlug)
                   .firstOrNull;
-              final isClosed =
-                  meeting.projectDesc.status == '2' || project?.status == '2';
+              final isClosed = meeting.projectDesc.status == '2' ||
+                  meeting.projectDesc.status == '9' ||
+                  project?.status == '2' ||
+                  project?.status == '9';
+              final isLocked = meeting.projectDesc.status == '9' ||
+                  project?.status == '9';
 
               final currentUser = ref.watch(currentUserProvider).valueOrNull;
               final isCreator = currentUser != null &&
                   currentUser.pk == meeting.creator?.pk;
+              final isCreatorOrAttendee = currentUser != null &&
+                  (isCreator || meeting.attendees.contains(currentUser.pk));
+              final canRead = ref.can(Perm.meetingRead, projectSlug: projectSlug) ||
+                  (!isLocked && isCreatorOrAttendee);
 
               final canConfirm = !isClosed &&
                   ref.can(Perm.meetingConfirm, projectSlug: projectSlug);
@@ -126,11 +134,12 @@ class _MeetingDetailScreenState extends ConsumerState<MeetingDetailScreen> {
                       onPressed: () => _handleDelete(context, ref, meeting),
                     ),
                   // ── 회의록 PDF 출력/공유 버튼 ───────────────────────────────
-                  IconButton(
-                    icon: const Icon(Icons.picture_as_pdf_outlined, size: 22),
-                    tooltip: '회의록 PDF 출력/공유',
-                    onPressed: () => exportMeetingPdf(context, ref, meeting),
-                  ),
+                  if (canRead)
+                    IconButton(
+                      icon: const Icon(Icons.picture_as_pdf_outlined, size: 22),
+                      tooltip: '회의록 PDF 출력/공유',
+                      onPressed: () => exportMeetingPdf(context, ref, meeting),
+                    ),
                 ],
               );
             },
@@ -151,13 +160,19 @@ class _MeetingDetailScreenState extends ConsumerState<MeetingDetailScreen> {
           onRetry: () => ref.invalidate(meetingDetailProvider(widget.meetingId)),
         ),
         data: (meeting) {
+          final allProjects = ref.watch(projectListProvider).valueOrNull ?? [];
+          final project = allProjects
+              .where((p) => p.slug == meeting.projectDesc.slug)
+              .firstOrNull;
+          final isLocked = meeting.projectDesc.status == '9' ||
+              project?.status == '9';
           final currentUser = ref.watch(currentUserProvider).valueOrNull;
           final isCreatorOrAttendee = currentUser != null &&
               (currentUser.pk == meeting.creator?.pk ||
                   meeting.attendees.contains(currentUser.pk));
           final canRead =
               ref.can(Perm.meetingRead, projectSlug: meeting.projectDesc.slug) ||
-                  isCreatorOrAttendee;
+                  (!isLocked && isCreatorOrAttendee);
           if (!canRead) {
             return const Center(
               child: Padding(
@@ -317,8 +332,10 @@ class _MeetingDetailScreenState extends ConsumerState<MeetingDetailScreen> {
     final project = allProjects
         .where((p) => p.slug == meeting.projectDesc.slug)
         .firstOrNull;
-    final isClosed =
-        meeting.projectDesc.status == '2' || project?.status == '2';
+    final isClosed = meeting.projectDesc.status == '2' ||
+        meeting.projectDesc.status == '9' ||
+        project?.status == '2' ||
+        project?.status == '9';
 
     return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),

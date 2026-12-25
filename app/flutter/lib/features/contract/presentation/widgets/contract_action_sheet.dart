@@ -9,8 +9,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/constants/app_text_styles.dart';
+import '../../../../core/constants/permissions.dart';
+import '../../../../core/providers/permission_provider.dart';
+import '../../../../core/providers/project_provider.dart';
 import '../../../../core/services/share_helper.dart';
 import '../../../../core/theme/app_colors_extension.dart';
+import '../../../../core/utils/temp_file_utils.dart';
 import '../../data/contract_repository.dart';
 import '../../data/models/contract_models.dart';
 import 'contractor_address_sheet.dart';
@@ -302,8 +306,8 @@ class ContractActionSheet extends ConsumerWidget {
 
       // 임시 디렉토리에 파일 저장 (모바일 / 데스크톱)
       final tempDir = await getTemporaryDirectory();
-      final file = File('${tempDir.path}/$fileName');
-      await file.writeAsBytes(pdfBytes);
+      final file = File(buildTempDocPath(tempDir, fileName));
+      await file.writeAsBytes(pdfBytes, flush: true);
 
       if (!context.mounted) return;
 
@@ -350,7 +354,15 @@ class ContractActionSheet extends ConsumerWidget {
                   subtitle: const Text('화면에서 기납부 내역 직접 확인', style: TextStyle(fontSize: 11.5)),
                   onTap: () async {
                     Navigator.pop(dialogCtx);
-                    await OpenFilex.open(file.path);
+                    final openResult = await OpenFilex.open(file.path);
+                    if (openResult.type != ResultType.done && context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('파일 열기 상태: ${openResult.message}'),
+                          behavior: SnackBarBehavior.floating,
+                        ),
+                      );
+                    }
                   },
                 ),
                 ListTile(
@@ -395,6 +407,11 @@ class ContractActionSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final cellPhone = contract.contractor?.contact?.cellPhone;
     final contractorName = contract.contractor?.name ?? '계약자';
+    final selectedProject = ref.watch(selectedRealEstateProjectProvider);
+    final canPaymentRead = ref.can(
+      Perm.paymentRead,
+      projectSlug: selectedProject?.slug,
+    );
 
     return SafeArea(
       child: SingleChildScrollView(
@@ -451,17 +468,18 @@ class ContractActionSheet extends ConsumerWidget {
                 );
               },
             ),
-            ListTile(
-              leading: const Icon(Icons.picture_as_pdf_outlined, size: 20, color: Color(0xFF38BDF8)),
-              title: const Text('분양대금 납부확인서 발급', style: TextStyle(fontSize: 13.5)),
-              subtitle: const Text('기납부 및 약정 내역 PDF 출력·공유', style: TextStyle(fontSize: 11.5)),
-              onTap: () {
-                final rootCtx = Navigator.of(context, rootNavigator: true).context;
-                final repository = ref.read(contractRepositoryProvider);
-                Navigator.pop(context);
-                _downloadAndSharePaymentCertPdf(rootCtx, repository);
-              },
-            ),
+            if (canPaymentRead)
+              ListTile(
+                leading: const Icon(Icons.picture_as_pdf_outlined, size: 20, color: Color(0xFF38BDF8)),
+                title: const Text('분양대금 납부확인서 발급', style: TextStyle(fontSize: 13.5)),
+                subtitle: const Text('기납부 및 약정 내역 PDF 출력·공유', style: TextStyle(fontSize: 11.5)),
+                onTap: () {
+                  final rootCtx = Navigator.of(context, rootNavigator: true).context;
+                  final repository = ref.read(contractRepositoryProvider);
+                  Navigator.pop(context);
+                  _downloadAndSharePaymentCertPdf(rootCtx, repository);
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.edit_calendar_outlined, size: 20, color: Color(0xFFF59E0B)),
               title: const Text('민원 및 상담 이력 / 기록 등록', style: TextStyle(fontSize: 13.5)),

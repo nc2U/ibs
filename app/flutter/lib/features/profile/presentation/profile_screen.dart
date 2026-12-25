@@ -100,7 +100,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                   : '모바일 푸시 알림이 비활성화되었습니다.',
             ),
             behavior: SnackBarBehavior.floating,
-            backgroundColor: value ? const Color(0xFF10B981) : context.colors.textPrimary,
+            backgroundColor: value ? const Color(0xFF10B981) : null,
           ),
         );
       }
@@ -323,20 +323,32 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
                             right: 0,
                             child: InkWell(
                               onTap: () async {
-                                final picker = ImagePicker();
-                                final picked = await picker.pickImage(
-                                  source: ImageSource.gallery,
-                                  maxWidth: 512,
-                                  maxHeight: 512,
-                                  imageQuality: 85,
-                                );
-                                if (picked != null) {
-                                  final bytes = await picked.readAsBytes();
-                                  if (!modalCtx.mounted) return;
-                                  setModalState(() {
-                                    newAvatarBytes = bytes;
-                                    newAvatarFileName = picked.name;
-                                  });
+                                try {
+                                  final picker = ImagePicker();
+                                  final picked = await picker.pickImage(
+                                    source: ImageSource.gallery,
+                                    maxWidth: 512,
+                                    maxHeight: 512,
+                                    imageQuality: 85,
+                                  );
+                                  if (picked != null) {
+                                    final bytes = await picked.readAsBytes();
+                                    if (!modalCtx.mounted) return;
+                                    setModalState(() {
+                                      newAvatarBytes = bytes;
+                                      newAvatarFileName = picked.name;
+                                    });
+                                  }
+                                } catch (_) {
+                                  if (modalCtx.mounted) {
+                                    ScaffoldMessenger.of(modalCtx).showSnackBar(
+                                      SnackBar(
+                                        content: const Text('이미지를 불러오지 못했습니다.'),
+                                        behavior: SnackBarBehavior.floating,
+                                        backgroundColor: modalCtx.colors.error,
+                                      ),
+                                    );
+                                  }
                                 }
                               },
                               child: Container(

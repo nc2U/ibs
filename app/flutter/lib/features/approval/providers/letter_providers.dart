@@ -16,7 +16,10 @@ final letterSearchQueryProvider = StateProvider<String>((ref) {
 });
 
 /// 공문 페이지 번호 상태
-final officialLetterPageProvider = StateProvider.autoDispose<int>((ref) => 1);
+final officialLetterPageProvider = StateProvider.autoDispose<int>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return 1;
+});
 
 /// 공문 목록 프로바이더
 final officialLettersProvider = FutureProvider.autoDispose<OfficialLetterListResponseModel>((ref) async {

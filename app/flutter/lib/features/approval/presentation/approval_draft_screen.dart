@@ -302,13 +302,16 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
     if (c['appointment_type'] != null) _appointmentType = c['appointment_type'].toString();
     if (c['effective_date'] != null) _effectiveDate = DateTime.tryParse(c['effective_date'].toString());
     if (c['targets'] is List && (c['targets'] as List).isNotEmpty) {
-      final t = (c['targets'] as List).first as Map<String, dynamic>;
-      if (t['name'] != null) _targetNameController.text = t['name'].toString();
-      if (t['current_dept'] != null) _currentDeptController.text = t['current_dept'].toString();
-      if (t['current_position'] != null) _currentPositionController.text = t['current_position'].toString();
-      if (t['new_dept'] != null) _newDeptController.text = t['new_dept'].toString();
-      if (t['new_position'] != null) _newPositionController.text = t['new_position'].toString();
-      if (t['type_desc'] != null) _typeDescController.text = t['type_desc'].toString();
+      final firstTarget = (c['targets'] as List).first;
+      if (firstTarget is Map) {
+        final t = Map<String, dynamic>.from(firstTarget);
+        if (t['name'] != null) _targetNameController.text = t['name'].toString();
+        if (t['current_dept'] != null) _currentDeptController.text = t['current_dept'].toString();
+        if (t['current_position'] != null) _currentPositionController.text = t['current_position'].toString();
+        if (t['new_dept'] != null) _newDeptController.text = t['new_dept'].toString();
+        if (t['new_position'] != null) _newPositionController.text = t['new_position'].toString();
+        if (t['type_desc'] != null) _typeDescController.text = t['type_desc'].toString();
+      }
     }
 
     // 7. 인사 관련 신청
@@ -750,9 +753,47 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
     );
   }
 
+  Future<DateTime?> _pickSafeDate({
+    required BuildContext context,
+    required DateTime initialDate,
+    required DateTime firstDate,
+    required DateTime lastDate,
+  }) async {
+    var safeInitial = initialDate;
+    if (safeInitial.isBefore(firstDate)) safeInitial = firstDate;
+    if (safeInitial.isAfter(lastDate)) safeInitial = lastDate;
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: safeInitial,
+      firstDate: firstDate,
+      lastDate: lastDate,
+    );
+    if (!mounted) return null;
+    return picked;
+  }
+
+  List<Map<String, dynamic>> _mergeSingleRowList(
+    dynamic existing,
+    Map<String, dynamic> firstRow,
+  ) {
+    if (existing is List && existing.length > 1) {
+      final merged = existing
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      if (merged.isNotEmpty) {
+        merged[0] = {...merged[0], ...firstRow};
+        return merged;
+      }
+    }
+    return [firstRow];
+  }
+
   Map<String, dynamic> _buildContentMap() {
     final normKey = _selectedDocType?.formTemplateKey.toUpperCase();
-    final map = <String, dynamic>{};
+    final map = <String, dynamic>{
+      if (widget.editDoc != null) ...widget.editDoc!.content,
+    };
 
     if (normKey == 'LEAVE_APPLICATION' || normKey == 'LEAVE') {
       map['leave_type'] = _leaveType;
@@ -773,14 +814,15 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
       map['total_amount'] = amt;
       map['amount'] = amt;
       map['purpose'] = _purposeController.text.trim();
-      map['items'] = [
+      map['items'] = _mergeSingleRowList(
+        map['items'],
         {
           'date': DateTime.now().toIso8601String().split('T').first,
           'description': _purposeController.text.trim().isNotEmpty ? _purposeController.text.trim() : '지출 내역',
           'amount': amt,
           'note': _noteController.text.trim(),
-        }
-      ];
+        },
+      );
     } else if (normKey == 'PURCHASE_ORDER' || normKey == 'PURCHASE') {
       final amt = num.tryParse(_amountController.text.replaceAll(',', '').trim()) ?? 0;
       map['total_amount'] = amt;
@@ -789,15 +831,16 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
       map['purpose'] = _purposeController.text.trim();
       map['delivery_due_date'] = _deliveryDueDate?.toIso8601String().split('T').first;
       map['delivery_location'] = _deliveryLocationController.text.trim();
-      map['items'] = [
+      map['items'] = _mergeSingleRowList(
+        map['items'],
         {
           'name': _purposeController.text.trim().isNotEmpty ? _purposeController.text.trim() : '구매 품목',
           'quantity': 1,
           'unit_price': amt,
           'supply_price': amt,
           'vat': 0,
-        }
-      ];
+        },
+      );
     } else if (normKey == 'OFFICIAL_LETTER') {
       map['receiver'] = _receiverController.text.trim();
       map['refer_to'] = _referToController.text.trim();
@@ -880,7 +923,8 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
           ? _generalContentController.text.trim()
           : _leaveReasonController.text.trim();
       map['note'] = _noteController.text.trim();
-      map['targets'] = [
+      map['targets'] = _mergeSingleRowList(
+        map['targets'],
         {
           'name': _targetNameController.text.trim(),
           'current_dept': _currentDeptController.text.trim(),
@@ -889,8 +933,8 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
           'new_position': _newPositionController.text.trim(),
           'type_desc': _typeDescController.text.trim(),
           'note': _noteController.text.trim(),
-        }
-      ];
+        },
+      );
     } else if (normKey == 'HR_REQUEST' || normKey == 'CERT_REQUEST') {
       map['request_type'] = _hrRequestType;
       map['receive_method'] = _receiveMethod;
@@ -934,15 +978,16 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
           ? _purposeController.text.trim()
           : _generalContentController.text.trim();
       map['note'] = _noteController.text.trim();
-      map['items'] = [
+      map['items'] = _mergeSingleRowList(
+        map['items'],
         {
           'date': DateTime.now().toIso8601String().split('T').first,
           'merchant': _vendorController.text.trim().isNotEmpty ? _vendorController.text.trim() : '경비 사용처',
           'category': '복리후생비(식대/음료)',
           'amount': amt,
           'purpose': map['reason'],
-        }
-      ];
+        },
+      );
     } else if (normKey == 'ADVANCE' || normKey == 'ADVANCE_PAY' || normKey == 'ADVANCE_REQUEST') {
       final amt = num.tryParse(_amountController.text.replaceAll(',', '').trim()) ?? 0;
       map['advance_type'] = _advanceType;
@@ -1707,7 +1752,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _startDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -1744,7 +1789,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _endDate ?? (_startDate ?? DateTime.now()),
                     firstDate: DateTime(2020),
@@ -1835,7 +1880,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _paymentDueDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -1933,7 +1978,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _deliveryDueDate ?? DateTime.now().add(const Duration(days: 7)),
                     firstDate: DateTime(2020),
@@ -2051,7 +2096,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _sendDueDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -2144,7 +2189,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
                   var initialDate = _inboundReceivedDate ?? now;
                   if (initialDate.isBefore(firstDate)) initialDate = firstDate;
                   if (initialDate.isAfter(lastDate)) initialDate = lastDate;
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: initialDate,
                     firstDate: firstDate,
@@ -2177,7 +2222,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
                   var initialDate = _inboundReplyDueDate ?? now;
                   if (initialDate.isBefore(firstDate)) initialDate = firstDate;
                   if (initialDate.isAfter(lastDate)) initialDate = lastDate;
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: initialDate,
                     firstDate: firstDate,
@@ -2246,7 +2291,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
                   var initialDate = _inboundReplyPlannedDate ?? now;
                   if (initialDate.isBefore(firstDate)) initialDate = firstDate;
                   if (initialDate.isAfter(lastDate)) initialDate = lastDate;
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: initialDate,
                     firstDate: firstDate,
@@ -2311,7 +2356,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _startDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -2334,7 +2379,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _endDate ?? (_startDate ?? DateTime.now()),
                     firstDate: DateTime(2020),
@@ -2482,7 +2527,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _workDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -2606,7 +2651,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _effectiveDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -2818,7 +2863,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: () async {
-                    final d = await showDatePicker(
+                    final d = await _pickSafeDate(
                       context: context,
                       initialDate: _eventDate ?? DateTime.now(),
                       firstDate: DateTime(2020),
@@ -2871,7 +2916,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: () async {
-                    final d = await showDatePicker(
+                    final d = await _pickSafeDate(
                       context: context,
                       initialDate: _startDate ?? DateTime.now(),
                       firstDate: DateTime(2020),
@@ -2894,7 +2939,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: () async {
-                    final d = await showDatePicker(
+                    final d = await _pickSafeDate(
                       context: context,
                       initialDate: _endDate ?? (_startDate ?? DateTime.now()).add(const Duration(days: 30)),
                       firstDate: DateTime(2020),
@@ -2921,7 +2966,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             width: double.infinity,
             child: OutlinedButton(
               onPressed: () async {
-                final d = await showDatePicker(
+                final d = await _pickSafeDate(
                   context: context,
                   initialDate: _startDate ?? DateTime.now(),
                   firstDate: DateTime(2020),
@@ -3085,7 +3130,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _paymentDueDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -3123,7 +3168,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _settlementDueDate ?? DateTime.now().add(const Duration(days: 14)),
                     firstDate: DateTime(2020),
@@ -3334,7 +3379,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _startDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -3357,7 +3402,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _endDate ?? DateTime.now().add(const Duration(days: 365)),
                     firstDate: DateTime(2020),
@@ -3460,7 +3505,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _origEndDate ?? DateTime.now(),
                     firstDate: DateTime(2020),
@@ -3498,7 +3543,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: () async {
-                    final d = await showDatePicker(
+                    final d = await _pickSafeDate(
                       context: context,
                       initialDate: _endDate ?? DateTime.now().add(const Duration(days: 365)),
                       firstDate: DateTime(2020),
@@ -3531,7 +3576,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               Expanded(
                 child: OutlinedButton(
                   onPressed: () async {
-                    final d = await showDatePicker(
+                    final d = await _pickSafeDate(
                       context: context,
                       initialDate: _terminationDate ?? DateTime.now(),
                       firstDate: DateTime(2020),
@@ -3638,7 +3683,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               flex: 3,
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _reviewDueDate ?? DateTime.now().add(const Duration(days: 5)),
                     firstDate: DateTime(2020),
@@ -3829,7 +3874,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _startDate ?? DateTime.now().add(const Duration(days: 90)),
                     firstDate: DateTime(2020),
@@ -3852,7 +3897,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
             Expanded(
               child: OutlinedButton(
                 onPressed: () async {
-                  final d = await showDatePicker(
+                  final d = await _pickSafeDate(
                     context: context,
                     initialDate: _completionDate ?? DateTime.now().add(const Duration(days: 730)),
                     firstDate: DateTime(2020),
@@ -4095,7 +4140,7 @@ class _ApprovalDraftScreenState extends ConsumerState<ApprovalDraftScreen> {
               flex: 3,
               child: InkWell(
                 onTap: () async {
-                  final picked = await showDatePicker(
+                  final picked = await _pickSafeDate(
                     context: context,
                     initialDate: _decisionDueDate ?? DateTime.now().add(const Duration(days: 7)),
                     firstDate: DateTime(2020),

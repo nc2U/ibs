@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/models/common_models.dart';
 import '../../../core/providers/dio_provider.dart';
+import '../../../core/utils/temp_file_utils.dart';
 import 'models/meeting_model.dart';
 
 class MeetingRepository {
@@ -29,8 +30,8 @@ class MeetingRepository {
   Future<String> downloadMeetingPdf(int meetingId, String title) async {
     final bytes = await downloadMeetingPdfBytes(meetingId);
     final tempDir = await getTemporaryDirectory();
-    final sanitizedTitle = title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
-    final filePath = '${tempDir.path}/회의록_${sanitizedTitle}_#$meetingId.pdf';
+    final sanitizedTitle = sanitizeTempFilename(title, fallback: 'meeting');
+    final filePath = buildTempDocPath(tempDir, '회의록_${sanitizedTitle}_#$meetingId.pdf');
     final file = File(filePath);
     await file.writeAsBytes(bytes);
     return filePath;
@@ -130,7 +131,7 @@ class MeetingRepository {
   Future<List<SimpleUserModel>> fetchMembers({int? projectPk}) async {
     final response = await _dio.get(
       ApiEndpoints.users,
-      queryParameters: {'is_active': true},
+      queryParameters: {'is_active': true, 'limit': 500},
     );
     final data = response.data;
     final list = data is List

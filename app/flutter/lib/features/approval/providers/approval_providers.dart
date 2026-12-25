@@ -97,6 +97,7 @@ class AllApprovalsFilter {
 }
 
 final allApprovalsFilterProvider = StateProvider.autoDispose<AllApprovalsFilter>((ref) {
+  ref.watch(authSessionVersionProvider);
   return const AllApprovalsFilter();
 });
 
@@ -166,6 +167,7 @@ class ApprovalActionController extends StateNotifier<AsyncValue<void>> {
   ApprovalActionController(this._repo, this._ref) : super(const AsyncValue.data(null));
 
   void _invalidateAllLists(int docId) {
+    if (!mounted) return;
     _ref.invalidate(pendingApprovalsProvider);
     _ref.invalidate(draftedApprovalsProvider);
     _ref.invalidate(approvedApprovalsProvider);
@@ -221,8 +223,10 @@ class ApprovalActionController extends StateNotifier<AsyncValue<void>> {
     state = const AsyncValue.loading();
     try {
       final msg = await _repo.actDocument(docId, action: 'commented', comment: comment);
-      _ref.invalidate(approvalDetailProvider(docId));
-      if (mounted) state = const AsyncValue.data(null);
+      if (mounted) {
+        _ref.invalidate(approvalDetailProvider(docId));
+        state = const AsyncValue.data(null);
+      }
       return msg;
     } catch (e, st) {
       if (mounted) state = AsyncValue.error(e, st);

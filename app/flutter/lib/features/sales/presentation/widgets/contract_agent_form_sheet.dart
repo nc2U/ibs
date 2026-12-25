@@ -6,6 +6,9 @@ import '../../../../core/constants/app_text_styles.dart';
 import '../../../../core/theme/app_colors_extension.dart';
 import '../../data/models/sales_models.dart';
 import '../../data/sales_repository.dart';
+import '../../../../core/constants/permissions.dart';
+import '../../../../core/providers/permission_provider.dart';
+import '../../../../core/providers/project_provider.dart';
 import '../../providers/sales_provider.dart';
 
 /// 계약 영업 담당자 배정 / 수정 바텀시트 열기 함수
@@ -141,24 +144,31 @@ class _ContractAgentFormSheetState
       firstDate: firstDate,
       lastDate: lastDate,
       builder: (ctx, child) {
+        final isDark = Theme.of(ctx).brightness == Brightness.dark;
         return Theme(
           data: Theme.of(ctx).copyWith(
-            colorScheme: ColorScheme.light(
+            colorScheme: (isDark ? ColorScheme.dark : ColorScheme.light)(
               primary: const Color(0xFF8B5CF6),
               onPrimary: Colors.white,
-              onSurface: context.colors.textPrimary,
+              surface: ctx.colors.bgCard,
+              onSurface: ctx.colors.textPrimary,
             ),
           ),
           child: child!,
         );
       },
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() => _selectedContractDate = picked);
     }
   }
 
   Future<void> _handleSubmit() async {
+    final slug = ref.read(selectedRealEstateProjectProvider)?.slug;
+    if (!ref.canOnce(Perm.salesManage, projectSlug: slug)) {
+      _showToast('실적 매핑 수정 권한(sales.manage)이 없습니다.');
+      return;
+    }
     if (!_formKey.currentState!.validate()) return;
     if (_selectedContractId == null) {
       _showToast('분양 계약을 선택해 주세요.');

@@ -18,11 +18,14 @@ class NetworkMonitor extends AsyncNotifier<NetworkStatus> {
     });
 
     // 초기 조회 전 스트림을 먼저 구독하고 dispose 가능 상태를 유지해 레이스/초기화 예외 방지
-    _subscription = Connectivity().onConnectivityChanged.listen((results) {
-      final resolved = _resolve(results);
-      streamStatus = resolved;
-      state = AsyncData(resolved);
-    });
+    _subscription = Connectivity().onConnectivityChanged.listen(
+      (results) {
+        final resolved = _resolve(results);
+        streamStatus = resolved;
+        state = AsyncData(resolved);
+      },
+      onError: (_) {},
+    );
 
     // 현재 연결 상태 즉시 조회
     final initial = await Connectivity().checkConnectivity();

@@ -24,8 +24,11 @@ final forumListProvider = FutureProvider<List<ForumModel>>((ref) async {
   );
 });
 
-/// 선택된 게시판 ID (null 이면 전체글)
-final selectedForumIdProvider = StateProvider<int?>((ref) => null);
+/// 선택된 게시판 ID (null 이면 전체글, 세션 변경 시 초기화)
+final selectedForumIdProvider = StateProvider<int?>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return null;
+});
 
 /// 현재 선택된 게시판의 카테고리 목록 프로바이더
 final categoryListProvider = FutureProvider<List<PostCategoryModel>>((ref) async {
@@ -37,11 +40,17 @@ final categoryListProvider = FutureProvider<List<PostCategoryModel>>((ref) async
   return repo.fetchCategories(forumId);
 });
 
-/// 선택된 카테고리 ID (null 이면 전체)
-final selectedCategoryIdProvider = StateProvider<int?>((ref) => null);
+/// 선택된 카테고리 ID (null 이면 전체, 세션 변경 시 초기화)
+final selectedCategoryIdProvider = StateProvider<int?>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return null;
+});
 
-/// 게시글 검색어
-final postSearchProvider = StateProvider<String>((ref) => '');
+/// 게시글 검색어 (세션 변경 시 초기화)
+final postSearchProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return '';
+});
 
 /// 게시글 목록 Notifier (페이징 + 필터링 + 무한 스크롤)
 final postListProvider =
@@ -80,11 +89,57 @@ class PostListNotifier extends AsyncNotifier<PostListResponse> {
     );
   }
 
+  Future<PostListResponse> _fetchFirstPage({
+    required int? projectId,
+    required String? projectSlug,
+    required int? forumId,
+    required int? categoryId,
+    required String search,
+  }) {
+    return ref.read(forumRepositoryProvider).fetchPosts(
+      forumId: forumId,
+      categoryId: categoryId,
+      projectId: projectId,
+      projectSlug: projectSlug,
+      isFaq: false,
+      search: search,
+      page: 1,
+    );
+  }
+
   Future<void> refresh() async {
-    _generation++;
+    final gen = ++_generation;
+    _currentPage = 1;
     _isLoadingMore = false;
-    state = const AsyncValue.loading();
-    state = await AsyncValue.guard(() => build());
+    final sessionVer = ref.read(authSessionVersionProvider);
+    final selectedWorkspace = ref.read(selectedWorkspaceProvider);
+    final selectedForumId = ref.read(selectedForumIdProvider);
+    final selectedCategoryId = ref.read(selectedCategoryIdProvider);
+    final search = ref.read(postSearchProvider);
+    final prev = state.valueOrNull;
+    if (prev == null) {
+      state = const AsyncValue.loading();
+    }
+    try {
+      final updated = await _fetchFirstPage(
+        projectId: selectedWorkspace?.pk,
+        projectSlug: selectedWorkspace?.slug,
+        forumId: selectedForumId,
+        categoryId: selectedCategoryId,
+        search: search,
+      );
+      if (gen != _generation ||
+          ref.read(authSessionVersionProvider) != sessionVer) {
+        return;
+      }
+      state = AsyncValue.data(updated);
+    } catch (e, st) {
+      if (gen != _generation ||
+          ref.read(authSessionVersionProvider) != sessionVer) {
+        return;
+      }
+      state = prev != null ? AsyncValue.data(prev) : AsyncValue.error(e, st);
+    }
   }
 
   Future<void> loadMore() async {

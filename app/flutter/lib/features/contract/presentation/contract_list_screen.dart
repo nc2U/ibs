@@ -8,6 +8,7 @@ import '../../../core/providers/project_provider.dart';
 import '../../../core/theme/app_colors_extension.dart';
 import '../../../core/widgets/error_view.dart';
 import '../../../core/providers/permission_provider.dart';
+import '../data/models/contract_models.dart';
 import '../providers/contract_provider.dart';
 import 'widgets/contract_action_sheet.dart';
 import 'widgets/contract_card.dart';
@@ -43,11 +44,7 @@ class _ContractListScreenState extends ConsumerState<ContractListScreen> {
     _scrollController.addListener(_onScroll);
 
     // ── 화면 진입 시 현재 선택된 프로젝트 기준으로 최신 데이터 동기화 ──
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        _refreshAllData();
-      }
-    });
+    // (Notifiers auto-fetch on first watch inside build when canRead is true)
   }
 
   @override
@@ -128,7 +125,16 @@ class _ContractListScreenState extends ConsumerState<ContractListScreen> {
 
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
     final canRead = ref.can(Perm.contractRead, projectSlug: selectedProject?.slug);
-    final aggregateAsync = ref.watch(contractAggregateProvider);
+    final aggregateAsync = canRead
+        ? ref.watch(contractAggregateProvider)
+        : AsyncValue<ContractAggregateModel>.data(
+            ContractAggregateModel(
+              totalUnits: 0,
+              subsNum: 0,
+              contsNum: 0,
+              nonContsNum: 0,
+            ),
+          );
     final currentTab = ref.watch(contractCurrentSubTabProvider);
 
     return Scaffold(
@@ -429,13 +435,17 @@ class _ContractListScreenState extends ConsumerState<ContractListScreen> {
                                     size: 18,
                                     color: context.colors.textMuted,
                                   ),
-                                  suffixIcon: _searchController.text.isNotEmpty
-                                      ? IconButton(
-                                          icon: const Icon(Icons.clear_rounded, size: 16),
-                                          color: context.colors.textMuted,
-                                          onPressed: _onClearSearch,
-                                        )
-                                      : null,
+                                  suffixIcon: ValueListenableBuilder<TextEditingValue>(
+                                    valueListenable: _searchController,
+                                    builder: (_, value, __) {
+                                      if (value.text.isEmpty) return const SizedBox.shrink();
+                                      return IconButton(
+                                        icon: const Icon(Icons.clear_rounded, size: 16),
+                                        color: context.colors.textMuted,
+                                        onPressed: _onClearSearch,
+                                      );
+                                    },
+                                  ),
                                   border: InputBorder.none,
                                   contentPadding: const EdgeInsets.symmetric(vertical: 9),
                                 ),

@@ -4,8 +4,11 @@ import '../../../core/providers/project_provider.dart';
 import '../data/models/notice_model.dart';
 import '../data/notice_repository.dart';
 
-/// 공지 검색어 StateProvider
-final noticeSearchProvider = StateProvider<String>((ref) => '');
+/// 공지 검색어 StateProvider (세션 변경 시 초기화)
+final noticeSearchProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return '';
+});
 
 /// 공지사항 목록 Notifier
 final noticeListProvider =
@@ -39,10 +42,34 @@ class NoticeListNotifier extends AsyncNotifier<NoticeListResponse> {
   }
 
   Future<void> refresh() async {
-    _generation++;
+    final gen = ++_generation;
+    _currentPage = 1;
     _isLoadingMore = false;
-    state = const AsyncValue.loading();
-    state = await AsyncValue.guard(() => build());
+    final sessionVer = ref.read(authSessionVersionProvider);
+    final selectedWorkspace = ref.read(selectedWorkspaceProvider);
+    final search = ref.read(noticeSearchProvider);
+    final prev = state.valueOrNull;
+    if (prev == null) {
+      state = const AsyncValue.loading();
+    }
+    try {
+      final updated = await ref.read(noticeRepositoryProvider).fetchNotices(
+        project: selectedWorkspace?.pk,
+        search: search,
+        page: 1,
+      );
+      if (gen != _generation ||
+          ref.read(authSessionVersionProvider) != sessionVer) {
+        return;
+      }
+      state = AsyncValue.data(updated);
+    } catch (e, st) {
+      if (gen != _generation ||
+          ref.read(authSessionVersionProvider) != sessionVer) {
+        return;
+      }
+      state = prev != null ? AsyncValue.data(prev) : AsyncValue.error(e, st);
+    }
   }
 
   Future<void> loadMore() async {

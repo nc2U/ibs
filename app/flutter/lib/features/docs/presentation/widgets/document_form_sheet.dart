@@ -11,6 +11,7 @@ import '../../../../core/providers/project_provider.dart';
 import '../../../../core/theme/app_colors_extension.dart';
 import '../../../project/providers/project_provider.dart';
 
+import '../../../../core/utils/url_utils.dart';
 import '../../data/docs_repository.dart';
 import '../../data/models/docs_model.dart';
 import '../../providers/docs_provider.dart';
@@ -70,7 +71,8 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
     _selectedCategory = widget.doc?.category;
     _selectedLawsuit = widget.doc?.lawsuit;
     _selectedDocType = widget.doc?.docType ?? ref.read(docTypeFilterProvider) ?? '1';
-    _securityLevel = widget.doc?.securityLevel ?? '3';
+    final rawSec = widget.doc?.securityLevel ?? '3';
+    _securityLevel = const {'1', '2', '3', '4'}.contains(rawSec) ? rawSec : '3';
 
     if (widget.initialFiles != null) {
       _newFiles.addAll(widget.initialFiles!);
@@ -233,6 +235,7 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
                       onPressed: () async {
                         final data =
                             await Clipboard.getData(Clipboard.kTextPlain);
+                        if (!ctx.mounted) return;
                         if (data?.text != null &&
                             data!.text!.trim().isNotEmpty) {
                           _linkInputController.text = data.text!.trim();
@@ -310,6 +313,14 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
                                       !text.startsWith('https://')) {
                                     text = 'https://$text';
                                   }
+                                  if (!isAllowedExternalUri(Uri.tryParse(text))) {
+                                    ScaffoldMessenger.maybeOf(ctx)?.showSnackBar(
+                                      const SnackBar(
+                                        content: Text('올바른 http/https 링크를 입력해 주세요.'),
+                                      ),
+                                    );
+                                    return;
+                                  }
                                   setState(() {
                                     _newLinks.add(text);
                                   });
@@ -383,9 +394,13 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
     final currentUserId = ref.read(currentUserIdProvider);
     final isOwner = currentUserId != null && currentUserId == widget.doc?.creator?.pk;
     final canPerform = isEdit
-        ? (ref.canOnce(Perm.docsUpdate, projectSlug: targetSlug) ||
-            (isOwner && ref.canOnce(Perm.docsOwnUpdate, projectSlug: targetSlug)))
-        : ref.canOnce(Perm.docsCreate, projectSlug: targetSlug);
+        ? (ref.canOnce(Perm.docsUpdate,
+                projectSlug: targetSlug, global: targetSlug == null) ||
+            (isOwner &&
+                ref.canOnce(Perm.docsOwnUpdate,
+                    projectSlug: targetSlug, global: targetSlug == null)))
+        : ref.canOnce(Perm.docsCreate,
+            projectSlug: targetSlug, global: targetSlug == null);
     if (!canPerform) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -444,8 +459,9 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
         ref.read(docsListProvider.notifier).refresh();
       }
       if (mounted) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
         Navigator.pop(context);
-        ScaffoldMessenger.of(context).showSnackBar(
+        messenger?.showSnackBar(
           SnackBar(
             content: Text(
                 widget.doc == null ? '문서가 등록되었습니다.' : '문서가 수정되었습니다.'),
@@ -760,6 +776,7 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
                         }
 
                         return DropdownButtonFormField<int>(
+                          key: ValueKey('proj_${validPk ?? "none"}'),
                           initialValue: validPk,
                           isExpanded: true,
                           style: AppTextStyles.bodyMd.copyWith(color: context.colors.textPrimary),
@@ -1411,7 +1428,9 @@ class _DocumentFormSheetState extends ConsumerState<DocumentFormSheet> {
                       ),
                     ),
                     DropdownButton<String>(
-                      value: _securityLevel,
+                      value: const {'1', '2', '3', '4'}.contains(_securityLevel)
+                          ? _securityLevel
+                          : '3',
                       underline: const SizedBox(),
                       dropdownColor: context.colors.bgSurface,
                       items: const [

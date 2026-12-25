@@ -122,6 +122,7 @@ class RetryInterceptor extends Interceptor {
     final isIdempotent = _retryableMethods.contains(options.method.toUpperCase());
     final shouldRetry = isIdempotent &&
         options.data is! FormData &&
+        options.responseType != ResponseType.stream &&
         _retryableTypes.contains(err.type) &&
         retryCount < maxRetries &&
         // S3 Presigned URL 등 외부 URL은 재시도하지 않음
@@ -131,21 +132,38 @@ class RetryInterceptor extends Interceptor {
       return handler.next(err);
     }
 
-    final delay = initialDelay * (1 << retryCount); // 1s, 2s
-    await Future<void>.delayed(delay);
+    // 인터셉터 없는 별도 Dio로 반복 재시도하여 AuthInterceptor.onError 중복 호출 방지
+    final retryDio = Dio(
+      BaseOptions(
+        baseUrl: dio.options.baseUrl,
+        connectTimeout: dio.options.connectTimeout,
+        receiveTimeout: dio.options.receiveTimeout,
+        sendTimeout: dio.options.sendTimeout,
+      ),
+    );
+    retryDio.httpClientAdapter = dio.httpClientAdapter;
 
-    options.extra['_retryCount'] = retryCount + 1;
+    DioException lastErr = err;
+    for (var attempt = retryCount; attempt < maxRetries; attempt++) {
+      final delay = initialDelay * (1 << attempt); // 1s, 2s
+      await Future<void>.delayed(delay);
 
-    try {
-      final response = await dio.fetch<dynamic>(options);
-      return handler.resolve(response);
-    } on DioException catch (retryErr) {
-      return handler.next(retryErr);
+      options.extra['_retryCount'] = attempt + 1;
+      try {
+        final response = await retryDio.fetch<dynamic>(options);
+        return handler.resolve(response);
+      } on DioException catch (retryErr) {
+        lastErr = retryErr;
+        if (!_retryableTypes.contains(retryErr.type)) {
+          return handler.next(retryErr);
+        }
+      }
     }
+    return handler.next(lastErr);
   }
 }
 
-enum _RefreshResult { refreshed, authExpired, transientError }
+enum RefreshSessionOutcome { refreshed, authExpired, transientError }
 
 /// JWT 토큰 자동 갱신 인터셉터
 /// - 모든 요청에 Authorization 헤더 자동 삽입
@@ -158,8 +176,9 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
   final void Function()? onSessionExpired;
 
   // 동시 401 발생 시 중복 리프레시 요청 방지 (Lock)
-  Completer<_RefreshResult>? _refreshCompleter;
+  Completer<RefreshSessionOutcome>? _refreshCompleter;
   bool _isNotifyingSessionExpired = false;
+  int _sessionGeneration = 0;
 
   // QueuedInterceptorsWrapper 내부 데드락 방지를 위한 인터셉터 없는 독립 retry 전용 Dio
   late final Dio _retryDio;
@@ -182,6 +201,11 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
   /// 재로그인 시 세션 만료 알림 1회 가드 초기화
   void resetSessionExpiredFlag() {
     _isNotifyingSessionExpired = false;
+  }
+
+  /// 로그아웃/계정 전환 시 진행 중인 토큰 갱신 응답의 저장을 차단
+  void invalidateSession() {
+    _sessionGeneration++;
   }
 
   @override
@@ -261,7 +285,7 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
         return handler.next(err);
       }
 
-      late final _RefreshResult refreshResult;
+      late final RefreshSessionOutcome refreshResult;
       // 다른 동시 요청이나 로그인으로 인해 이미 최신 토큰으로 갱신된 상태 확인
       if (currentToken != null &&
           currentToken.isNotEmpty &&
@@ -274,13 +298,13 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
             sentUserId != currentUserId) {
           return handler.next(err);
         }
-        refreshResult = _RefreshResult.refreshed;
+        refreshResult = RefreshSessionOutcome.refreshed;
       } else {
         // 현재 유효했던 토큰이 만료된 것이므로 1회만 안전하게 토큰 갱신
         refreshResult = await _synchronizedRefresh();
       }
 
-      if (refreshResult == _RefreshResult.refreshed) {
+      if (refreshResult == RefreshSessionOutcome.refreshed) {
         // 새 access_token으로 원 요청 재시도
         final newToken = await tokenStorage.getAccessToken();
         if (newToken != null && newToken.isNotEmpty) {
@@ -298,7 +322,8 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
             // 재시도한 요청마저 인증 실패인 경우에만 최종 세션 만료로 처리
             final retryCode = retryErr.response?.statusCode;
             if (retryCode == 401 || (isSseAuthFailure && retryCode == 403)) {
-              await tokenStorage.clearTokens();
+              invalidateSession();
+              await tokenStorage.clearTokens(clearBiometric: true);
               _notifySessionExpired();
             }
             return handler.reject(retryErr);
@@ -315,8 +340,9 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
 
       // 리프레시 토큰 자체가 만료/폐기(401/403 등)된 경우에만 토큰 삭제 및 세션 만료 처리
       // 일시적 네트워크 오류/5xx에서는 유효한 refresh 토큰을 보존한다.
-      if (refreshResult == _RefreshResult.authExpired) {
-        await tokenStorage.clearTokens();
+      if (refreshResult == RefreshSessionOutcome.authExpired) {
+        invalidateSession();
+        await tokenStorage.clearTokens(clearBiometric: true);
         _notifySessionExpired();
       }
       return handler.next(err);
@@ -325,32 +351,36 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
     handler.next(err);
   }
 
-  Future<bool> refreshSessionToken() async =>
-      await _synchronizedRefresh() == _RefreshResult.refreshed;
+  Future<RefreshSessionOutcome> refreshSessionTokenOutcome() =>
+      _synchronizedRefresh();
 
-  Future<_RefreshResult> _synchronizedRefresh() async {
+  Future<bool> refreshSessionToken() async =>
+      await _synchronizedRefresh() == RefreshSessionOutcome.refreshed;
+
+  Future<RefreshSessionOutcome> _synchronizedRefresh() async {
     if (_refreshCompleter != null) {
       return _refreshCompleter!.future;
     }
 
-    final completer = Completer<_RefreshResult>();
+    final completer = Completer<RefreshSessionOutcome>();
     _refreshCompleter = completer;
     try {
       final result = await _tryRefresh();
       completer.complete(result);
       return result;
     } catch (_) {
-      completer.complete(_RefreshResult.transientError);
-      return _RefreshResult.transientError;
+      completer.complete(RefreshSessionOutcome.transientError);
+      return RefreshSessionOutcome.transientError;
     } finally {
       _refreshCompleter = null;
     }
   }
 
-  Future<_RefreshResult> _tryRefresh() async {
+  Future<RefreshSessionOutcome> _tryRefresh() async {
+    final gen = _sessionGeneration;
     final refreshToken = await tokenStorage.getRefreshToken();
     if (refreshToken == null || refreshToken.isEmpty) {
-      return _RefreshResult.authExpired;
+      return RefreshSessionOutcome.authExpired;
     }
 
     try {
@@ -372,6 +402,11 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
       final data = response.data;
       final newAccess = data is Map ? data['access'] as String? : null;
       if (newAccess != null && newAccess.isNotEmpty) {
+        // 대기 중 로그아웃 또는 타 계정 로그인이 발생했으면 이전 세션 토큰 재저장(부활/덮어쓰기) 차단
+        final currentRefresh = await tokenStorage.getRefreshToken();
+        if (gen != _sessionGeneration || currentRefresh != refreshToken) {
+          return RefreshSessionOutcome.authExpired;
+        }
         _isNotifyingSessionExpired = false;
         await tokenStorage.saveAccessToken(newAccess);
 
@@ -385,17 +420,17 @@ class AuthInterceptor extends QueuedInterceptorsWrapper {
             }
           } catch (_) {}
         }
-        return _RefreshResult.refreshed;
+        return RefreshSessionOutcome.refreshed;
       }
-      return _RefreshResult.authExpired;
+      return RefreshSessionOutcome.authExpired;
     } on DioException catch (e) {
       final code = e.response?.statusCode;
       if (code == 401 || code == 403) {
-        return _RefreshResult.authExpired;
+        return RefreshSessionOutcome.authExpired;
       }
-      return _RefreshResult.transientError;
+      return RefreshSessionOutcome.transientError;
     } catch (_) {
-      return _RefreshResult.transientError;
+      return RefreshSessionOutcome.transientError;
     }
   }
 }
@@ -431,6 +466,10 @@ String getDioErrorMessage(Object error) {
       } else if (data is List && data.isNotEmpty) {
         return data.first.toString();
       } else if (data is String && data.isNotEmpty) {
+        final lower = data.toLowerCase();
+        if (lower.contains('<html') || lower.contains('<!doctype')) {
+          return '서버와 통신 중 오류가 발생했습니다.';
+        }
         return data;
       }
     }

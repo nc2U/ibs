@@ -7,6 +7,8 @@ import '../../../../core/providers/project_provider.dart';
 import '../../../../core/theme/app_colors_extension.dart';
 import '../../data/models/payment_models.dart';
 import '../../data/payment_repository.dart';
+import '../../../../core/constants/permissions.dart';
+import '../../../../core/providers/permission_provider.dart';
 import '../../providers/payment_provider.dart';
 
 /// 🔗 계약 & 회차 실시간 검색 및 매칭 바텀시트
@@ -103,6 +105,16 @@ class _ContractMatchBottomSheetState
   }
 
   Future<void> _submitMatch() async {
+    final selectedProject = ref.read(selectedRealEstateProjectProvider);
+    if (!ref.canOnce(Perm.paymentUpdate, projectSlug: selectedProject?.slug)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('수납 매칭 수정 권한(payment.update)이 없습니다.'),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
     if (_selectedContract == null && widget.paymentItem.contractId == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(

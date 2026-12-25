@@ -15,6 +15,7 @@ import '../../../../core/widgets/error_view.dart';
 import '../../../../core/widgets/loading_shimmer.dart';
 import '../data/inbound_letter_repository.dart';
 import '../data/models/inbound_letter_model.dart';
+import '../providers/approval_providers.dart';
 import '../providers/inbound_letter_providers.dart';
 import 'widgets/inbound_report_submit_sheet.dart';
 import '../../../core/utils/url_utils.dart';
@@ -117,7 +118,7 @@ class _InboundLetterDetailScreenState
       builder: (ctx) => InboundReportSubmitBottomSheet(letter: letter),
     );
 
-    if (result == null) return;
+    if (result == null || !mounted) return;
 
     setState(() => _isSubmittingApproval = true);
     try {
@@ -126,6 +127,9 @@ class _InboundLetterDetailScreenState
       if (mounted) {
         ref.invalidate(inboundLetterDetailProvider(widget.letterId));
         ref.invalidate(inboundLettersProvider);
+        ref.invalidate(draftedApprovalsProvider);
+        ref.invalidate(pendingApprovalsProvider);
+        ref.invalidate(allApprovalsProvider);
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('전자결재 품의가 성공적으로 상신되었습니다.')),
         );

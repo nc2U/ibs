@@ -76,14 +76,18 @@ class MeetingListNotifier extends AsyncNotifier<MeetingListState> {
     state = AsyncData(current.copyWith(isLoadingMore: true));
 
     final filter = ref.read(meetingFilterProvider);
+    final session = ref.read(authSessionVersionProvider);
     try {
       final nextPage = current.currentPage + 1;
       final resp = await ref
           .read(meetingRepositoryProvider)
           .fetchMeetings(filter.copyWith(page: nextPage));
 
-      // 응답 대기 중 필터가 바뀌어 목록이 재구성되었다면 오래된 응답은 폐기
-      if (ref.read(meetingFilterProvider) != filter) return;
+      // 응답 대기 중 필터가 바뀌거나 세션이 변경되었다면 오래된 응답은 폐기
+      if (ref.read(authSessionVersionProvider) != session ||
+          ref.read(meetingFilterProvider) != filter) {
+        return;
+      }
 
       final latest = state.valueOrNull ?? current;
       state = AsyncData(latest.copyWith(
@@ -93,7 +97,10 @@ class MeetingListNotifier extends AsyncNotifier<MeetingListState> {
         isLoadingMore: false,
       ));
     } catch (_) {
-      if (ref.read(meetingFilterProvider) != filter) return;
+      if (ref.read(authSessionVersionProvider) != session ||
+          ref.read(meetingFilterProvider) != filter) {
+        return;
+      }
       final latest = state.valueOrNull ?? current;
       // 스크롤 리스너에서 await 없이 호출되므로 예외를 전파하지 않고 로딩 상태만 해제
       state = AsyncData(latest.copyWith(isLoadingMore: false));
@@ -103,6 +110,7 @@ class MeetingListNotifier extends AsyncNotifier<MeetingListState> {
   /// 기존 목록을 유지한 채 새로 조회 (RefreshIndicator/shimmer 깜빡임 방지)
   Future<void> refresh() async {
     final filter = ref.read(meetingFilterProvider);
+    final session = ref.read(authSessionVersionProvider);
     final result = await AsyncValue.guard(() async {
       final resp = await ref
           .read(meetingRepositoryProvider)
@@ -114,7 +122,10 @@ class MeetingListNotifier extends AsyncNotifier<MeetingListState> {
         hasMore: resp.next != null,
       );
     });
-    if (ref.read(meetingFilterProvider) != filter) return;
+    if (ref.read(authSessionVersionProvider) != session ||
+        ref.read(meetingFilterProvider) != filter) {
+      return;
+    }
     // 갱신 실패 시 기존 데이터를 유지
     if (result.hasError && state.hasValue) return;
     state = result;
@@ -132,6 +143,10 @@ class MeetingDetailNotifier
     extends AutoDisposeFamilyAsyncNotifier<MeetingModel, int> {
   @override
   Future<MeetingModel> build(int id) async {
+    ref.watch(authSessionVersionProvider);
+    if (!ref.watch(isAuthenticatedProvider)) {
+      throw StateError('인증이 필요합니다.');
+    }
     return ref.read(meetingRepositoryProvider).fetchMeetingDetail(id);
   }
 

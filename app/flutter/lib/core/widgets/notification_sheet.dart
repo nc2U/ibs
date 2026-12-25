@@ -68,10 +68,20 @@ class _NotificationSheetState extends ConsumerState<NotificationSheet> {
         } else {
           router.go('/chat');
         }
-      } else if (n.targetType == 'issue' && n.targetId.isNotEmpty) {
-        router.push('/work/issues/${n.targetId}');
-      } else if (n.targetType == 'meeting' && n.targetId.isNotEmpty) {
-        router.push('/work/meetings/${n.targetId}');
+      } else if (n.targetType == 'issue') {
+        final issueId = int.tryParse(n.targetId);
+        if (issueId != null && issueId > 0) {
+          router.push('/work/issues/$issueId');
+        } else {
+          router.go('/work/issues');
+        }
+      } else if (n.targetType == 'meeting') {
+        final meetingId = int.tryParse(n.targetId);
+        if (meetingId != null && meetingId > 0) {
+          router.push('/work/meetings/$meetingId');
+        } else {
+          router.go('/work/meetings');
+        }
       } else if (n.category == 'notice' || n.targetType == 'news') {
         router.go('/channel?section=0&tab=0');
       } else if (n.category == 'docs' || n.targetType == 'doc') {
@@ -228,8 +238,9 @@ class _NotificationSheetState extends ConsumerState<NotificationSheet> {
               ),
               child: InkWell(
                 onTap: () {
+                  final router = GoRouter.of(context);
                   Navigator.of(context).pop();
-                  context.go('/approval');
+                  router.go('/approval');
                 },
                 child: Row(
                   children: [
@@ -286,9 +297,22 @@ class _NotificationSheetState extends ConsumerState<NotificationSheet> {
                 child: CircularProgressIndicator(strokeWidth: 2),
               ),
               error: (err, _) => Center(
-                child: Text(
-                  '알림을 불러오지 못했습니다.',
-                  style: TextStyle(color: context.colors.textMuted),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '알림을 불러오지 못했습니다.',
+                      style: TextStyle(color: context.colors.textMuted),
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton.icon(
+                      onPressed: () => ref
+                          .read(notificationListProvider.notifier)
+                          .fetchNotifications(),
+                      icon: const Icon(Icons.refresh_rounded, size: 16),
+                      label: const Text('다시 시도'),
+                    ),
+                  ],
                 ),
               ),
               data: (list) {

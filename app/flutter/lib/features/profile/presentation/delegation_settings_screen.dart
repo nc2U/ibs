@@ -728,7 +728,10 @@ class _DelegationSettingsScreenState extends ConsumerState<DelegationSettingsScr
                 );
               },
               loading: () => const LoadingShimmer(itemCount: 3, itemHeight: 80),
-              error: (e, _) => ErrorView(message: '위임 목록을 불러올 수 없습니다: $e'),
+              error: (e, _) => ErrorView(
+                message: '위임 목록을 불러올 수 없습니다: $e',
+                onRetry: () => ref.invalidate(delegationsProvider),
+              ),
             ),
           ],
         ),

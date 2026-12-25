@@ -26,16 +26,12 @@ dependencies:
   flutter:
     sdk: flutter
 
-  # Icons
-  cupertino_icons: ^1.0.8
-
   # Networking
   dio: ^5.11.0
   web_socket_channel: ^3.0.1
 
   # State management
   flutter_riverpod: ^2.6.1
-  riverpod_annotation: ^2.6.1
 
   # Routing
   go_router: ^14.8.1
@@ -68,9 +64,6 @@ dependencies:
   firebase_messaging: ^15.2.0
   flutter_local_notifications: ^18.0.1
 
-  # Local cache
-  hive_flutter: ^1.1.0
-
   # Code generation (freezed)
   freezed_annotation: ^2.4.4
   json_annotation: ^4.9.0
@@ -90,14 +83,12 @@ dev_dependencies:
 
   flutter_lints: ^4.0.0
   build_runner: ^2.4.13
-  riverpod_generator: ^2.6.4
   freezed: ^2.5.7
   json_serializable: ^6.9.0
   flutter_launcher_icons: ^0.14.3
   flutter_native_splash: ^2.4.8
 
 dependency_overrides:
-  receive_sharing_intent: 1.8.1
   sqflite_android: 2.4.0
   video_player_android: 2.12.0
   video_player_avfoundation: 2.12.0

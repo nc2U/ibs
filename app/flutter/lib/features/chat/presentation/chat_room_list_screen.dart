@@ -30,6 +30,7 @@ class _ChatRoomListScreenState extends ConsumerState<ChatRoomListScreen>
   final _searchController = TextEditingController();
   List<ChatMessageModel> _searchMessageResults = [];
   bool _isSearchingMessages = false;
+  bool _searchError = false;
   Timer? _searchDebounce;
   int _searchSeq = 0;
 
@@ -55,11 +56,15 @@ class _ChatRoomListScreenState extends ConsumerState<ChatRoomListScreen>
       setState(() {
         _searchMessageResults = [];
         _isSearchingMessages = false;
+        _searchError = false;
       });
       return;
     }
     // 입력 즉시 로딩 상태 표시 (결과 영역/지우기 버튼 갱신 포함)
-    setState(() => _isSearchingMessages = true);
+    setState(() {
+      _isSearchingMessages = true;
+      _searchError = false;
+    });
 
     _searchDebounce = Timer(const Duration(milliseconds: 350), () async {
       try {
@@ -70,12 +75,14 @@ class _ChatRoomListScreenState extends ConsumerState<ChatRoomListScreen>
         setState(() {
           _searchMessageResults = res['results'] as List<ChatMessageModel>;
           _isSearchingMessages = false;
+          _searchError = false;
         });
       } catch (_) {
         if (!mounted || seq != _searchSeq) return;
         setState(() {
           _searchMessageResults = [];
           _isSearchingMessages = false;
+          _searchError = true;
         });
       }
     });
@@ -96,11 +103,14 @@ class _ChatRoomListScreenState extends ConsumerState<ChatRoomListScreen>
               leading: IconButton(
                 icon: Icon(Icons.arrow_back_rounded, color: context.colors.textPrimary),
                 onPressed: () {
+                  _searchDebounce?.cancel();
+                  _searchSeq++;
                   setState(() {
                     _isSearching = false;
                     _searchController.clear();
                     _searchMessageResults = [];
                     _isSearchingMessages = false;
+                    _searchError = false;
                   });
                 },
               ),
@@ -246,7 +256,11 @@ class _ChatRoomListScreenState extends ConsumerState<ChatRoomListScreen>
       body: _isSearching
           ? _buildGlobalSearchResults(context, chatRoomsAsync.valueOrNull ?? [], currentUserId)
           : RefreshIndicator(
-              onRefresh: () async => ref.invalidate(chatRoomsProvider),
+              onRefresh: () async {
+                try {
+                  final _ = await ref.refresh(chatRoomsProvider.future);
+                } catch (_) {}
+              },
               child: chatRoomsAsync.when(
                 loading: () => const Padding(
                   padding: EdgeInsets.all(16),
@@ -889,7 +903,25 @@ class _ChatRoomListScreenState extends ConsumerState<ChatRoomListScreen>
           ),
         ),
 
-        if (!_isSearchingMessages && _searchMessageResults.isEmpty)
+        if (!_isSearchingMessages && _searchError)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '메시지 검색 중 오류가 발생했습니다.',
+                    style: AppTextStyles.bodySm.copyWith(color: context.colors.error),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => _onSearchQueryChanged(_searchController.text),
+                  child: const Text('재시도'),
+                ),
+              ],
+            ),
+          )
+        else if (!_isSearchingMessages && _searchMessageResults.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             child: Text(

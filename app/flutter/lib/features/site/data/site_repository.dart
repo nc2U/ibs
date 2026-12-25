@@ -420,22 +420,25 @@ class SiteRepository {
         return _isValidBinaryResponse(response) ? response.data : null;
       }
 
-      // S3 Presigned URL 또는 절대 경로 URL (이미 백엔드에서 서명 및 인코딩된 URL이므로 이중 인코딩 방지)
+      // S3 Presigned URL 또는 절대 경로 URL (Authorization 헤더 노출 및 이중 인코딩 방지)
       final downloadDio = Dio(
         BaseOptions(
           connectTimeout: const Duration(seconds: 15),
           receiveTimeout: const Duration(seconds: 30),
         ),
       );
-
-      final response = await downloadDio.get<List<int>>(
-        targetUrl,
-        options: Options(
-          responseType: ResponseType.bytes,
-          followRedirects: true,
-        ),
-      );
-      return _isValidBinaryResponse(response) ? response.data : null;
+      try {
+        final response = await downloadDio.get<List<int>>(
+          targetUrl,
+          options: Options(
+            responseType: ResponseType.bytes,
+            followRedirects: true,
+          ),
+        );
+        return _isValidBinaryResponse(response) ? response.data : null;
+      } finally {
+        downloadDio.close();
+      }
     } catch (e) {
       return null;
     }

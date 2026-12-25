@@ -46,6 +46,12 @@ class _SalesPolicyTabViewState extends ConsumerState<SalesPolicyTabView> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(selectedRealEstateProjectProvider, (previous, next) {
+      if (previous?.realProjectId != next?.realProjectId) {
+        _policyDebounceTimer?.cancel();
+        _policySearchController.clear();
+      }
+    });
     final summary = ref.watch(salesPolicySummaryProvider);
     final policiesAsync = ref.watch(salesPoliciesProvider);
     final filteredPolicies = ref.watch(filteredSalesPoliciesProvider);

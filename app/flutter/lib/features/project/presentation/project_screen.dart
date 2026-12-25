@@ -42,6 +42,17 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
   void _openSubModule(ProjectActiveModule module, [SelectedProject? project]) {
     final currentProj = project ?? ref.read(selectedRealEstateProjectProvider);
     if (module == ProjectActiveModule.docs && currentProj != null) {
+      if (!ref.canOnce(Perm.docsRead, projectSlug: currentProj.slug)) {
+        ScaffoldMessenger.of(context).hideCurrentSnackBar();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('문서함 열람 권한(docs.read)이 없습니다.'),
+            duration: Duration(seconds: 2),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
       ref.read(docsContextProvider.notifier).state = DocsContext.project(
         SimpleProjectModel(
           pk: currentProj.pk,
@@ -49,6 +60,54 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
           slug: currentProj.slug,
         ),
       );
+    }
+    if (module == ProjectActiveModule.contract &&
+        !ref.canOnce(Perm.contractRead, projectSlug: currentProj?.slug)) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('계약 정보 조회 권한(contract.read)이 없습니다.'),
+          duration: Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+    if (module == ProjectActiveModule.payment &&
+        !ref.canOnce(Perm.paymentRead, projectSlug: currentProj?.slug)) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('대금 수납 조회 권한(payment.read)이 없습니다.'),
+          duration: Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+    if (module == ProjectActiveModule.site &&
+        !ref.canOnce(Perm.siteRead, projectSlug: currentProj?.slug)) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('부지 정보 조회 권한(site.read)이 없습니다.'),
+          duration: Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
+    }
+    if (module == ProjectActiveModule.settings &&
+        !ref.canOnce(Perm.projectUpdate, projectSlug: currentProj?.slug)) {
+      ScaffoldMessenger.of(context).hideCurrentSnackBar();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('프로젝트 설정 권한(project.update)이 없습니다.'),
+          duration: Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+      return;
     }
     if (module == ProjectActiveModule.ledger) {
       final canLedger = ref.canOnce(Perm.ledgerRead, projectSlug: currentProj?.slug);
@@ -125,6 +184,12 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
         return;
       }
       if (activeModule == ProjectActiveModule.docs) {
+        if (!ref.canOnce(Perm.docsRead, projectSlug: next.slug)) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
+          ref.read(docsContextProvider.notifier).state = DocsContext.all();
+          return;
+        }
         ref.read(docsContextProvider.notifier).state = DocsContext.project(
           SimpleProjectModel(
             pk: next.pk,
@@ -132,6 +197,26 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
             slug: next.slug,
           ),
         );
+      } else if (activeModule == ProjectActiveModule.contract) {
+        if (!ref.canOnce(Perm.contractRead, projectSlug: next.slug)) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
+        }
+      } else if (activeModule == ProjectActiveModule.payment) {
+        if (!ref.canOnce(Perm.paymentRead, projectSlug: next.slug)) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
+        }
+      } else if (activeModule == ProjectActiveModule.site) {
+        if (!ref.canOnce(Perm.siteRead, projectSlug: next.slug)) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
+        }
+      } else if (activeModule == ProjectActiveModule.settings) {
+        if (!ref.canOnce(Perm.projectUpdate, projectSlug: next.slug)) {
+          ref.read(projectActiveModuleProvider.notifier).state =
+              ProjectActiveModule.none;
+        }
       } else if (activeModule == ProjectActiveModule.ledger) {
         final hasLedgerPerm = ref.canOnce(Perm.ledgerRead, projectSlug: next.slug);
         if (!hasLedgerPerm) {
@@ -158,6 +243,16 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
         selectedProject != null && selectedProject.type == '2';
     final canLedger = isRealEstateProject &&
         ref.can(Perm.ledgerRead, projectSlug: selectedProject.slug);
+    final canContract = isRealEstateProject &&
+        ref.can(Perm.contractRead, projectSlug: selectedProject.slug);
+    final canPayment = isRealEstateProject &&
+        ref.can(Perm.paymentRead, projectSlug: selectedProject.slug);
+    final canSite = isRealEstateProject &&
+        ref.can(Perm.siteRead, projectSlug: selectedProject.slug);
+    final canDocs = isRealEstateProject &&
+        ref.can(Perm.docsRead, projectSlug: selectedProject.slug);
+    final canSettings = isRealEstateProject &&
+        ref.can(Perm.projectUpdate, projectSlug: selectedProject.slug);
     final canSales = isRealEstateProject &&
         ref.canAny([
           Perm.salesRead,
@@ -166,6 +261,13 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
           Perm.salesSettle,
           Perm.salesPayout,
         ], projectSlug: selectedProject.slug);
+    final activeModuleCount = [
+      canLedger,
+      canContract,
+      canPayment,
+      canSales,
+      canSite,
+    ].where((enabled) => enabled).length;
 
     final realEstateProjectsAsync = ref.watch(realEstateProjectsProvider);
     final realEstateProjects = realEstateProjectsAsync.valueOrNull ?? [];
@@ -389,8 +491,9 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
                     Row(
                       children: [
                         // 좌측: 프로젝트 설정 바로가기
-                        Material(
-                          color: const Color(0xFF00695C),
+                        if (canSettings)
+                          Material(
+                            color: const Color(0xFF00695C),
                           shape: const RoundedRectangleBorder(
                             borderRadius: BorderRadius.zero,
                             side: BorderSide(
@@ -430,8 +533,9 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
                         const Spacer(),
 
                         // 우측: 프로젝트 문서함 바로가기
-                        Material(
-                          color: const Color(0xFF6A1B9A),
+                        if (canDocs)
+                          Material(
+                            color: const Color(0xFF6A1B9A),
                           shape: const RoundedRectangleBorder(
                             borderRadius: BorderRadius.zero,
                             side: BorderSide(
@@ -772,7 +876,7 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  isRealEstateProject ? '5개 모듈 활성' : '프로젝트 선택 필요',
+                  isRealEstateProject ? '$activeModuleCount개 모듈 활성' : '프로젝트 선택 필요',
                   style: AppTextStyles.caption.copyWith(
                     color: isRealEstateProject
                         ? context.colors.textMuted
@@ -822,9 +926,22 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
                       subtitle: '동·호수별 분양 계약, 계약자 정보 및 권리의무 승계·해지 이력',
                       icon: Icons.assignment_outlined,
                       accentColor: const Color(0xFF38BDF8), // Sky Blue
-                      isEnabled: isRealEstateProject,
-                      onTap: () => _openSubModule(ProjectActiveModule.contract),
-                      onDisabledTap: () => _handleDisabledModuleTap('계약 정보 관리'),
+                      isEnabled: canContract,
+                      onTap: () => _openSubModule(ProjectActiveModule.contract, selectedProject),
+                      onDisabledTap: () {
+                        if (!isRealEstateProject) {
+                          _handleDisabledModuleTap('계약 정보 관리');
+                        } else {
+                          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('계약 정보 조회 권한(contract.read)이 없습니다.'),
+                              duration: Duration(seconds: 2),
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
+                        }
+                      },
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -835,9 +952,22 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
                       subtitle: '차수별 납부 내역, 건별 입금 등록 및 미납금 현황 분석',
                       icon: Icons.payments_outlined,
                       accentColor: const Color(0xFF34D399), // Emerald
-                      isEnabled: isRealEstateProject,
-                      onTap: () => _openSubModule(ProjectActiveModule.payment),
-                      onDisabledTap: () => _handleDisabledModuleTap('대금 수납 관리'),
+                      isEnabled: canPayment,
+                      onTap: () => _openSubModule(ProjectActiveModule.payment, selectedProject),
+                      onDisabledTap: () {
+                        if (!isRealEstateProject) {
+                          _handleDisabledModuleTap('대금 수납 관리');
+                        } else {
+                          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('대금 수납 조회 권한(payment.read)이 없습니다.'),
+                              duration: Duration(seconds: 2),
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
+                        }
+                      },
                     ),
                   ),
                 ],
@@ -883,9 +1013,22 @@ class _ProjectScreenState extends ConsumerState<ProjectScreen> {
                       subtitle: '사업 대상지 필지·지번 현황, 소유자 정보 및 매매계약 관리',
                       icon: Icons.map_outlined,
                       accentColor: const Color(0xFF0D9488), // Teal Green
-                      isEnabled: isRealEstateProject,
-                      onTap: () => _openSubModule(ProjectActiveModule.site),
-                      onDisabledTap: () => _handleDisabledModuleTap('부지 정보 관리'),
+                      isEnabled: canSite,
+                      onTap: () => _openSubModule(ProjectActiveModule.site, selectedProject),
+                      onDisabledTap: () {
+                        if (!isRealEstateProject) {
+                          _handleDisabledModuleTap('부지 정보 관리');
+                        } else {
+                          ScaffoldMessenger.of(context).hideCurrentSnackBar();
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('부지 정보 조회 권한(site.read)이 없습니다.'),
+                              duration: Duration(seconds: 2),
+                              behavior: SnackBarBehavior.floating,
+                            ),
+                          );
+                        }
+                      },
                     ),
                   ),
                 ],

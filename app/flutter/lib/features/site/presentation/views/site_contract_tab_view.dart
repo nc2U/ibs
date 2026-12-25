@@ -41,7 +41,8 @@ class _SiteContractTabViewState extends ConsumerState<SiteContractTabView> {
   }
 
   Future<void> _refresh() async {
-    ref.invalidate(siteContractListProvider);
+    ref.invalidate(siteOverallAggregateProvider);
+    await ref.read(siteContractListProvider.notifier).fetchInitial();
   }
 
   @override
@@ -136,7 +137,8 @@ class _SiteContractTabViewState extends ConsumerState<SiteContractTabView> {
       );
     }
 
-    final itemCount = state.items.length + (state.isFetchingNextPage ? 1 : 0);
+    final showFooter = state.isFetchingNextPage || state.loadMoreFailed;
+    final itemCount = state.items.length + (showFooter ? 1 : 0);
 
     return RefreshIndicator(
       color: const Color(0xFFF59E0B),
@@ -149,6 +151,19 @@ class _SiteContractTabViewState extends ConsumerState<SiteContractTabView> {
         separatorBuilder: (_, __) => const SizedBox(height: 8),
         itemBuilder: (ctx, idx) {
           if (idx == state.items.length) {
+            if (state.loadMoreFailed) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Center(
+                  child: TextButton.icon(
+                    onPressed: () =>
+                        ref.read(siteContractListProvider.notifier).fetchNextPage(),
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('추가 로드 실패 — 다시 시도'),
+                  ),
+                ),
+              );
+            }
             return const Padding(
               padding: EdgeInsets.symmetric(vertical: 12),
               child: Center(child: CircularProgressIndicator(strokeWidth: 2)),

@@ -56,7 +56,9 @@ class _ApprovalActionBottomSheetState extends State<ApprovalActionBottomSheet> {
     super.dispose();
   }
 
-  bool get _isCommentRequired => widget.type == ApprovalActionModalType.reject;
+  bool get _isCommentRequired =>
+      widget.type == ApprovalActionModalType.reject ||
+      widget.type == ApprovalActionModalType.comment;
 
   String get _actionTitle {
     switch (widget.type) {
@@ -92,7 +94,9 @@ class _ApprovalActionBottomSheetState extends State<ApprovalActionBottomSheet> {
     final comment = _commentController.text.trim();
     if (_isCommentRequired && comment.isEmpty) {
       setState(() {
-        _errorText = '반려 사유를 반드시 입력해 주세요.';
+        _errorText = widget.type == ApprovalActionModalType.reject
+            ? '반려 사유를 반드시 입력해 주세요.'
+            : '등록할 의견을 입력해 주세요.';
       });
       return;
     }

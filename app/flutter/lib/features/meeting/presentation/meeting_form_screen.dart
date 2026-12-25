@@ -11,6 +11,7 @@ import '../../../core/api/api_client.dart';
 import '../../../core/constants/app_text_styles.dart';
 import '../../../core/constants/permissions.dart';
 import '../../../core/models/common_models.dart';
+import '../../../core/providers/auth_provider.dart';
 import '../../../core/providers/permission_provider.dart';
 import '../../../core/providers/project_provider.dart';
 import '../../../core/theme/app_colors_extension.dart';
@@ -519,14 +520,46 @@ class _MeetingFormScreenState extends ConsumerState<MeetingFormScreen> {
       return;
     }
 
-    setState(() => _isSaving = true);
-
     final meetingDateText = _meetingDateController.text.trim();
-    final formSlug = widget.initialMeeting?.projectDesc.slug ??
-        ref.read(meetingFormProjectsProvider).valueOrNull
-            ?.where((p) => p.pk == _selectedProjectPk)
-            .firstOrNull
-            ?.slug;
+    final formProject = ref.read(meetingFormProjectsProvider).valueOrNull
+        ?.where((p) => p.pk == _selectedProjectPk)
+        .firstOrNull;
+    final allProjects = ref.read(projectListProvider).valueOrNull ?? [];
+    final formSlug = widget.initialMeeting?.projectDesc.slug ?? formProject?.slug;
+    final matchedProject = formSlug != null
+        ? allProjects.where((p) => p.slug == formSlug).firstOrNull
+        : null;
+    final targetStatus =
+        matchedProject?.status ?? widget.initialMeeting?.projectDesc.status;
+    if (targetStatus == '2' || targetStatus == '9') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('닫혔거나 잠긴 워크스페이스에서는 회의록을 등록/수정할 수 없습니다.'),
+          backgroundColor: context.colors.error,
+        ),
+      );
+      return;
+    }
+
+    final isEdit = widget.initialMeeting != null;
+    final currentUser = ref.read(currentUserProvider).valueOrNull;
+    final isCreator = isEdit && currentUser?.pk == widget.initialMeeting?.creator?.pk;
+    final canSubmit = isEdit
+        ? (ref.canOnce(Perm.meetingUpdate, projectSlug: formSlug) ||
+            (isCreator &&
+                ref.canOnce(Perm.meetingOwnUpdate, projectSlug: formSlug)))
+        : ref.canOnce(Perm.meetingCreate, projectSlug: formSlug);
+    if (!canSubmit) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('회의록을 등록/수정할 권한이 없습니다.'),
+          backgroundColor: context.colors.error,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _isSaving = true);
     final canConfirm = formSlug != null
         ? ref.canOnce(Perm.meetingConfirm, projectSlug: formSlug)
         : ref.canOnce(Perm.meetingConfirm);

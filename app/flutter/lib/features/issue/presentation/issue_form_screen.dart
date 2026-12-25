@@ -224,11 +224,42 @@ class _IssueFormScreenState extends ConsumerState<IssueFormScreen> {
       }
     }
 
-    setState(() => _isSaving = true);
-
     final isEdit = widget.initialIssue != null;
+    final allProjects = ref.read(projectListProvider).valueOrNull ?? [];
+    final targetProject = allProjects
+        .where((p) => p.slug == _selectedProjectSlug)
+        .firstOrNull;
+    final targetStatus =
+        targetProject?.status ?? widget.initialIssue?.project.status;
+    if (targetStatus == '2' || targetStatus == '9') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('닫혔거나 잠긴 워크스페이스에서는 업무를 등록/수정할 수 없습니다.'),
+          backgroundColor: context.colors.error,
+        ),
+      );
+      return;
+    }
+
     final currentUser = ref.read(currentUserProvider).valueOrNull;
     final isOwner = !isEdit || currentUser?.pk == widget.initialIssue?.creator?.pk;
+    final isAssignee = isEdit && currentUser?.pk == widget.initialIssue?.assignedTo?.pk;
+    final canSubmit = isEdit
+        ? (ref.canOnce(Perm.issueUpdate, projectSlug: _selectedProjectSlug) ||
+            ((isOwner || isAssignee) &&
+                ref.canOnce(Perm.issueOwnUpdate, projectSlug: _selectedProjectSlug)))
+        : ref.canOnce(Perm.issueCreate, projectSlug: _selectedProjectSlug);
+    if (!canSubmit) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('업무를 등록/수정할 권한이 없습니다.'),
+          backgroundColor: context.colors.error,
+        ),
+      );
+      return;
+    }
+
+    setState(() => _isSaving = true);
     final canSetPrivate = ref.canOnce(Perm.issuePrivate, projectSlug: _selectedProjectSlug) ||
         (isOwner && ref.canOnce(Perm.issueOwnPrivate, projectSlug: _selectedProjectSlug));
 

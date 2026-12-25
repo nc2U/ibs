@@ -41,7 +41,9 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
   @override
   void initState() {
     super.initState();
-    final initialIdx = widget.initialTabIndex < 4 ? widget.initialTabIndex : 0;
+    final initialIdx = (widget.initialTabIndex >= 0 && widget.initialTabIndex < 4)
+        ? widget.initialTabIndex
+        : 0;
     _tabController = TabController(length: 4, vsync: this, initialIndex: initialIdx);
     _tabController.addListener(() {
       if (_tabController.indexIsChanging) return;
@@ -175,6 +177,7 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
     }
 
     // 3. 일괄 승인 API 실행
+    final startSession = ref.read(authSessionVersionProvider);
     setState(() => _isBatchProcessing = true);
 
     int successCount = 0;
@@ -182,6 +185,9 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
     final repo = ref.read(approvalRepositoryProvider);
 
     for (final docId in selectedIds) {
+      if (!mounted || ref.read(authSessionVersionProvider) != startSession) {
+        return;
+      }
       try {
         await repo.actDocument(docId, action: 'approved');
         successCount++;
@@ -190,7 +196,7 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
       }
     }
 
-    if (mounted) {
+    if (mounted && ref.read(authSessionVersionProvider) == startSession) {
       setState(() {
         _isBatchProcessing = false;
         _isSelectionMode = false;
@@ -598,9 +604,15 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
       child: asyncList.when(
         data: (list) {
           if (list.isEmpty) {
-            return const ErrorView.empty(
-              message: '결재 대기 중인 문서가 없습니다.',
-              subMessage: '새로운 결재 요청이 도착하면 여기에 표시됩니다.',
+            return ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              children: const [
+                SizedBox(height: 80),
+                ErrorView.empty(
+                  message: '결재 대기 중인 문서가 없습니다.',
+                  subMessage: '새로운 결재 요청이 도착하면 여기에 표시됩니다.',
+                ),
+              ],
             );
           }
 
@@ -1000,6 +1012,7 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
     DateTime endDate = DateTime.now().add(const Duration(days: 3));
     final reasonCtrl = TextEditingController();
     bool showCreateForm = false;
+    bool isSubmittingDelegation = false;
 
     String fmtDate(DateTime d) =>
         '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
@@ -1021,13 +1034,17 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
                   final usersAsync = modalRef.watch(activeUsersProvider);
 
                   return SafeArea(
-                    child: SizedBox(
-                      height: MediaQuery.of(ctx).size.height * 0.72,
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
+                    child: Padding(
+                      padding: EdgeInsets.only(
+                        bottom: MediaQuery.of(ctx).viewInsets.bottom,
+                      ),
+                      child: SizedBox(
+                        height: MediaQuery.of(ctx).size.height * 0.72,
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
                             Row(
                               children: [
                                 Icon(Icons.manage_accounts_outlined, size: 18, color: ctx.colors.accentApproval),
@@ -1051,24 +1068,31 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
                             const Divider(),
                             if (showCreateForm) ...[
                               usersAsync.when(
-                                data: (users) => DropdownButtonFormField<SimpleUserModel>(
-                                  initialValue: selectedDelegatee,
-                                  decoration: const InputDecoration(
-                                    labelText: '대결 수임자 선택',
-                                    isDense: true,
-                                    border: OutlineInputBorder(borderRadius: BorderRadius.zero),
-                                  ),
-                                  items: users.map((u) {
-                                    final label = (u.fullName != null && u.fullName!.isNotEmpty)
-                                        ? '${u.fullName} (${u.username})'
-                                        : (u.name.isNotEmpty ? '${u.name} (${u.username})' : u.username);
-                                    return DropdownMenuItem(
-                                      value: u,
-                                      child: Text(label, style: const TextStyle(fontSize: 13)),
-                                    );
-                                  }).toList(),
-                                  onChanged: (val) => setModalState(() => selectedDelegatee = val),
-                                ),
+                                data: (users) {
+                                  final eligibleUsers = currentUserId == null
+                                      ? users
+                                      : users.where((u) => u.pk != currentUserId).toList();
+                                  return DropdownButtonFormField<SimpleUserModel>(
+                                    initialValue: eligibleUsers.contains(selectedDelegatee)
+                                        ? selectedDelegatee
+                                        : null,
+                                    decoration: const InputDecoration(
+                                      labelText: '대결 수임자 선택',
+                                      isDense: true,
+                                      border: OutlineInputBorder(borderRadius: BorderRadius.zero),
+                                    ),
+                                    items: eligibleUsers.map((u) {
+                                      final label = (u.fullName != null && u.fullName!.isNotEmpty)
+                                          ? '${u.fullName} (${u.username})'
+                                          : (u.name.isNotEmpty ? '${u.name} (${u.username})' : u.username);
+                                      return DropdownMenuItem(
+                                        value: u,
+                                        child: Text(label, style: const TextStyle(fontSize: 13)),
+                                      );
+                                    }).toList(),
+                                    onChanged: (val) => setModalState(() => selectedDelegatee = val),
+                                  );
+                                },
                                 loading: () => const LinearProgressIndicator(),
                                 error: (e, _) => Text('사용자 목록 오류: $e'),
                               ),
@@ -1129,9 +1153,10 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
                                   foregroundColor: Colors.white,
                                   shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
                                 ),
-                                onPressed: selectedDelegatee == null
+                                onPressed: (selectedDelegatee == null || isSubmittingDelegation)
                                     ? null
                                     : () async {
+                                        setModalState(() => isSubmittingDelegation = true);
                                         try {
                                           final repo = modalRef.read(approvalRepositoryProvider);
                                           await repo.createDelegation({
@@ -1150,6 +1175,10 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
                                             ScaffoldMessenger.of(ctx).showSnackBar(
                                               SnackBar(content: Text('위임 등록 실패: $e')),
                                             );
+                                          }
+                                        } finally {
+                                          if (ctx.mounted) {
+                                            setModalState(() => isSubmittingDelegation = false);
                                           }
                                         }
                                       },
@@ -1211,6 +1240,30 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
                                                     IconButton(
                                                       icon: Icon(Icons.delete_outline, size: 18, color: ctx.colors.error),
                                                       onPressed: () async {
+                                                        final confirmDelete = await showDialog<bool>(
+                                                          context: ctx,
+                                                          builder: (dCtx) => AlertDialog(
+                                                            backgroundColor: dCtx.colors.bgCard,
+                                                            shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+                                                            title: const Text('위임 삭제'),
+                                                            content: const Text('이 결재 위임(대결) 설정을 삭제하시겠습니까?'),
+                                                            actions: [
+                                                              TextButton(
+                                                                onPressed: () => Navigator.pop(dCtx, false),
+                                                                child: const Text('취소'),
+                                                              ),
+                                                              FilledButton(
+                                                                style: FilledButton.styleFrom(
+                                                                  backgroundColor: dCtx.colors.error,
+                                                                  shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+                                                                ),
+                                                                onPressed: () => Navigator.pop(dCtx, true),
+                                                                child: const Text('삭제'),
+                                                              ),
+                                                            ],
+                                                          ),
+                                                        );
+                                                        if (confirmDelete != true || !ctx.mounted) return;
                                                         try {
                                                           await modalRef
                                                               .read(approvalRepositoryProvider)
@@ -1241,6 +1294,7 @@ class _ApprovalMainScreenState extends ConsumerState<ApprovalMainScreen>
                           ],
                         ),
                       ),
+                    ),
                     ),
                   );
                 },

@@ -1,5 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../../core/constants/permissions.dart';
 import '../../../core/providers/auth_provider.dart';
+import '../../../core/providers/permission_provider.dart';
 import '../../../core/providers/project_provider.dart';
 import '../data/models/site_models.dart';
 import '../data/site_repository.dart';
@@ -12,33 +14,51 @@ enum SiteSubTab {
 }
 
 /// 현재 선택된 서브 탭 프로바이더
-final siteCurrentSubTabProvider =
-    StateProvider<SiteSubTab>((ref) => SiteSubTab.sites);
+final siteCurrentSubTabProvider = StateProvider<SiteSubTab>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return SiteSubTab.sites;
+});
 
 /// 통합 검색어 상태 프로바이더 (프로젝트 전환 시 자동 초기화)
 final siteSearchQueryProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
 });
 
 /// 소유구분 필터 상태 프로바이더 ('': 전체, '1': 개인, '2': 법인, '3': 국공유지)
 final siteOwnSortFilterProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
 });
 
 /// 사용동의 필터 상태 프로바이더 (null: 전체, true: 동의완료, false: 미동의)
 final siteUseConsentFilterProvider = StateProvider<bool?>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return null;
 });
 
 /// 📊 부지 종합 집계 프로바이더
 final siteOverallAggregateProvider =
-    FutureProvider<SiteAggregateModel>((ref) async {
+    FutureProvider.autoDispose<SiteAggregateModel>((ref) async {
   ref.watch(authSessionVersionProvider);
+  if (!ref.watch(isAuthenticatedProvider)) {
+    return SiteAggregateModel(
+      totalSitesCount: 0,
+      totalOfficialArea: 0.0,
+      totalReturnedArea: 0.0,
+      isReturnedArea: false,
+      totalOwnersCount: 0,
+      totalContractsCount: 0,
+      totalContractedArea: 0.0,
+      totalPrice: 0,
+    );
+  }
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-  if (selectedProject == null) {
+  if (selectedProject == null ||
+      !ref.can(Perm.siteRead, projectSlug: selectedProject.slug)) {
     return SiteAggregateModel(
       totalSitesCount: 0,
       totalOfficialArea: 0.0,

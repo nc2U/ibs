@@ -12,10 +12,12 @@ final tokenStorageProvider = Provider<TokenStorage>((ref) {
 /// Dio 프로바이더 (AuthInterceptor 포함)
 final dioProvider = Provider<Dio>((ref) {
   final tokenStorage = ref.watch(tokenStorageProvider);
-  return createDio(
+  final dio = createDio(
     tokenStorage,
     onSessionExpired: () {
       ref.read(authProvider.notifier).logout(isSessionExpired: true);
     },
   );
+  ref.onDispose(dio.close);
+  return dio;
 });

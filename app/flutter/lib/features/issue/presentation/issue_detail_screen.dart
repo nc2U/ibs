@@ -265,8 +265,10 @@ class _IssueDetailScreenState extends ConsumerState<IssueDetailScreen> {
               final project = allProjects
                   .where((p) => p.slug == issue.project.slug)
                   .firstOrNull;
-              final isClosed =
-                  issue.project.status == '2' || project?.status == '2';
+              final isClosed = issue.project.status == '2' ||
+                  issue.project.status == '9' ||
+                  project?.status == '2' ||
+                  project?.status == '9';
 
               final currentUser = ref.watch(currentUserProvider).valueOrNull;
               final isCreator =
@@ -282,11 +284,13 @@ class _IssueDetailScreenState extends ConsumerState<IssueDetailScreen> {
 
               final isMyWatching = currentUser != null &&
                   issue.watchers.any((w) => w.pk == currentUser.pk);
+              final canWatch = !isClosed &&
+                  ref.can(Perm.issueRead, projectSlug: issue.project.slug);
 
               return Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (!isClosed)
+                  if (canWatch)
                     IconButton(
                       icon: Icon(
                         isMyWatching
@@ -371,8 +375,10 @@ class _IssueDetailScreenState extends ConsumerState<IssueDetailScreen> {
     final project = allProjects
         .where((p) => p.slug == issue.project.slug)
         .firstOrNull;
-    final isClosed =
-        issue.project.status == '2' || project?.status == '2';
+    final isClosed = issue.project.status == '2' ||
+        issue.project.status == '9' ||
+        project?.status == '2' ||
+        project?.status == '9';
 
     return Column(
       children: [
@@ -1163,7 +1169,7 @@ class _CommentInputBar extends StatelessWidget {
         left: 8,
         right: 10,
         top: 6,
-        bottom: MediaQuery.of(context).viewInsets.bottom + 8,
+        bottom: MediaQuery.of(context).padding.bottom + 8,
       ),
       decoration: BoxDecoration(
         color: context.colors.bgSurface,

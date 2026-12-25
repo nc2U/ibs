@@ -87,7 +87,7 @@ class _ApprovalDetailScreenState extends ConsumerState<ApprovalDetailScreen> {
         elevation: 0,
         actions: [
           docAsync.maybeWhen(
-            data: (doc) => (doc.status == 'approved' && doc.pdfUrl != null && doc.pdfUrl!.isNotEmpty)
+            data: (doc) => doc.status == 'approved'
                 ? IconButton(
                     icon: Icon(Icons.picture_as_pdf_rounded, color: context.colors.accentApprovalDeep),
                     tooltip: 'PDF 다운로드 / 인쇄',
@@ -1697,6 +1697,11 @@ class _ApprovalDetailScreenState extends ConsumerState<ApprovalDetailScreen> {
         (isDirectApprover || hasValidUnactedDelegation || isInMyPending);
 
     final isMyDraft = doc.drafter.pk == currentUserId;
+    final firstStep = doc.steps?.where((s) => s.stepOrder == 1).firstOrNull;
+    final isFirstStepApproved =
+        firstStep?.actions.any((a) => a.action == 'approved') ?? false;
+    final canCancel =
+        isMyDraft && doc.status == 'pending' && !isFirstStepApproved;
 
     if (isMyTurn) {
       return Container(
@@ -1715,6 +1720,30 @@ class _ApprovalDetailScreenState extends ConsumerState<ApprovalDetailScreen> {
         child: SafeArea(
           child: Row(
             children: [
+              if (canCancel) ...[
+                SizedBox(
+                  height: 44,
+                  child: OutlinedButton(
+                    onPressed: () {
+                      ApprovalActionBottomSheet.show(
+                        context,
+                        type: ApprovalActionModalType.cancel,
+                        title: doc.title,
+                        onConfirm: (_) => ref
+                            .read(approvalActionControllerProvider.notifier)
+                            .cancel(doc.id),
+                      );
+                    },
+                    style: OutlinedButton.styleFrom(
+                      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
+                      side: BorderSide(color: context.colors.error.withAlpha(120)),
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                    ),
+                    child: Text('회수', style: TextStyle(color: context.colors.error, fontWeight: FontWeight.w700, fontSize: 13)),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
               // 의견 버튼 (25%)
               Expanded(
                 flex: 3,
@@ -1879,10 +1908,7 @@ class _ApprovalDetailScreenState extends ConsumerState<ApprovalDetailScreen> {
     }
 
     // 내가 기안자이고 결재 진행 중이며, 1차 결재자가 아직 승인하지 않은 경우 -> 회수 버튼
-    final firstStep = doc.steps?.where((s) => s.stepOrder == 1).firstOrNull;
-    final isFirstStepApproved = firstStep?.actions.any((a) => a.action == 'approved') ?? false;
-
-    if (isMyDraft && doc.status == 'pending' && !isFirstStepApproved) {
+    if (canCancel) {
       return Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         decoration: BoxDecoration(

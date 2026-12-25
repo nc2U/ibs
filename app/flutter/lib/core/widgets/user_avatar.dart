@@ -1,9 +1,9 @@
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:material_ui/material_ui.dart';
 import '../api/api_client.dart';
-import '../constants/app_colors.dart';
 import '../constants/app_text_styles.dart';
 import '../models/user_model.dart';
+import '../theme/app_colors_extension.dart';
 
 /// 공용 사용자 아바타 위젯 (CachedNetworkImage + fallback 이니셜 지원)
 class UserAvatar extends StatelessWidget {
@@ -43,8 +43,8 @@ class UserAvatar extends StatelessWidget {
     final fullUrl = _resolveFullUrl(rawUrl);
     final initial = fallbackText ?? user?.initial ?? 'U';
 
-    final bgColor = backgroundColor ?? AppColors.accentWork.withAlpha(45);
-    final fgColor = textColor ?? AppColors.accentWork;
+    final bgColor = backgroundColor ?? context.colors.accentWork.withAlpha(45);
+    final fgColor = textColor ?? context.colors.accentWork;
 
     if (fullUrl != null) {
       return CircleAvatar(

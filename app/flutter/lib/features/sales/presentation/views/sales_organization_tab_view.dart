@@ -48,6 +48,12 @@ class _SalesOrganizationTabViewState extends ConsumerState<SalesOrganizationTabV
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(selectedRealEstateProjectProvider, (previous, next) {
+      if (previous?.realProjectId != next?.realProjectId) {
+        _orgDebounceTimer?.cancel();
+        _orgSearchController.clear();
+      }
+    });
     final summary = ref.watch(salesOrganizationSummaryProvider);
     final agenciesAsync = ref.watch(salesAgenciesProvider);
     final teamsAsync = ref.watch(salesTeamsProvider);

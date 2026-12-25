@@ -2,7 +2,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../contract/data/contract_repository.dart';
 import '../../contract/data/models/contract_models.dart';
 import '../../contract/providers/contract_provider.dart';
+import '../../../../core/constants/permissions.dart';
 import '../../../../core/providers/auth_provider.dart';
+import '../../../../core/providers/permission_provider.dart';
 import '../../../../core/providers/project_provider.dart';
 import '../data/models/payment_models.dart';
 import '../data/payment_repository.dart';
@@ -15,12 +17,14 @@ enum PaymentSubTab {
 }
 
 /// 현재 선택된 서브 탭 프로바이더
-final paymentCurrentSubTabProvider = StateProvider<PaymentSubTab>(
-  (ref) => PaymentSubTab.transactions,
-);
+final paymentCurrentSubTabProvider = StateProvider<PaymentSubTab>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return PaymentSubTab.transactions;
+});
 
 /// 검색어 상태 프로바이더 (프로젝트 전환 시 자동 초기화)
 final paymentSearchQueryProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
 });
@@ -34,12 +38,14 @@ enum PaymentMatchFilter {
 
 /// 현재 선택된 매칭 필터 프로바이더 (프로젝트 전환 시 자동 초기화)
 final paymentMatchFilterProvider = StateProvider<PaymentMatchFilter>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return PaymentMatchFilter.all;
 });
 
 /// 계약건별 납부 탭에서 현재 선택된 계약건 프로바이더 (프로젝트 전환 시 자동 초기화)
 final selectedContractForPaymentProvider = StateProvider<ContractItemModel?>((ref) {
+  ref.watch(authSessionVersionProvider);
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return null;
 });
@@ -48,10 +54,13 @@ final selectedContractForPaymentProvider = StateProvider<ContractItemModel?>((re
 final paymentsByContractProvider =
     FutureProvider.autoDispose<List<PaymentTransactionItemModel>>((ref) async {
       ref.watch(authSessionVersionProvider);
+      if (!ref.watch(isAuthenticatedProvider)) return [];
       final selectedProject = ref.watch(selectedRealEstateProjectProvider);
       final selectedContract = ref.watch(selectedContractForPaymentProvider);
 
-      if (selectedProject == null || selectedContract == null) {
+      if (selectedProject == null ||
+          selectedContract == null ||
+          !ref.can(Perm.paymentRead, projectSlug: selectedProject.slug)) {
         return [];
       }
 
@@ -64,10 +73,14 @@ final paymentsByContractProvider =
 
 /// 수납 총괄 KPI 집계 프로바이더
 final paymentOverallAggregateProvider =
-    FutureProvider<PaymentOverallAggregateModel?>((ref) async {
+    FutureProvider.autoDispose<PaymentOverallAggregateModel?>((ref) async {
       ref.watch(authSessionVersionProvider);
+      if (!ref.watch(isAuthenticatedProvider)) return null;
       final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-      if (selectedProject == null) return null;
+      if (selectedProject == null ||
+          !ref.can(Perm.paymentRead, projectSlug: selectedProject.slug)) {
+        return null;
+      }
 
       final repository = ref.watch(paymentRepositoryProvider);
       return repository.fetchOverallAggregate(selectedProject.realProjectId);
@@ -77,8 +90,12 @@ final paymentOverallAggregateProvider =
 final salesBillIssueProvider = FutureProvider.autoDispose<SalesBillIssueModel?>(
   (ref) async {
     ref.watch(authSessionVersionProvider);
+    if (!ref.watch(isAuthenticatedProvider)) return null;
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-    if (selectedProject == null) return null;
+    if (selectedProject == null ||
+        !ref.can(Perm.noticeRead, projectSlug: selectedProject.slug)) {
+      return null;
+    }
     final repository = ref.watch(paymentRepositoryProvider);
     return repository.fetchSalesBillIssue(selectedProject.realProjectId);
   },
@@ -91,6 +108,7 @@ class PaymentTransactionsState {
   final bool isLoading;
   final bool isFetchingNextPage;
   final bool hasMore;
+  final bool isNextPageError;
   final String? error;
 
   const PaymentTransactionsState({
@@ -99,6 +117,7 @@ class PaymentTransactionsState {
     this.isLoading = false,
     this.isFetchingNextPage = false,
     this.hasMore = true,
+    this.isNextPageError = false,
     this.error,
   });
 
@@ -108,6 +127,7 @@ class PaymentTransactionsState {
     bool? isLoading,
     bool? isFetchingNextPage,
     bool? hasMore,
+    bool? isNextPageError,
     String? error,
   }) {
     return PaymentTransactionsState(
@@ -116,6 +136,7 @@ class PaymentTransactionsState {
       isLoading: isLoading ?? this.isLoading,
       isFetchingNextPage: isFetchingNextPage ?? this.isFetchingNextPage,
       hasMore: hasMore ?? this.hasMore,
+      isNextPageError: isNextPageError ?? this.isNextPageError,
       error: error,
     );
   }
@@ -133,7 +154,9 @@ class PaymentTransactionsNotifier
 
   Future<void> fetchInitial() async {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null) {
+    if (selectedProject == null ||
+        !ref.read(isAuthenticatedProvider) ||
+        !ref.canOnce(Perm.paymentRead, projectSlug: selectedProject.slug)) {
       _generation++;
       if (!mounted) return;
       state = const PaymentTransactionsState(items: [], hasMore: false);
@@ -147,6 +170,7 @@ class PaymentTransactionsNotifier
       page: 1,
       items: [],
       hasMore: true,
+      isNextPageError: false,
       error: null,
     );
 
@@ -184,7 +208,7 @@ class PaymentTransactionsNotifier
     if (selectedProject == null) return;
 
     final gen = _generation;
-    state = state.copyWith(isFetchingNextPage: true);
+    state = state.copyWith(isFetchingNextPage: true, isNextPageError: false);
 
     final nextPage = state.page + 1;
     final search = ref.read(paymentSearchQueryProvider);
@@ -204,13 +228,14 @@ class PaymentTransactionsNotifier
 
       state = state.copyWith(
         isFetchingNextPage: false,
+        isNextPageError: false,
         items: [...state.items, ...result.items],
         page: nextPage,
         hasMore: result.hasMore,
       );
     } catch (e) {
       if (!mounted || gen != _generation) return;
-      state = state.copyWith(isFetchingNextPage: false);
+      state = state.copyWith(isFetchingNextPage: false, isNextPageError: true);
     }
   }
 
@@ -257,7 +282,7 @@ class PaymentTransactionsNotifier
 }
 
 final paymentTransactionsProvider =
-    StateNotifierProvider<
+    StateNotifierProvider.autoDispose<
       PaymentTransactionsNotifier,
       PaymentTransactionsState
     >((ref) {
@@ -278,7 +303,9 @@ class PaymentContractListNotifier
 
   Future<void> fetchInitial() async {
     final selectedProject = ref.read(selectedRealEstateProjectProvider);
-    if (selectedProject == null) {
+    if (selectedProject == null ||
+        !ref.read(isAuthenticatedProvider) ||
+        !ref.canOnce(Perm.contractRead, projectSlug: selectedProject.slug)) {
       _generation++;
       if (!mounted) return;
       state = const ContractPaginationState(items: [], hasMore: false);
@@ -362,7 +389,7 @@ class PaymentContractListNotifier
 }
 
 final paymentContractListProvider =
-    StateNotifierProvider<
+    StateNotifierProvider.autoDispose<
       PaymentContractListNotifier,
       ContractPaginationState<ContractItemModel>
     >((ref) {
@@ -372,10 +399,14 @@ final paymentContractListProvider =
 
 /// ── 2. 회차별 수납 현황 목록 프로바이더 ─────────────────────────────────────
 final installmentStatusListProvider =
-    FutureProvider<List<InstallmentStatusItemModel>>((ref) async {
+    FutureProvider.autoDispose<List<InstallmentStatusItemModel>>((ref) async {
       ref.watch(authSessionVersionProvider);
+      if (!ref.watch(isAuthenticatedProvider)) return [];
       final selectedProject = ref.watch(selectedRealEstateProjectProvider);
-      if (selectedProject == null) return [];
+      if (selectedProject == null ||
+          !ref.can(Perm.paymentRead, projectSlug: selectedProject.slug)) {
+        return [];
+      }
 
       final repository = ref.watch(paymentRepositoryProvider);
       return repository.fetchInstallmentStatusList(

@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/providers/dio_provider.dart';
 import '../../../core/services/biometric_service.dart';
-import '../../../core/services/fcm_service.dart';
 import '../../../core/storage/token_storage.dart';
 
 class AuthService {
@@ -185,12 +184,6 @@ class AuthService {
     } catch (_) {
       return {'success': false, 'message': '서버와의 통신 중 예기치 않은 오류가 발생했습니다.'};
     }
-  }
-
-  /// 로그아웃 (FCM 기기 토큰 비활성화 + 일반 세션 토큰 삭제, 생체 로그인 세션은 유지)
-  Future<void> logout() async {
-    await FcmService.deactivateTokenOnLogout(_dio);
-    await _tokenStorage.clearTokens(clearBiometric: false);
   }
 
   /// 로그인 상태 확인

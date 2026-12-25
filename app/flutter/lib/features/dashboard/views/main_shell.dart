@@ -138,6 +138,9 @@ class _MainShellState extends ConsumerState<MainShell> {
     }
     _lastSyncTime = now;
 
+    if (ref.read(currentUserProvider).valueOrNull == null) {
+      ref.invalidate(currentUserProvider);
+    }
     ref.read(notificationListProvider.notifier).fetchNotifications();
     ref.invalidate(pendingApprovalsProvider);
     ref.invalidate(totalUnreadChatCountProvider);
@@ -222,12 +225,8 @@ class _MainShellState extends ConsumerState<MainShell> {
         AppBadgeService.updateBadgeCount(total);
       }
     });
-    final totalBadge = ref.watch(totalAppBadgeCountProvider);
+    ref.watch(totalAppBadgeCountProvider);
     final pendingCount = ref.watch(pendingApprovalCountProvider);
-    if (_lastSyncedBadge != totalBadge) {
-      _lastSyncedBadge = totalBadge;
-      Future.microtask(() => AppBadgeService.updateBadgeCount(totalBadge));
-    }
 
     // 실시간 SSE 알림 스트림 연결 유지 (웹과 동일한 0.1초 즉시 동기화)
     ref.watch(sseNotificationServiceProvider);
@@ -252,11 +251,15 @@ class _MainShellState extends ConsumerState<MainShell> {
                 height: 26,
               ),
               const SizedBox(width: 10),
-              Text(
-                'IBS 워크스페이스',
-                style: AppTextStyles.titleMd.copyWith(
-                  color: context.colors.textPrimary,
-                  fontWeight: FontWeight.bold,
+              Flexible(
+                child: Text(
+                  'IBS 워크스페이스',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTextStyles.titleMd.copyWith(
+                    color: context.colors.textPrimary,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
             ],

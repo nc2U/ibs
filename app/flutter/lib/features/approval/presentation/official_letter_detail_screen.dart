@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 import '../../../../core/api/api_client.dart';
 import '../../../../core/constants/api_endpoints.dart';
 import '../../../../core/constants/app_text_styles.dart';
@@ -15,6 +14,7 @@ import '../../../../core/widgets/error_view.dart';
 import '../../../../core/widgets/loading_shimmer.dart';
 import '../data/letter_repository.dart';
 import '../data/models/letter_model.dart';
+import '../providers/approval_providers.dart';
 import '../providers/letter_providers.dart';
 import '../../../core/utils/url_utils.dart';
 
@@ -170,7 +170,7 @@ class _OfficialLetterDetailScreenState
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
 
     setState(() => _isSubmittingApproval = true);
     try {
@@ -186,6 +186,9 @@ class _OfficialLetterDetailScreenState
         );
         ref.invalidate(officialLetterDetailProvider(widget.letterId));
         ref.invalidate(officialLettersProvider);
+        ref.invalidate(draftedApprovalsProvider);
+        ref.invalidate(pendingApprovalsProvider);
+        ref.invalidate(allApprovalsProvider);
       }
     } catch (e) {
       if (mounted) {
@@ -486,12 +489,19 @@ class _OfficialLetterDetailScreenState
                                       onTap: () async {
                                         final numOnly = letter.trackingNumber
                                             .replaceAll(RegExp(r'[^0-9]'), '');
+                                        if (numOnly.isEmpty) {
+                                          if (context.mounted) {
+                                            ScaffoldMessenger.of(context).showSnackBar(
+                                              const SnackBar(
+                                                content: Text('유효한 등기번호가 아닙니다.'),
+                                              ),
+                                            );
+                                          }
+                                          return;
+                                        }
                                         final uri = Uri.parse(
                                             'https://service.epost.go.kr/trace.RetrieveDomRcvTraceInfo.comm?sid1=$numOnly');
-                                        if (await canLaunchUrl(uri)) {
-                                          await launchUrl(uri,
-                                              mode: LaunchMode.externalApplication);
-                                        }
+                                        await launchSafeExternalUri(uri);
                                       },
                                       child: Text(
                                         '${letter.trackingNumber} (우체국 배송조회 ➔)',

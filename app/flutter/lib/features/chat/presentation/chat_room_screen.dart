@@ -302,8 +302,11 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen>
               leading: IconButton(
                 icon: Icon(Icons.arrow_back_rounded, color: context.colors.textPrimary, size: 20),
                 onPressed: () {
+                  _searchDebounce?.cancel();
+                  _searchSeq++;
                   setState(() {
                     _isSearching = false;
+                    _isSearchLoading = false;
                     _searchController.clear();
                     _matchedMessageIds = [];
                     _matchHasMore = false;
@@ -865,7 +868,9 @@ class _ChatRoomScreenState extends ConsumerState<ChatRoomScreen>
     final currentUserId = currentUser?.pk ?? 0;
     final currentUsername = currentUser?.username ?? '';
     final isMe = (msg.sender != null && currentUserId > 0 && msg.sender!.pk == currentUserId) ||
-        (msg.sender != null && msg.sender!.username == currentUsername);
+        (msg.sender != null &&
+            currentUsername.isNotEmpty &&
+            msg.sender!.username == currentUsername);
     final canDelete = isMe;
 
     showModalBottomSheet(

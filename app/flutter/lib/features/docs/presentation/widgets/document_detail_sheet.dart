@@ -32,6 +32,7 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
   void initState() {
     super.initState();
     Future.microtask(() {
+      if (!mounted) return;
       ref.read(docsRepositoryProvider).hitDocument(doc.pk);
     });
   }
@@ -190,7 +191,7 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
       if (!isAllowedExternalUri(uri)) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('올바른 파일 URL이 아닙니다.')),
+            const SnackBar(content: Text('올바른 웹 링크 URL이 아닙니다.')),
           );
         }
         return;
@@ -344,12 +345,15 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
                           ),
                         ],
                         const Spacer(),
-                        if (ref.can(Perm.docsUpdate, projectSlug: doc.project?.slug) ||
+                        if (ref.can(Perm.docsUpdate,
+                                projectSlug: doc.project?.slug,
+                                global: doc.project?.slug == null) ||
                             (ref.watch(currentUserProvider).valueOrNull?.pk != null &&
                                 ref.watch(currentUserProvider).valueOrNull?.pk ==
                                     doc.creator?.pk &&
                                 ref.can(Perm.docsOwnUpdate,
-                                    projectSlug: doc.project?.slug)))
+                                    projectSlug: doc.project?.slug,
+                                    global: doc.project?.slug == null)))
                           IconButton(
                             icon: const Icon(Icons.edit_outlined, size: 20),
                             color: context.colors.textSecond,
@@ -364,12 +368,15 @@ class _DocumentDetailSheetState extends ConsumerState<DocumentDetailSheet> {
                               );
                             },
                           ),
-                        if (ref.can(Perm.docsDelete, projectSlug: doc.project?.slug) ||
+                        if (ref.can(Perm.docsDelete,
+                                projectSlug: doc.project?.slug,
+                                global: doc.project?.slug == null) ||
                             (ref.watch(currentUserProvider).valueOrNull?.pk != null &&
                                 ref.watch(currentUserProvider).valueOrNull?.pk ==
                                     doc.creator?.pk &&
                                 ref.can(Perm.docsOwnDelete,
-                                    projectSlug: doc.project?.slug)))
+                                    projectSlug: doc.project?.slug,
+                                    global: doc.project?.slug == null)))
                           IconButton(
                             icon: const Icon(Icons.delete_outline_rounded, size: 20),
                             color: context.colors.error,

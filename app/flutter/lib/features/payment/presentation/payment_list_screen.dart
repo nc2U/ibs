@@ -18,6 +18,7 @@ import '../../project/providers/project_provider.dart';
 import '../../../core/widgets/error_view.dart';
 import '../../../core/services/share_helper.dart';
 import '../../../core/theme/app_colors_extension.dart';
+import '../../../core/utils/temp_file_utils.dart';
 import '../../contract/data/contract_repository.dart';
 import '../../contract/data/models/contract_models.dart';
 import '../data/models/payment_models.dart';
@@ -48,12 +49,17 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
     super.initState();
     _transactionsScrollController.addListener(_onTransactionsScroll);
 
-    // ── 화면 진입 시 검색/필터 초기화 및 현재 선택된 프로젝트 기준으로 최신 데이터 동기화 ──
+    // ── 화면 진입 시 검색/필터 초기화 (Notifier 생성자에서 최초 1회 자동 조회) ──
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
         final hasPreSelected = ref.read(selectedContractForPaymentProvider) != null;
+        final hadFilter = _searchController.text.isNotEmpty ||
+            ref.read(paymentSearchQueryProvider).isNotEmpty ||
+            ref.read(paymentMatchFilterProvider) != PaymentMatchFilter.all;
         _resetFiltersAndSearch();
-        _refreshAll(resetSelection: !hasPreSelected);
+        if (hadFilter) {
+          _refreshAll(resetSelection: !hasPreSelected);
+        }
       }
     });
   }
@@ -116,6 +122,10 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
 
   /// 모든 탭의 데이터를 재조회하고 완료까지 대기 (RefreshIndicator 연동)
   Future<void> _refreshAll({bool resetSelection = false}) async {
+    final selectedProject = ref.read(selectedRealEstateProjectProvider);
+    if (!ref.canOnce(Perm.paymentRead, projectSlug: selectedProject?.slug)) {
+      return;
+    }
     ref.invalidate(paymentOverallAggregateProvider);
     ref.invalidate(installmentStatusListProvider);
     if (resetSelection) {
@@ -439,8 +449,8 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
         );
       } else {
         final tempDir = await getTemporaryDirectory();
-        final file = File('${tempDir.path}/$fileName');
-        await file.writeAsBytes(pdfBytes);
+        final file = File(buildTempDocPath(tempDir, fileName));
+        await file.writeAsBytes(pdfBytes, flush: true);
         localPath = file.path;
         xFile = XFile(localPath);
       }
@@ -1161,7 +1171,9 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
 
     final selectedProject = ref.watch(selectedRealEstateProjectProvider);
     final canRead = ref.can(Perm.paymentRead, projectSlug: selectedProject?.slug);
-    final aggregateAsync = ref.watch(paymentOverallAggregateProvider);
+    final aggregateAsync = canRead
+        ? ref.watch(paymentOverallAggregateProvider)
+        : const AsyncValue<PaymentOverallAggregateModel?>.data(null);
     final currentTab = ref.watch(paymentCurrentSubTabProvider);
 
     return Scaffold(
@@ -2546,7 +2558,13 @@ class _PaymentListScreenState extends ConsumerState<PaymentListScreen> {
                       final selectedProject = ref.watch(
                         selectedRealEstateProjectProvider,
                       );
-                      final billIssueAsync = ref.watch(salesBillIssueProvider);
+                      final canNoticeRead = ref.can(
+                        Perm.noticeRead,
+                        projectSlug: selectedProject?.slug,
+                      );
+                      final billIssueAsync = canNoticeRead
+                          ? ref.watch(salesBillIssueProvider)
+                          : const AsyncValue<SalesBillIssueModel?>.data(null);
                       final installmentOrdersAsync = ref.watch(
                         installmentStatusListProvider,
                       );

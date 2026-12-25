@@ -102,7 +102,7 @@ class AppColorsExtension extends ThemeExtension<AppColorsExtension> {
     error: Color(0xFFDC2626),
     info: Color(0xFF0284C7),
     errorBg: Color(0x1FEF4444),
-    errorBorder: Color(0x4DE2E8F0),
+    errorBorder: Color(0x66DC2626),
   );
 
   // 🌙 다크 테마 팔레트 (기존 AppColors 상수와 100% 일치)

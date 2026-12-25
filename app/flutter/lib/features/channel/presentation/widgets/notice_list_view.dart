@@ -39,6 +39,7 @@ class _NoticeListViewState extends ConsumerState<NoticeListView> {
   }
 
   void _onScroll() {
+    if (!_scrollController.hasClients) return;
     if (_scrollController.position.pixels >=
         _scrollController.position.maxScrollExtent - 200) {
       ref.read(noticeListProvider.notifier).loadMore();
@@ -60,8 +61,11 @@ class _NoticeListViewState extends ConsumerState<NoticeListView> {
       }
     });
 
-    final canRead = selectedProject == null ||
-        ref.can(Perm.newsRead, projectSlug: selectedProject.slug);
+    final canRead = ref.can(
+      Perm.newsRead,
+      projectSlug: selectedProject?.slug,
+      global: selectedProject == null,
+    );
     if (!canRead) {
       final isLoadingPerms =
           (!ref.watch(currentUserProvider).hasValue &&
@@ -176,9 +180,12 @@ class _NoticeListViewState extends ConsumerState<NoticeListView> {
                       notice: notice,
                       showWorkspaceBadge: selectedProject == null,
                       onTap: () {
-                        if (selectedProject != null &&
-                            !ref.canOnce(Perm.newsRead,
-                                projectSlug: selectedProject.slug)) {
+                        final slug = notice.project?.slug ?? selectedProject?.slug;
+                        if (!ref.canOnce(
+                          Perm.newsRead,
+                          projectSlug: slug,
+                          global: slug == null,
+                        )) {
                           return;
                         }
                         showModalBottomSheet(

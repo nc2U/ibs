@@ -9,21 +9,37 @@ class ProjectRepository {
 
   ProjectRepository(this._dio);
 
-  /// 프로젝트 목록 조회
+  /// 프로젝트 목록 조회 (전체 페이지 순회)
   Future<List<ProjectModel>> fetchProjects() async {
-    final response = await _dio.get(
-      ApiEndpoints.projects,
-      queryParameters: {'limit': 1000},
-    );
-    final data = response.data;
-    if (data is Map && data.containsKey('results')) {
-      return (data['results'] as List)
-          .map((e) => ProjectModel.fromJson(e as Map<String, dynamic>))
-          .toList();
-    }
-    return (data as List)
-        .map((e) => ProjectModel.fromJson(e as Map<String, dynamic>))
-        .toList();
+    final all = <ProjectModel>[];
+    String? nextUrl;
+    var page = 1;
+    do {
+      final response = nextUrl != null
+          ? await _dio.get(nextUrl)
+          : await _dio.get(
+              ApiEndpoints.projects,
+              queryParameters: {'limit': 500, 'page': page},
+            );
+      final data = response.data;
+      if (data is Map && data['results'] is List) {
+        all.addAll(
+          (data['results'] as List)
+              .map((e) => ProjectModel.fromJson(e as Map<String, dynamic>)),
+        );
+        final rawNext = data['next'];
+        nextUrl = (rawNext is String && rawNext.isNotEmpty) ? rawNext : null;
+        page++;
+      } else if (data is List) {
+        all.addAll(
+          data.map((e) => ProjectModel.fromJson(e as Map<String, dynamic>)),
+        );
+        break;
+      } else {
+        break;
+      }
+    } while (nextUrl != null && page <= 50);
+    return all;
   }
 
   /// 내 워크스페이스(프로젝트) 목록 조회 (/api/v1/issue-project/my_projects/)

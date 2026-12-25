@@ -31,7 +31,7 @@ final salesSearchQueryProvider = StateProvider<String>((ref) {
 /// ── 참조 데이터 비동기 프로바이더 ─────────────────────────────
 
 /// 영업 팀 목록 프로바이더
-final salesTeamsProvider = FutureProvider<List<SalesTeamModel>>((ref) async {
+final salesTeamsProvider = FutureProvider.autoDispose<List<SalesTeamModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -54,7 +54,7 @@ final salesPersonsProvider =
 });
 
 /// 수수료 정책 목록 프로바이더
-final salesPoliciesProvider = FutureProvider<List<CommissionPolicyModel>>((ref) async {
+final salesPoliciesProvider = FutureProvider.autoDispose<List<CommissionPolicyModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -65,7 +65,7 @@ final salesPoliciesProvider = FutureProvider<List<CommissionPolicyModel>>((ref) 
 });
 
 /// 프로젝트 전체 계약 목록 프로바이더 (/api/v1/simple-contract/)
-final simpleContractsProvider = FutureProvider<List<SimpleContractOption>>((ref) async {
+final simpleContractsProvider = FutureProvider.autoDispose<List<SimpleContractOption>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -77,7 +77,7 @@ final simpleContractsProvider = FutureProvider<List<SimpleContractOption>>((ref)
 
 /// 계약별 영업 매핑 데이터 프로바이더 (/api/v1/sales-contract-agent/)
 final rawContractSalesAgentsProvider =
-    FutureProvider<List<ContractSalesAgentModel>>((ref) async {
+    FutureProvider.autoDispose<List<ContractSalesAgentModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -113,7 +113,7 @@ class SalesPerformanceSummary {
 }
 
 /// 실시간 실적 KPI 집계 프로바이더
-final salesPerformanceSummaryProvider = Provider<SalesPerformanceSummary>((ref) {
+final salesPerformanceSummaryProvider = Provider.autoDispose<SalesPerformanceSummary>((ref) {
   final contractsAsync = ref.watch(simpleContractsProvider);
   final mappingsAsync = ref.watch(rawContractSalesAgentsProvider);
 
@@ -166,7 +166,7 @@ final salesPerformanceSummaryProvider = Provider<SalesPerformanceSummary>((ref) 
 
 /// ── 전체 계약 + 매핑 통합 목록 프로바이더 ─────────────────────────
 final combinedContractPerformanceProvider =
-    Provider<AsyncValue<List<CombinedContractPerformanceItem>>>((ref) {
+    Provider.autoDispose<AsyncValue<List<CombinedContractPerformanceItem>>>((ref) {
   final contractsAsync = ref.watch(simpleContractsProvider);
   final mappingsAsync = ref.watch(rawContractSalesAgentsProvider);
 
@@ -203,7 +203,7 @@ final combinedContractPerformanceProvider =
 
 /// ── 필터링된 최종 실적 목록 프로바이더 ─────────────────────────────
 final filteredContractPerformanceProvider =
-    Provider<List<CombinedContractPerformanceItem>>((ref) {
+    Provider.autoDispose<List<CombinedContractPerformanceItem>>((ref) {
   final combinedAsync = ref.watch(combinedContractPerformanceProvider);
   final items = combinedAsync.valueOrNull ?? [];
 
@@ -255,7 +255,7 @@ final filteredContractPerformanceProvider =
 // ═════════════════════════════════════════════════════════════════
 
 /// 분양 대행사 목록 프로바이더 (/api/v1/sales-agency/)
-final salesAgenciesProvider = FutureProvider<List<SalesAgencyModel>>((ref) async {
+final salesAgenciesProvider = FutureProvider.autoDispose<List<SalesAgencyModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -278,7 +278,10 @@ final orgDutyFilterProvider = StateProvider<String>((ref) {
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
 }); // '': 전체
-final orgStatusFilterProvider = StateProvider<String>((ref) => '1'); // '1': 재직 우선
+final orgStatusFilterProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return '1';
+}); // '1': 재직 우선
 final orgSearchQueryProvider = StateProvider<String>((ref) {
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
@@ -372,7 +375,7 @@ final filteredOrgPersonsProvider =
 // ═════════════════════════════════════════════════════════════════
 
 /// 공급 차수 목록 프로바이더 (/api/v1/order-group/)
-final orderGroupsProvider = FutureProvider<List<OrderGroupOption>>((ref) async {
+final orderGroupsProvider = FutureProvider.autoDispose<List<OrderGroupOption>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -383,7 +386,7 @@ final orderGroupsProvider = FutureProvider<List<OrderGroupOption>>((ref) async {
 });
 
 /// 유니트 타입 목록 프로바이더 (/api/v1/type/)
-final unitTypesProvider = FutureProvider<List<UnitTypeOption>>((ref) async {
+final unitTypesProvider = FutureProvider.autoDispose<List<UnitTypeOption>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -402,7 +405,10 @@ final policyUnitTypeFilterProvider = StateProvider<int?>((ref) {
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return null;
 });
-final policyActiveFilterProvider = StateProvider<String>((ref) => 'true'); // 'true': 활성, '': 전체, 'false': 비활성
+final policyActiveFilterProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return 'true';
+}); // 'true': 활성, '': 전체, 'false': 비활성
 final policySearchQueryProvider = StateProvider<String>((ref) {
   ref.watch(selectedRealEstateProjectProvider.select((p) => p?.realProjectId));
   return '';
@@ -489,7 +495,7 @@ final filteredSalesPoliciesProvider = Provider<List<CommissionPolicyModel>>((ref
 
 /// 수수료 정산 회차 목록 프로바이더 (/api/v1/sales-settlement-period/)
 final settlementPeriodsProvider =
-    FutureProvider<List<SettlementPeriodModel>>((ref) async {
+    FutureProvider.autoDispose<List<SettlementPeriodModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);
@@ -506,7 +512,7 @@ final selectedPeriodIdProvider = StateProvider<int?>((ref) {
 });
 
 /// 현재 선택된 정산 회차 객체 프로바이더
-final currentSettlementPeriodProvider = Provider<SettlementPeriodModel?>((ref) {
+final currentSettlementPeriodProvider = Provider.autoDispose<SettlementPeriodModel?>((ref) {
   final periods = ref.watch(settlementPeriodsProvider).valueOrNull ?? [];
   final selectedId = ref.watch(selectedPeriodIdProvider);
 
@@ -519,7 +525,7 @@ final currentSettlementPeriodProvider = Provider<SettlementPeriodModel?>((ref) {
 
 /// 선택된 회차의 개인별 수수료 지급 명세 목록 프로바이더 (/api/v1/sales-payout/)
 final commissionPayoutsProvider =
-    FutureProvider<List<CommissionPayoutModel>>((ref) async {
+    FutureProvider.autoDispose<List<CommissionPayoutModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final currentPeriod = ref.watch(currentSettlementPeriodProvider);
@@ -531,7 +537,7 @@ final commissionPayoutsProvider =
 
 /// 선택된 회차의 대행사 수수료 지급 명세 목록 프로바이더 (/api/v1/sales-agency-payout/)
 final agencyPayoutsProvider =
-    FutureProvider<List<AgencyPayoutModel>>((ref) async {
+    FutureProvider.autoDispose<List<AgencyPayoutModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final currentPeriod = ref.watch(currentSettlementPeriodProvider);
@@ -557,7 +563,7 @@ final settlementPayStatusFilterProvider = StateProvider<String>((ref) {
 
 /// ── 필터링된 개인별 수수료 지급 명세 목록 프로바이더 ─────────────────
 final filteredCommissionPayoutsProvider =
-    Provider<List<CommissionPayoutModel>>((ref) {
+    Provider.autoDispose<List<CommissionPayoutModel>>((ref) {
   final payouts = ref.watch(commissionPayoutsProvider).valueOrNull ?? [];
   final query = ref.watch(settlementSearchQueryProvider).trim().toLowerCase();
   final dutyFilter = ref.watch(settlementDutyFilterProvider);
@@ -597,7 +603,7 @@ final payoutTabPeriodIdProvider = StateProvider<int?>((ref) {
 });
 
 /// 지급 관리 전용 현재 선택 회차 프로바이더
-final currentPayoutPeriodProvider = Provider<SettlementPeriodModel?>((ref) {
+final currentPayoutPeriodProvider = Provider.autoDispose<SettlementPeriodModel?>((ref) {
   final periods = ref.watch(settlementPeriodsProvider).valueOrNull ?? [];
   final selectedId = ref.watch(payoutTabPeriodIdProvider);
 
@@ -612,7 +618,7 @@ final currentPayoutPeriodProvider = Provider<SettlementPeriodModel?>((ref) {
 
 /// 지급 관리 탭의 개인별 수수료 지급 명세 목록 프로바이더
 final payoutTabPayoutsProvider =
-    FutureProvider<List<CommissionPayoutModel>>((ref) async {
+    FutureProvider.autoDispose<List<CommissionPayoutModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final currentPeriod = ref.watch(currentPayoutPeriodProvider);
@@ -662,7 +668,7 @@ class PayoutStatusSummaryModel {
   });
 }
 
-final payoutTabSummaryProvider = Provider<PayoutStatusSummaryModel>((ref) {
+final payoutTabSummaryProvider = Provider.autoDispose<PayoutStatusSummaryModel>((ref) {
   final payouts = ref.watch(payoutTabPayoutsProvider).valueOrNull ?? [];
   if (payouts.isEmpty) return const PayoutStatusSummaryModel();
 
@@ -692,7 +698,7 @@ final payoutTabSummaryProvider = Provider<PayoutStatusSummaryModel>((ref) {
 
 /// ── 필터링된 지급 명세 목록 프로바이더 ───────────────────────────
 final payoutTabFilteredListProvider =
-    Provider<List<CommissionPayoutModel>>((ref) {
+    Provider.autoDispose<List<CommissionPayoutModel>>((ref) {
   final payouts = ref.watch(payoutTabPayoutsProvider).valueOrNull ?? [];
   final query = ref.watch(payoutTabSearchQueryProvider).trim().toLowerCase();
   final statusFilter = ref.watch(payoutTabStatusFilterProvider);
@@ -735,7 +741,7 @@ final salesPersonDocumentsProvider = FutureProvider.autoDispose
 
 /// ── 지급 탭 전용 대행사 지급 명세 프로바이더 ────────────────────────
 final payoutTabAgencyPayoutsProvider =
-    FutureProvider<List<AgencyPayoutModel>>((ref) async {
+    FutureProvider.autoDispose<List<AgencyPayoutModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final currentPeriod = ref.watch(currentPayoutPeriodProvider);
@@ -746,7 +752,10 @@ final payoutTabAgencyPayoutsProvider =
 });
 
 /// 지급 탭: 개인('person') vs 대행사('agency') 서브 모드
-final payoutTabModeProvider = StateProvider<String>((ref) => 'person');
+final payoutTabModeProvider = StateProvider<String>((ref) {
+  ref.watch(authSessionVersionProvider);
+  return 'person';
+});
 
 /// 지급 탭 대행사 상태 필터
 final payoutTabAgencyStatusFilterProvider = StateProvider<String>((ref) {
@@ -762,7 +771,7 @@ final payoutTabAgencySearchQueryProvider = StateProvider<String>((ref) {
 
 /// 지급 탭 필터링된 대행사 지급 목록
 final payoutTabFilteredAgencyPayoutsProvider =
-    Provider<List<AgencyPayoutModel>>((ref) {
+    Provider.autoDispose<List<AgencyPayoutModel>>((ref) {
   final list = ref.watch(payoutTabAgencyPayoutsProvider).valueOrNull ?? [];
   final statusFilter = ref.watch(payoutTabAgencyStatusFilterProvider);
   final query = ref.watch(payoutTabAgencySearchQueryProvider).trim().toLowerCase();
@@ -800,7 +809,7 @@ class AgencyPayoutSummaryModel {
   });
 }
 
-final payoutTabAgencySummaryProvider = Provider<AgencyPayoutSummaryModel>((ref) {
+final payoutTabAgencySummaryProvider = Provider.autoDispose<AgencyPayoutSummaryModel>((ref) {
   final list = ref.watch(payoutTabAgencyPayoutsProvider).valueOrNull ?? [];
   if (list.isEmpty) return const AgencyPayoutSummaryModel();
 
@@ -828,7 +837,7 @@ final payoutTabAgencySummaryProvider = Provider<AgencyPayoutSummaryModel>((ref) 
 
 /// 프로젝트별 수수료 환수 목록 프로바이더
 final projectClawbacksProvider =
-    FutureProvider<List<CommissionClawbackModel>>((ref) async {
+    FutureProvider.autoDispose<List<CommissionClawbackModel>>((ref) async {
   ref.watch(authSessionVersionProvider);
   if (!ref.watch(isAuthenticatedProvider)) return [];
   final selectedProject = ref.watch(selectedRealEstateProjectProvider);

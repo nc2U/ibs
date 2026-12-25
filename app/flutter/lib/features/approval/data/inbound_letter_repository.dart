@@ -5,6 +5,7 @@ import 'package:path_provider/path_provider.dart';
 import '../../../core/api/api_client.dart';
 import '../../../core/constants/api_endpoints.dart';
 import '../../../core/providers/dio_provider.dart';
+import '../../../core/utils/temp_file_utils.dart';
 import 'models/inbound_letter_model.dart';
 
 final inboundLetterRepositoryProvider = Provider<InboundLetterRepository>((ref) {
@@ -65,11 +66,19 @@ class InboundLetterRepository {
     }
 
     final rawNumber = receiptNumber.trim().isNotEmpty ? receiptNumber.trim() : '수신공문_$id';
-    final sanitizedNumber = rawNumber
-        .replaceAll('..', '_')
-        .replaceAll(RegExp(r'[\\/:*?"<>|\s]+'), '_');
+    final sanitizedNumber = sanitizeTempFilename(rawNumber, fallback: '수신공문_$id')
+        .replaceAll(RegExp(r'\s+'), '_');
+    final urlPath = Uri.tryParse(scanUrl)?.path ?? '';
+    final dotIdx = urlPath.lastIndexOf('.');
+    final rawExt = (dotIdx >= 0 && dotIdx < urlPath.length - 1)
+        ? urlPath.substring(dotIdx).toLowerCase()
+        : '.pdf';
+    final ext = const {'.pdf', '.png', '.jpg', '.jpeg', '.webp', '.tif', '.tiff'}
+            .contains(rawExt)
+        ? rawExt
+        : '.pdf';
     final tempDir = await getTemporaryDirectory();
-    final targetPath = '${tempDir.path}/${sanitizedNumber}_scan.pdf';
+    final targetPath = buildTempDocPath(tempDir, '${sanitizedNumber}_scan$ext');
     final targetFile = File(targetPath);
 
     try {

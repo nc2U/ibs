@@ -1,8 +1,12 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:intl/intl.dart';
 import 'package:mobile_ibs/core/services/share_helper.dart';
+import 'package:mobile_ibs/core/utils/temp_file_utils.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import '../../data/models/sales_models.dart';
 
@@ -69,18 +73,28 @@ class BankingCsvHelper {
         csvBuffer.writeln(row.join(','));
       }
 
-      final cleanTitle = periodTitle.replaceAll(RegExp(r'[\\/:*?"<>|\s]'), '_');
+      final cleanTitle = sanitizeTempFilename(periodTitle, fallback: '정산')
+          .replaceAll(RegExp(r'\s+'), '_');
       final dateStr = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
       final fileName = '은행이체명세_${cleanTitle}_$dateStr.csv';
       final bytes = Uint8List.fromList(utf8.encode(csvBuffer.toString()));
 
-      final xFile = XFile.fromData(
-        bytes,
-        name: fileName,
-        mimeType: 'text/csv',
-      );
+      final XFile xFile;
+      if (kIsWeb) {
+        xFile = XFile.fromData(
+          bytes,
+          name: fileName,
+          mimeType: 'text/csv',
+        );
+      } else {
+        final tempDir = await getTemporaryDirectory();
+        final filePath = buildTempDocPath(tempDir, fileName);
+        final file = File(filePath);
+        await file.writeAsBytes(bytes, flush: true);
+        xFile = XFile(filePath, mimeType: 'text/csv');
+      }
 
-      final box = context.findRenderObject() as RenderBox?;
+      final box = context.mounted ? context.findRenderObject() as RenderBox? : null;
       final origin = box != null && box.hasSize ? box.localToGlobal(Offset.zero) & box.size : null;
 
       if (!context.mounted) return;

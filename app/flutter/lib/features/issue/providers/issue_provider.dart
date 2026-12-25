@@ -44,6 +44,7 @@ class IssueListNotifier extends AsyncNotifier<IssueListState> {
     if (current == null || !current.hasMore || current.isLoadingMore) return;
 
     final filter = ref.read(issueFilterProvider);
+    final session = ref.read(authSessionVersionProvider);
     state = AsyncData(current.copyWith(isLoadingMore: true, loadMoreFailed: false));
 
     try {
@@ -52,7 +53,10 @@ class IssueListNotifier extends AsyncNotifier<IssueListState> {
           .read(issueRepositoryProvider)
           .fetchIssues(filter.copyWith(page: nextPage));
 
-      if (ref.read(issueFilterProvider) != filter) return;
+      if (ref.read(authSessionVersionProvider) != session ||
+          ref.read(issueFilterProvider) != filter) {
+        return;
+      }
 
       final latest = state.valueOrNull ?? current;
       state = AsyncData(latest.copyWith(
@@ -63,7 +67,10 @@ class IssueListNotifier extends AsyncNotifier<IssueListState> {
         loadMoreFailed: false,
       ));
     } catch (_) {
-      if (ref.read(issueFilterProvider) != filter) return;
+      if (ref.read(authSessionVersionProvider) != session ||
+          ref.read(issueFilterProvider) != filter) {
+        return;
+      }
       final latest = state.valueOrNull ?? current;
       state = AsyncData(latest.copyWith(
         isLoadingMore: false,
@@ -87,12 +94,16 @@ class IssueListNotifier extends AsyncNotifier<IssueListState> {
   /// 새로고침 (pull-to-refresh) - 화면 깜빡임 없이 기존 데이터 유지
   Future<void> refresh() async {
     final filter = ref.read(issueFilterProvider);
+    final session = ref.read(authSessionVersionProvider);
     try {
       final resp = await ref
           .read(issueRepositoryProvider)
           .fetchIssues(filter.copyWith(page: 1));
 
-      if (ref.read(issueFilterProvider) != filter) return;
+      if (ref.read(authSessionVersionProvider) != session ||
+          ref.read(issueFilterProvider) != filter) {
+        return;
+      }
 
       state = AsyncData(IssueListState(
         items: resp.results,
@@ -158,6 +169,10 @@ class IssueDetailNotifier
     extends AutoDisposeFamilyAsyncNotifier<IssueModel, int> {
   @override
   Future<IssueModel> build(int id) async {
+    ref.watch(authSessionVersionProvider);
+    if (!ref.watch(isAuthenticatedProvider)) {
+      throw StateError('인증이 필요합니다.');
+    }
     return ref.read(issueRepositoryProvider).fetchIssueDetail(id);
   }
 
@@ -295,6 +310,8 @@ class IssueLogNotifier
     extends AutoDisposeFamilyAsyncNotifier<List<IssueLogEntryModel>, int> {
   @override
   Future<List<IssueLogEntryModel>> build(int issueId) async {
+    ref.watch(authSessionVersionProvider);
+    if (!ref.watch(isAuthenticatedProvider)) return const [];
     return ref.read(issueRepositoryProvider).fetchIssueLogs(issueId);
   }
 

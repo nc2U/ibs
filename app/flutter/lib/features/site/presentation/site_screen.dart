@@ -96,6 +96,7 @@ class _SiteScreenState extends ConsumerState<SiteScreen> {
     // ── 🔄 프로젝트 변경 감지 리스너 ──
     ref.listen(selectedRealEstateProjectProvider, (previous, next) {
       if (previous?.realProjectId != next?.realProjectId) {
+        _debounceTimer?.cancel();
         _resetAllFiltersAndSearch();
       }
     });

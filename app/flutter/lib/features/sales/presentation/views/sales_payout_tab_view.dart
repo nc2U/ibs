@@ -62,6 +62,13 @@ class _SalesPayoutTabViewState extends ConsumerState<SalesPayoutTabView> {
   }
 
   Future<void> _handleCompletePeriod(SettlementPeriodModel period) async {
+    final slug = ref.read(selectedRealEstateProjectProvider)?.slug;
+    if (!ref.canOnce(Perm.salesPayout, projectSlug: slug)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('회차 지급 종결 권한(sales.payout)이 없습니다.')),
+      );
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -286,6 +293,14 @@ class _SalesPayoutTabViewState extends ConsumerState<SalesPayoutTabView> {
 
   @override
   Widget build(BuildContext context) {
+    ref.listen(selectedRealEstateProjectProvider, (previous, next) {
+      if (previous?.realProjectId != next?.realProjectId) {
+        _payoutDebounceTimer?.cancel();
+        _payoutAgencyDebounceTimer?.cancel();
+        _payoutSearchController.clear();
+        _payoutAgencySearchController.clear();
+      }
+    });
     final periodsAsync = ref.watch(settlementPeriodsProvider);
     final currentPeriod = ref.watch(currentPayoutPeriodProvider);
     final payoutsAsync = ref.watch(payoutTabPayoutsProvider);
@@ -886,28 +901,29 @@ class _SalesPayoutTabViewState extends ConsumerState<SalesPayoutTabView> {
                 ),
               ),
 
-              // [은행 이체용 CSV 공유] 버튼
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: const Color(0xFF10B981),
-                  side: const BorderSide(color: Color(0xFF10B981), width: 0.8),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  minimumSize: Size.zero,
+              // [은행 이체용 CSV 공유] 버튼 (지급/정산 권한 보유 시 노출)
+              if (canPayout || ref.can(Perm.salesSettle, projectSlug: project.slug))
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: const Color(0xFF10B981),
+                    side: const BorderSide(color: Color(0xFF10B981), width: 0.8),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    minimumSize: Size.zero,
+                  ),
+                  icon: const Icon(Icons.file_download_outlined, size: 14),
+                  label: const Text('이체 CSV', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
+                  onPressed: () {
+                    final targets = selectedIds.isNotEmpty
+                        ? filteredList.where((p) => selectedIds.contains(p.id)).toList()
+                        : filteredList;
+                    BankingCsvHelper.exportAndShareCsv(
+                      context: context,
+                      payouts: targets,
+                      periodTitle: currentPeriod?.title ?? '수수료지급',
+                    );
+                  },
                 ),
-                icon: const Icon(Icons.file_download_outlined, size: 14),
-                label: const Text('이체 CSV', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
-                onPressed: () {
-                  final targets = selectedIds.isNotEmpty
-                      ? filteredList.where((p) => selectedIds.contains(p.id)).toList()
-                      : filteredList;
-                  BankingCsvHelper.exportAndShareCsv(
-                    context: context,
-                    payouts: targets,
-                    periodTitle: currentPeriod?.title ?? '수수료지급',
-                  );
-                },
-              ),
             ],
           ),
 

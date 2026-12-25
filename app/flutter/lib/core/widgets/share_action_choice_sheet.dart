@@ -300,8 +300,8 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                 bgColor: context.colors.bgPrimary,
                 onTap: () {
                   final navContext = rootNavigatorKey.currentContext ?? context;
-                  // 문서 등록 권한 검증 (pop 이전에 ref 사용)
-                  if (!ref.canOnce(Perm.docsCreate)) {
+                  // 문서 등록 권한 검증 (pop 이전에 ref 사용, 전역 권한 기준)
+                  if (!ref.canOnce(Perm.docsCreate, global: true)) {
                     Navigator.pop(context, 'handover');
                     ScaffoldMessenger.of(navContext).showSnackBar(
                       const SnackBar(
@@ -349,8 +349,8 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                 enabled: hasFiles,
                 onTap: () {
                   final navContext = rootNavigatorKey.currentContext ?? context;
-                  // 회의 파일 첨부(create) 권한 검증 (MeetingFileViewSet.create는 meeting.update 필수)
-                  if (!ref.canOnce(Perm.meetingUpdate)) {
+                  // 회의 파일 첨부(create) 권한 검증 (MeetingFileViewSet.create는 meeting.update 필수, 전역 권한 기준)
+                  if (!ref.canOnce(Perm.meetingUpdate, global: true)) {
                     Navigator.pop(context, 'handover');
                     ScaffoldMessenger.of(navContext).showSnackBar(
                       const SnackBar(
@@ -387,8 +387,8 @@ class _ShareActionChoiceSheetState extends ConsumerState<ShareActionChoiceSheet>
                 enabled: hasFiles,
                 onTap: () {
                   final navContext = rootNavigatorKey.currentContext ?? context;
-                  // 업무 파일 첨부(create) 권한 검증 (IssueFileViewSet.create는 issue.update 필수)
-                  if (!ref.canOnce(Perm.issueUpdate)) {
+                  // 업무 파일 첨부(create) 권한 검증 (IssueFileViewSet.create는 issue.update 필수, 전역 권한 기준)
+                  if (!ref.canOnce(Perm.issueUpdate, global: true)) {
                     Navigator.pop(context, 'handover');
                     ScaffoldMessenger.of(navContext).showSnackBar(
                       const SnackBar(
