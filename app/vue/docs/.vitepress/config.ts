@@ -88,6 +88,7 @@ export default withMermaid(
             { text: 'IBS란?', link: '/' },
             { text: '시작하기', link: '/intro/getting-started' },
             { text: '대시보드', link: '/intro/dashboard' },
+            { text: '알림 및 Slack 연동', link: '/intro/notifications' },
           ],
         },
         {
