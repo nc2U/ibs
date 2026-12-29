@@ -276,7 +276,7 @@ export default withMermaid(
       ],
       socialLinks: [
         { icon: 'github', link: 'https://github.com/nc2U/ibs' },
-        { icon: 'slack', link: 'https://br-on.slack.com' },
+        { icon: 'slack', link: 'https://dyibs.slack.com' },
       ],
       editLink: {
         pattern: 'https://github.com/nc2U/ibs/blob/master/app/vue/docs/:path',
