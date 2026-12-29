@@ -39,7 +39,7 @@ flowchart LR
 | **문서·소송** | 소송 사건 | 워크스페이스명, 법원·기관, 사건번호, 사건명, 등록·편집자 |
 
 ::: tip 📸 실제 화면 안내
-*관리자 참고: 사내 Slack 채널에 수신된 실제 알림 카드 캡처 이미지를 `./images/slack-notification.png` 경로에 등록한 후 이미지 삽입 태그(`![Slack 자동 알림 카드 예시](./images/slack-notification.png)`)를 추가해 주세요.*
+![Slack 자동 알림 카드 예시](./images/slack-notification.png)
 :::
 
 ### Slack 알림 카드 읽는 법
