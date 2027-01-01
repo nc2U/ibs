@@ -1,5 +1,6 @@
 import sys
 
+from django.conf import settings
 from django.shortcuts import render, redirect
 from django.views import generic
 
@@ -35,6 +36,21 @@ def install_check(request):
         return render(request, 'base-vue.html')
     else:
         return redirect('/install/')
+
+
+class PrivacyPolicyView(generic.TemplateView):
+    """공개 개인정보처리방침 페이지 — DOMAIN_HOST 환경 변수를 동적으로 주입"""
+    template_name = 'privacy.html'
+
+    def get_context_data(self, **kwargs):
+        context = super().get_context_data(**kwargs)
+        domain_host = (getattr(settings, 'DOMAIN_HOST', '') or '').strip().rstrip('/')
+        if not domain_host:
+            domain_host = self.request.build_absolute_uri('/').rstrip('/')
+        elif not domain_host.startswith(('http://', 'https://')):
+            domain_host = f'https://{domain_host}'
+        context['domain_host'] = domain_host
+        return context
 
 
 class CustomHandler404(generic.View):

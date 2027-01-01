@@ -1082,11 +1082,23 @@ class MobileAppProductionEndpointsTest(TestCase):
         cache.clear()
 
     def test_privacy_policy_page_public(self):
-        res = self.client.get('/privacy/')
+        from django.test import override_settings
+
+        with override_settings(DOMAIN_HOST='https://ibs.dyibs.com'):
+            res = self.client.get('/privacy/')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
         content = res.content.decode('utf-8')
         self.assertIn('개인정보처리방침', content)
         self.assertIn('IBS 웍스', content)
+        self.assertIn('<a href="https://ibs.dyibs.com">https://ibs.dyibs.com</a>', content)
+
+        with override_settings(DOMAIN_HOST='https://dev.dyibs.com/'):
+            res_dev = self.client.get('/privacy/')
+        self.assertEqual(res_dev.status_code, status.HTTP_200_OK)
+        self.assertIn(
+            '<a href="https://dev.dyibs.com">https://dev.dyibs.com</a>',
+            res_dev.content.decode('utf-8'),
+        )
 
     def test_app_version_endpoint_public_and_ignores_invalid_token(self):
         self.client.credentials(HTTP_AUTHORIZATION='Bearer invalid.expired.token')
