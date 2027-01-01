@@ -11,6 +11,9 @@ concurrency:
   group: ibs-dev-deployment
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   sync:
     name: Sync Prod to Dev
@@ -121,7 +124,7 @@ jobs:
               if [ -n "$PRIMARY_POD" ]; then
                 LAST_PRIMARY_POD="$PRIMARY_POD"
                 if ERR_MSG=$(kubectl exec -n ibs-dev "$PRIMARY_POD" -c postgres -- psql -v ON_ERROR_STOP=1 -U postgres -d ibs -c \
-                  "DO \$\$ BEGIN IF to_regclass('ibs.contract_contractor_sensitive_info') IS NOT NULL THEN TRUNCATE TABLE ibs.contract_contractor_sensitive_info; END IF; END \$\$;" 2>&1); then
+                  "DO \$\$ DECLARE r RECORD; BEGIN FOR r IN SELECT schemaname, tablename FROM pg_tables WHERE tablename = 'contract_contractor_sensitive_info' LOOP EXECUTE format('TRUNCATE TABLE %I.%I', r.schemaname, r.tablename); END LOOP; END \$\$;" 2>&1); then
                   SANITIZED=true
                   break
                 else

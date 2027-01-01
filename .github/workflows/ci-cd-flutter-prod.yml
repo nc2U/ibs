@@ -20,6 +20,9 @@ concurrency:
   group: flutter-prod-deployment
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   guard:
     name: Enforce Production Branch Guard
@@ -129,6 +132,7 @@ jobs:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_JSON_KEY }}
           packageName: com.dyibs.mobileibs
           releaseFiles: app/flutter/build/app/outputs/bundle/release/app-release.aab
+          mappingFile: app/flutter/build/app/outputs/mapping/release/mapping.txt
           track: ${{ inputs.track }}
           status: completed
           whatsNewDirectory: app/flutter/distribution/whatsnew

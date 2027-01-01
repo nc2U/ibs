@@ -22,6 +22,9 @@ concurrency:
   group: ibs-${{ inputs.target_env }}-deployment
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   guard:
     name: Enforce Environment Branch Guard
@@ -111,18 +114,21 @@ jobs:
             fi
             cd "${CICD_BASE}/${{ inputs.target_env }}/deploy/helm/scripts"
 
+            if [ ! -f "${{ env.DEPLOY_SCRIPT }}" ]; then
+              echo "❌ ERROR: Deploy script not found: ${PWD}/${{ env.DEPLOY_SCRIPT }}"
+              exit 1
+            fi
+
             IMAGE_TAG="${{ env.SHA_TAG }}" bash "${{ env.DEPLOY_SCRIPT }}"
 
             echo "🔄 [1/2] Restarting Nginx pods..."
             kubectl rollout restart deployment/nginx -n ${{ env.ENV_NAMESPACE }}
             kubectl rollout status deployment/nginx -n ${{ env.ENV_NAMESPACE }} --timeout=5m
 
-            echo "🔄 [2/2] Restarting Web & Celery pods..."
-            kubectl rollout restart deployment/web -n ${{ env.ENV_NAMESPACE }}
-            kubectl rollout restart deployment/web-celery -n ${{ env.ENV_NAMESPACE }}
+            echo "⏳ [2/2] Waiting for Web & Celery rollout completion (triggered by new IMAGE_TAG)..."
             kubectl rollout status deployment/web -n ${{ env.ENV_NAMESPACE }} --timeout=5m
             kubectl rollout status deployment/web-celery -n ${{ env.ENV_NAMESPACE }} --timeout=5m
-            echo "✅ Force Rebuild & Rollout Restart Completed Successfully!"
+            echo "✅ Force Rebuild & Rollout Completed Successfully!"
 
       - name: Send Slack notification
         if: always()

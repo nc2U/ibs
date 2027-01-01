@@ -25,6 +25,9 @@ concurrency:
   group: manual-db-backup-${{ inputs.target_env }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   backup:
     name: Manual CNPG Backup

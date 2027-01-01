@@ -31,6 +31,9 @@ concurrency:
   group: ci-verify-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   changes:
     name: Detect changed stacks
@@ -179,7 +182,7 @@ jobs:
       - uses: pnpm/action-setup@v4
         name: Install pnpm
         with:
-          version: 11
+          version: 12
           run_install: false
 
       - name: Get pnpm store directory

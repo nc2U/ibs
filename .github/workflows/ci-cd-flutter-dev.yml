@@ -12,6 +12,9 @@ concurrency:
   group: flutter-dev-deployment
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Verify Flutter
@@ -54,6 +57,31 @@ jobs:
           fi
           printf '%s\n' "$FLUTTER_ENV" > .env
           python3 setup_env.py
+
+      - name: Setup Android Keystore & Signing
+        working-directory: app/flutter/android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Required Android signing secret '${var}' is empty."
+              exit 1
+            fi
+          done
+          KEYSTORE_PATH="$RUNNER_TEMP/upload-keystore.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          cat <<EOF > key.properties
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=$KEYSTORE_PATH
+          EOF
+          chmod 600 "$KEYSTORE_PATH" key.properties
 
       - name: Install Dependencies
         working-directory: app/flutter

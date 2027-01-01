@@ -8,6 +8,9 @@ concurrency:
   group: ibs-dev-deployment
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 env:
   REGISTRY: docker.io
   IMAGE_NAME: nc2u/django
@@ -96,7 +99,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
-          version: 11
+          version: 12
           run_install: false
 
       - name: Install Vue dependencies
@@ -171,8 +174,10 @@ jobs:
               exit 1
             fi
             cd "${CICD_BASE}/dev/app/django/static"
-            ln -sfn dist_${{ steps.meta.outputs.build_timestamp }} dist
-            echo "Symlink created: dist -> dist_${{ steps.meta.outputs.build_timestamp }}"
+            NEW_BUILD="dist_${{ steps.meta.outputs.build_timestamp }}"
+            ln -sfn "$NEW_BUILD" "dist.tmp.$$"
+            mv -Tf "dist.tmp.$$" dist
+            echo "Symlink atomically created: dist -> $NEW_BUILD"
             ls -la
 
       # Step 5: Deploy infrastructure with Helm

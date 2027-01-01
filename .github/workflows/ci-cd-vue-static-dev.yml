@@ -15,6 +15,9 @@ concurrency:
   group: ibs-dev-deployment
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Verify Vue
@@ -45,7 +48,7 @@ jobs:
       - uses: pnpm/action-setup@v4
         name: Install pnpm
         with:
-          version: 11
+          version: 12
           run_install: false
 
       # pnpm store 경로 설정
@@ -125,6 +128,16 @@ jobs:
           echo "  - index.html: $(wc -c < index.html) bytes"
           echo "  - Total assets: $(find assets -type f | wc -l) files"
           echo "  - Total size: $(du -sh assets | cut -f1)"
+
+      # SCP 업로드 전 CICD_PATH 빈 값 방지
+      - name: Validate CICD_PATH secret
+        env:
+          CICD_PATH: ${{ secrets.CICD_PATH }}
+        run: |
+          if [ -z "$CICD_PATH" ]; then
+            echo "::error::CICD_PATH secret is empty"
+            exit 1
+          fi
 
       # 새 빌드만 업로드 (전체 static이 아닌)
       - name: Upload new build to server
