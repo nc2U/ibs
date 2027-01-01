@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_crashlytics/firebase_crashlytics.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:intl/date_symbol_data_local.dart';
 import 'core/providers/theme_provider.dart';
@@ -21,11 +22,14 @@ Future<void> main() async {
   // ── 전역 런타임 에러 바운더리 (Crash Shield & 로깅) ──────────────────────
   FlutterError.onError = (details) {
     FlutterError.presentError(details);
-    _reportError('FlutterError', details.exception, details.stack);
+    if (!kIsWeb && Firebase.apps.isNotEmpty) {
+      FirebaseCrashlytics.instance.recordFlutterFatalError(details);
+    }
+    _reportError('FlutterError', details.exception, details.stack, sendRemote: false);
   };
 
   PlatformDispatcher.instance.onError = (error, stack) {
-    _reportError('PlatformDispatcher', error, stack);
+    _reportError('PlatformDispatcher', error, stack, fatal: true);
     return true; // 에러 흡수 및 비정상 프로세스 강제 종료 방지
   };
 
@@ -89,15 +93,24 @@ Future<void> _initFirebase() async {
     if (Firebase.apps.isEmpty) {
       await Firebase.initializeApp();
     }
+    if (!kIsWeb) {
+      await FirebaseCrashlytics.instance
+          .setCrashlyticsCollectionEnabled(!kDebugMode);
+    }
     FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
   } catch (e, stack) {
     _reportError('Firebase init failed', e, stack);
   }
 }
 
-/// 에러 보고 단일 진입점. 릴리스에서도 로그가 남도록 developer.log 사용.
-/// TODO: 원격 에러 수집(Crashlytics/Sentry 등) 도입 시 이곳에서 전송.
-void _reportError(String tag, Object error, StackTrace? stack) {
+/// 에러 보고 단일 진입점. 릴리스/프로파일 환경에서 Firebase Crashlytics로 원격 전송.
+void _reportError(
+  String tag,
+  Object error,
+  StackTrace? stack, {
+  bool fatal = false,
+  bool sendRemote = true,
+}) {
   developer.log(
     '🚨 [$tag] $error',
     name: 'IBS',
@@ -105,6 +118,14 @@ void _reportError(String tag, Object error, StackTrace? stack) {
     stackTrace: stack,
     level: 1000,
   );
+  if (sendRemote && !kIsWeb && Firebase.apps.isNotEmpty) {
+    FirebaseCrashlytics.instance.recordError(
+      error,
+      stack,
+      reason: tag,
+      fatal: fatal,
+    );
+  }
 }
 
 class IBSApp extends ConsumerWidget {
