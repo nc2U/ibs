@@ -13,7 +13,8 @@ overrides:
   brace-expansion: 1.1.21
   nanoid: '>=3.3.17'
   fast-uri: '>=3.1.8'
-  js-yaml: 4.3.2
+  # js-yaml < 4.3.3: complex-key alias fan-out DoS (Dependabot #418) → 4.3.3+ (4.x) 로 고정
+  js-yaml: '>=4.3.3 <5.0.0'
   joi: ">=18.2.9"
   vite: '>=7.3.7 <8.0.0'
   katex: '>=0.18.2'
