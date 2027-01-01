@@ -111,7 +111,7 @@ class AuthService {
     try {
       final label = await BiometricService.getBiometricLabel();
       final bioResult = await BiometricService.authenticate(
-        reason: 'IBS 워크스페이스 로그인을 위해 $label 본인 인증을 진행합니다.',
+        reason: 'IBS 웍스 로그인을 위해 $label 본인 인증을 진행합니다.',
         forceAuth: true,
       );
 

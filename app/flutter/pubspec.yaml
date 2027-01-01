@@ -1,5 +1,5 @@
 name: mobile_ibs
-description: "A new Flutter project."
+description: "IBS 웍스 — (주)대영아이비에스 업무·프로젝트·전자결재 통합 모바일 앱"
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -76,6 +76,7 @@ dependencies:
   markdown: ^7.3.0
   connectivity_plus: ^6.1.4
   material_ui: ^1.11.0
+  package_info_plus: ^9.0.1
 
 dev_dependencies:
   flutter_test:

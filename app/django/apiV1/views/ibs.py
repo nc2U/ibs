@@ -1,5 +1,6 @@
 import copy
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django_filters import DateFilter, BooleanFilter
@@ -8,6 +9,7 @@ from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
+from rest_framework.views import APIView
 
 from company.models import Staff
 from ibs.models import (
@@ -215,4 +217,39 @@ class CompanyPhilosophyViewSet(viewsets.ModelViewSet):
         if instance:
             return Response(self.get_serializer(instance).data)
         return Response(copy.deepcopy(DEFAULT_COMPANY_PHILOSOPHY))
+
+
+class AppVersionPublicThrottle(SimpleRateThrottle):
+    """공개 모바일 앱 버전 정책 조회 엔드포인트 전용 IP 기반 스로틀"""
+    scope = 'app_version_public'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {
+            'scope': self.scope,
+            'ident': self.get_ident(request),
+        }
+
+
+class AppVersionView(APIView):
+    """모바일 앱(IBS 웍스) 최소/권장 버전 및 스토어 주소 조회 (비인증 공개)"""
+    authentication_classes = []
+    permission_classes = [permissions.AllowAny]
+    throttle_classes = [AppVersionPublicThrottle]
+
+    def get(self, request):
+        return Response({
+            'android': {
+                'min_version': settings.MOBILE_APP_MIN_VERSION_ANDROID,
+                'latest_version': settings.MOBILE_APP_LATEST_VERSION_ANDROID,
+                'min_build': settings.MOBILE_APP_MIN_BUILD_ANDROID,
+                'store_url': settings.MOBILE_APP_STORE_URL_ANDROID,
+            },
+            'ios': {
+                'min_version': settings.MOBILE_APP_MIN_VERSION_IOS,
+                'latest_version': settings.MOBILE_APP_LATEST_VERSION_IOS,
+                'min_build': settings.MOBILE_APP_MIN_BUILD_IOS,
+                'store_url': settings.MOBILE_APP_STORE_URL_IOS,
+            },
+            'message': settings.MOBILE_APP_UPDATE_MESSAGE,
+        })
 

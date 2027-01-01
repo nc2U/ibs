@@ -100,6 +100,10 @@ abstract class ApiEndpoints {
   static const String inboundLetterSubmitApproval = '/api/v1/inbound-letter/{id}/submit_approval/';
   static const String inboundLetterAttachments    = '/api/v1/inbound-letter-attachment/';
 
+  // ── App Info & Compliance ────────────────────────
+  static const String privacyPolicy = '/privacy/';
+  static const String appVersion    = '/api/v1/app-version/';
+
   /// URL 패턴에서 {id}/{slug} 등을 실제 값으로 치환
   static String resolve(String pattern, Map<String, dynamic> params) {
     var url = pattern;

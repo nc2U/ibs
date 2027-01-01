@@ -2,15 +2,18 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:go_router/go_router.dart';
+import '../../../core/api/api_client.dart';
+import '../../../core/constants/api_endpoints.dart';
 import '../../../core/constants/app_text_styles.dart';
 import '../../../core/providers/auth_provider.dart';
 import '../../../core/router/app_router.dart';
 import '../../../core/services/biometric_service.dart';
 import '../../../core/theme/app_colors_extension.dart';
+import '../../../core/utils/url_utils.dart';
 import '../../channel/providers/company_philosophy_provider.dart';
 import '../services/auth_service.dart';
 
-/// 🔐 IBS 워크스페이스 로그인 화면
+/// 🔐 IBS 웍스 로그인 화면
 /// - 이메일/비밀번호 기반 SimpleJWT 인증
 /// - Face ID / 지문 인식 생체 간편 로그인
 /// - 아이디(이메일) 저장 옵션
@@ -293,6 +296,20 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     }
   }
 
+  Future<void> _openPrivacyPolicy() async {
+    final uri = Uri.parse('$appBaseUrl${ApiEndpoints.privacyPolicy}');
+    final opened = await launchSafeExternalUri(uri);
+    if (!opened && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('개인정보처리방침 페이지를 열 수 없습니다.'),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: context.colors.error,
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = context.isDarkMode;
@@ -323,7 +340,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
                   ),
                   const SizedBox(height: 20),
                   Text(
-                    'IBS 워크스페이스',
+                    'IBS 웍스',
                     textAlign: TextAlign.center,
                     style: AppTextStyles.h1.copyWith(color: context.colors.textPrimary),
                   ),
@@ -560,6 +577,32 @@ class _LoginPageState extends ConsumerState<LoginPage> {
                           color: context.colors.textMuted,
                         ),
                         textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 16),
+                      Text(
+                        '본 앱은 (주)대영아이비에스 임직원 및 승인된 관계자 전용입니다.\n계정 발급 및 삭제는 사내 시스템 관리자에게 문의해 주세요.',
+                        style: AppTextStyles.caption.copyWith(
+                          color: context.colors.textMuted,
+                          height: 1.45,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 6),
+                      TextButton(
+                        onPressed: _openPrivacyPolicy,
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          minimumSize: Size.zero,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        child: Text(
+                          '개인정보처리방침',
+                          style: AppTextStyles.caption.copyWith(
+                            color: context.colors.textSecond,
+                            decoration: TextDecoration.underline,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
                     ],
                   ),

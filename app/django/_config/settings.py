@@ -397,6 +397,7 @@ REST_FRAMEWORK = {
         'anon': '20/hour',
         'user': '5000/hour',
         'company_philosophy_public': '600/hour',
+        'app_version_public': '600/hour',
         'notice_sms': '60/hour',
         'notice_email': '30/hour',
     }
@@ -555,6 +556,23 @@ LOGGING = {
 # Firebase Admin SDK Configuration (FCM Push)
 FIREBASE_CREDENTIALS_BASE64 = config('FIREBASE_CREDENTIALS_BASE64', default='')
 FIREBASE_CREDENTIALS_PATH = config('FIREBASE_CREDENTIALS_PATH', default='')
+
+# Mobile App Version Policy (IBS 웍스)
+MOBILE_APP_MIN_VERSION_ANDROID = config('MOBILE_APP_MIN_VERSION_ANDROID', default='1.0.0')
+MOBILE_APP_LATEST_VERSION_ANDROID = config('MOBILE_APP_LATEST_VERSION_ANDROID', default='1.0.0')
+MOBILE_APP_MIN_BUILD_ANDROID = config('MOBILE_APP_MIN_BUILD_ANDROID', default=1, cast=int)
+MOBILE_APP_STORE_URL_ANDROID = config(
+    'MOBILE_APP_STORE_URL_ANDROID',
+    default='https://play.google.com/store/apps/details?id=com.dyibs.mobileibs',
+)
+MOBILE_APP_MIN_VERSION_IOS = config('MOBILE_APP_MIN_VERSION_IOS', default='1.0.0')
+MOBILE_APP_LATEST_VERSION_IOS = config('MOBILE_APP_LATEST_VERSION_IOS', default='1.0.0')
+MOBILE_APP_MIN_BUILD_IOS = config('MOBILE_APP_MIN_BUILD_IOS', default=1, cast=int)
+MOBILE_APP_STORE_URL_IOS = config('MOBILE_APP_STORE_URL_IOS', default='')
+MOBILE_APP_UPDATE_MESSAGE = config(
+    'MOBILE_APP_UPDATE_MESSAGE',
+    default='안정적인 서비스 이용을 위해 최신 버전의 IBS 웍스로 업데이트해 주세요.',
+)
 
 
 # OpenAPI 스키마 (drf-spectacular) - `python manage.py spectacular --file schema.yml`

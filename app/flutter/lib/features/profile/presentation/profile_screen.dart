@@ -4,6 +4,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import '../../../core/api/api_client.dart';
+import '../../../core/constants/api_endpoints.dart';
 import '../../../core/constants/app_text_styles.dart';
 import '../../../core/models/user_model.dart';
 import '../../../core/providers/auth_provider.dart';
@@ -13,6 +16,7 @@ import '../../../core/router/app_router.dart';
 import '../../../core/services/biometric_service.dart';
 import '../../../core/services/fcm_service.dart';
 import '../../../core/theme/app_colors_extension.dart';
+import '../../../core/utils/url_utils.dart';
 import '../../../core/widgets/user_avatar.dart';
 import 'change_password_screen.dart';
 import 'delegation_settings_screen.dart';
@@ -32,6 +36,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
   bool _isBiometricSupported = false;
   bool _biometricEnabled = false;
   String _biometricLabel = '생체 인증';
+  String _appVersion = '';
   late final AppLifecycleListener _lifecycleListener;
 
   @override
@@ -39,12 +44,40 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
     super.initState();
     _loadBiometricSettings();
     _loadPushSettings();
+    _loadAppVersion();
 
     // iOS/Android 시스템 설정 화면에서 알림 허용 후 앱으로 돌아왔을 때 상태 자동 갱신
     _lifecycleListener = AppLifecycleListener(
       onResume: _loadPushSettings,
       onShow: _loadPushSettings,
     );
+  }
+
+  Future<void> _loadAppVersion() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      if (mounted) {
+        setState(() {
+          _appVersion = 'v${info.version} (Build ${info.buildNumber})';
+        });
+      }
+    } catch (_) {
+      // 테스트 환경 등 플랫폼 정보 미지원 시 무시
+    }
+  }
+
+  Future<void> _openPrivacyPolicy() async {
+    final uri = Uri.parse('$appBaseUrl${ApiEndpoints.privacyPolicy}');
+    final opened = await launchSafeExternalUri(uri);
+    if (!opened && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: const Text('개인정보처리방침 페이지를 열 수 없습니다.'),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: context.colors.error,
+        ),
+      );
+    }
   }
 
   @override
@@ -223,7 +256,7 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
         shape: const RoundedRectangleBorder(borderRadius: BorderRadius.zero),
         title: Text('로그아웃', style: AppTextStyles.titleLg.copyWith(color: context.colors.textPrimary)),
         content: Text(
-          'IBS 워크스페이스에서\n로그아웃 하시겠습니까?',
+          'IBS 웍스에서\n로그아웃 하시겠습니까?',
           style: AppTextStyles.bodyMd.copyWith(color: context.colors.textSecond),
         ),
         actions: [
@@ -785,6 +818,42 @@ class _ProfileScreenState extends ConsumerState<ProfileScreen> {
               onTap: () {
                 Navigator.of(context).push(
                   MaterialPageRoute(builder: (_) => const DelegationSettingsScreen()),
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+
+            // ── 앱 정보 섹션 ──────────────────────────────────────────────────
+            const _SectionLabel(title: '앱 정보'),
+            _SettingTile(
+              leading: Icon(Icons.info_outline_rounded,
+                  color: context.colors.textSecond, size: 22),
+              title: '앱 버전',
+              subtitle: _appVersion.isNotEmpty ? _appVersion : '정보 확인 중',
+            ),
+            const _Divider(),
+            _SettingTile(
+              leading: Icon(Icons.privacy_tip_outlined,
+                  color: context.colors.textSecond, size: 22),
+              title: '개인정보처리방침',
+              subtitle: '개인정보 수집·이용 및 앱 권한 안내',
+              trailing: Icon(Icons.chevron_right_rounded,
+                  color: context.colors.textDisabled),
+              onTap: _openPrivacyPolicy,
+            ),
+            const _Divider(),
+            _SettingTile(
+              leading: Icon(Icons.description_outlined,
+                  color: context.colors.textSecond, size: 22),
+              title: '오픈소스 라이선스',
+              subtitle: '앱에 사용된 오픈소스 소프트웨어 고지',
+              trailing: Icon(Icons.chevron_right_rounded,
+                  color: context.colors.textDisabled),
+              onTap: () {
+                showLicensePage(
+                  context: context,
+                  applicationName: 'IBS 웍스',
+                  applicationVersion: _appVersion.isNotEmpty ? _appVersion : null,
                 );
               },
             ),

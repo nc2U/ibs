@@ -11,6 +11,7 @@ import 'core/router/app_router.dart';
 import 'core/services/fcm_service.dart';
 import 'core/services/network_monitor.dart';
 import 'core/theme/app_theme.dart';
+import 'core/widgets/app_update_checker.dart';
 import 'core/widgets/offline_banner.dart';
 import 'core/widgets/share_intent_listener.dart';
 
@@ -127,8 +128,10 @@ class IBSApp extends ConsumerWidget {
         // 아직 material_ui로 전환되지 않은 서드파티 위젯에 Theme/Localizations 전달
         // ignore: deprecated_member_use
         return MaterialUiCompatibilityBridge(
-          child: OfflineBanner(
-            child: ShareIntentListener(child: child ?? const SizedBox.shrink()),
+          child: AppUpdateChecker(
+            child: OfflineBanner(
+              child: ShareIntentListener(child: child ?? const SizedBox.shrink()),
+            ),
           ),
         );
       },

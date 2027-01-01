@@ -97,6 +97,7 @@ urlpatterns = [
     path('accounts/', include('allauth.urls')),
     path('logout/', custom_logout, name='custom_logout'),
     path('robots.txt', TemplateView.as_view(template_name='robots.txt', content_type='text/plain')),
+    path('privacy/', TemplateView.as_view(template_name='privacy.html'), name='privacy_policy'),
 
     path('', include('django.contrib.auth.urls')),  # 로그아웃 등 페이지 코드에 필요
     path('', install_check, name='home'),

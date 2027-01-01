@@ -253,7 +253,7 @@ class _MainShellState extends ConsumerState<MainShell> {
               const SizedBox(width: 10),
               Flexible(
                 child: Text(
-                  'IBS 워크스페이스',
+                  'IBS 웍스',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: AppTextStyles.titleMd.copyWith(

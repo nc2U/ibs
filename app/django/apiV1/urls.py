@@ -274,5 +274,6 @@ urlpatterns += [path('password-reset/', accounts.PasswordResetRequestView.as_vie
 urlpatterns += [path('password-reset-confirm/<str:user_id>/<str:token>/', accounts.PasswordResetConfirmView.as_view(),
                      name='password-reset-confirm')]
 
+urlpatterns += [path('app-version/', ibs.AppVersionView.as_view(), name='app-version')]
 urlpatterns += [path('notifications/stream/', sse.sse_notification_stream, name='notifications-stream')]
 

@@ -1067,3 +1067,49 @@ class IbsAuditHardeningRegressionTest(TestCase):
             format='json',
         )
         self.assertEqual(res_bad_item.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class MobileAppProductionEndpointsTest(TestCase):
+    """공개 개인정보처리방침(/privacy/) 및 모바일 앱 버전 정책(/api/v1/app-version/) 검증"""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.client = APIClient()
+
+    def tearDown(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def test_privacy_policy_page_public(self):
+        res = self.client.get('/privacy/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        content = res.content.decode('utf-8')
+        self.assertIn('개인정보처리방침', content)
+        self.assertIn('IBS 웍스', content)
+
+    def test_app_version_endpoint_public_and_ignores_invalid_token(self):
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer invalid.expired.token')
+        res = self.client.get('/api/v1/app-version/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertIn('android', res.data)
+        self.assertIn('ios', res.data)
+        self.assertIn('message', res.data)
+        self.assertIn('min_version', res.data['android'])
+        self.assertIn('latest_version', res.data['android'])
+        self.assertIn('min_build', res.data['android'])
+        self.assertIn('store_url', res.data['android'])
+
+    def test_app_version_endpoint_respects_settings(self):
+        from django.test import override_settings
+
+        with override_settings(
+            MOBILE_APP_MIN_VERSION_ANDROID='2.0.0',
+            MOBILE_APP_LATEST_VERSION_ANDROID='2.1.0',
+            MOBILE_APP_MIN_BUILD_ANDROID=20,
+        ):
+            res = self.client.get('/api/v1/app-version/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data['android']['min_version'], '2.0.0')
+        self.assertEqual(res.data['android']['latest_version'], '2.1.0')
+        self.assertEqual(res.data['android']['min_build'], 20)
