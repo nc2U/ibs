@@ -1084,6 +1084,7 @@ class MobileAppProductionEndpointsTest(TestCase):
     def test_privacy_policy_page_public(self):
         from django.test import override_settings
 
+        # 1. Company 미등록 시 '당사' 폴백
         with override_settings(DOMAIN_HOST='https://ibs.dyibs.com'):
             res = self.client.get('/privacy/')
         self.assertEqual(res.status_code, status.HTTP_200_OK)
@@ -1091,14 +1092,39 @@ class MobileAppProductionEndpointsTest(TestCase):
         self.assertIn('개인정보처리방침', content)
         self.assertIn('IBS 웍스', content)
         self.assertIn('<a href="https://ibs.dyibs.com">https://ibs.dyibs.com</a>', content)
+        self.assertIn('<td>당사</td>', content)
+        self.assertIn('당사(이하 "회사")는', content)
 
+        # 2. '주식회사 OOO' -> '(주)OOO' 정규화 및 dev 도메인 치환
+        c1 = Company.objects.create(name='주식회사 대영아이비에스', is_default=True)
         with override_settings(DOMAIN_HOST='https://dev.dyibs.com/'):
             res_dev = self.client.get('/privacy/')
         self.assertEqual(res_dev.status_code, status.HTTP_200_OK)
-        self.assertIn(
-            '<a href="https://dev.dyibs.com">https://dev.dyibs.com</a>',
-            res_dev.content.decode('utf-8'),
-        )
+        dev_content = res_dev.content.decode('utf-8')
+        self.assertIn('<a href="https://dev.dyibs.com">https://dev.dyibs.com</a>', dev_content)
+        self.assertIn('<td>(주)대영아이비에스</td>', dev_content)
+        self.assertIn('(주)대영아이비에스에서 제공하는', dev_content)
+        self.assertIn('(주)대영아이비에스(이하 "회사")는', dev_content)
+
+        # 3. 'OOO 주식회사' -> 'OOO(주)' 정규화 및 default 회사 우선 선택
+        c1.is_default = False
+        c1.save(update_fields=['is_default'])
+        c2 = Company.objects.create(name='한국건설 주식회사', is_default=True)
+        res_suffix = self.client.get('/privacy/')
+        self.assertEqual(res_suffix.status_code, status.HTTP_200_OK)
+        suffix_content = res_suffix.content.decode('utf-8')
+        self.assertIn('<td>한국건설(주)</td>', suffix_content)
+        self.assertIn('한국건설(주)에서 제공하는', suffix_content)
+        self.assertIn('한국건설(주)(이하 "회사")는', suffix_content)
+        self.assertNotIn('대영아이비에스', suffix_content)
+
+        # 4. 받침 있는 회사명 -> 조사 '은' 자동 선택
+        c2.is_default = False
+        c2.save(update_fields=['is_default'])
+        Company.objects.create(name='주식회사 한국건설', is_default=True)
+        res_batchim = self.client.get('/privacy/')
+        self.assertEqual(res_batchim.status_code, status.HTTP_200_OK)
+        self.assertIn('(주)한국건설(이하 "회사")은', res_batchim.content.decode('utf-8'))
 
     def test_app_version_endpoint_public_and_ignores_invalid_token(self):
         self.client.credentials(HTTP_AUTHORIZATION='Bearer invalid.expired.token')

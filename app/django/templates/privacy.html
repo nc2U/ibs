@@ -120,17 +120,17 @@
 <body>
   <main class="container">
     <header class="header">
-      <div class="brand">(주)대영아이비에스 · IBS 웍스</div>
+      <div class="brand">{{ company_name }} · IBS 웍스</div>
       <h1>개인정보처리방침</h1>
-      <p class="subtitle">본 방침은 (주)대영아이비에스가 제공하는 사내 통합 업무 플랫폼 및 모바일 앱(IBS 웍스) 이용자에게 적용됩니다.</p>
+      <p class="subtitle">본 방침은 {{ company_name }}에서 제공하는 사내 통합 업무 플랫폼 및 모바일 앱(IBS 웍스) 이용자에게 적용됩니다.</p>
     </header>
 
     <div class="notice-box">
-      <strong>사내 전용 서비스 안내:</strong> IBS 웍스는 (주)대영아이비에스 임직원 및 사전에 승인된 관계자를 위한 업무 전용 시스템이며, 일반 사용자 대상 회원가입 기능을 제공하지 않습니다.
+      <strong>사내 전용 서비스 안내:</strong> IBS 웍스는 {{ company_name }} 임직원 및 사전에 승인된 관계자를 위한 업무 전용 시스템이며, 일반 사용자 대상 회원가입 기능을 제공하지 않습니다.
     </div>
 
     <h2>1. 개인정보의 처리 목적</h2>
-    <p>(주)대영아이비에스(이하 "회사")는 다음의 목적을 위하여 개인정보를 처리합니다. 처리하고 있는 개인정보는 다음의 목적 이외의 용도로는 이용되지 않습니다.</p>
+    <p>{{ company_name }}(이하 "회사"){{ company_topic_particle }} 다음의 목적을 위하여 개인정보를 처리합니다. 처리하고 있는 개인정보는 다음의 목적 이외의 용도로는 이용되지 않습니다.</p>
     <ul>
       <li>사내 계정 인증, 접근 권한 관리 및 보안 유지</li>
       <li>업무(이슈)·회의록·할일 협업 및 워크스페이스 운영</li>
@@ -200,7 +200,7 @@
       <tbody>
         <tr>
           <th>운영 기관</th>
-          <td>(주)대영아이비에스</td>
+          <td>{{ company_name }}</td>
         </tr>
         <tr>
           <th>담당 부서</th>
@@ -222,7 +222,7 @@
     <p><strong>시행일자:</strong> 2027년 1월 1일</p>
 
     <footer class="footer">
-      <span>&copy; (주)대영아이비에스. All rights reserved.</span>
+      <span>&copy; {{ company_name }}. All rights reserved.</span>
       <a href="/">IBS 홈으로 이동</a>
     </footer>
   </main>
