@@ -496,3 +496,93 @@ class LedgerTransactionExportTests(TestCase):
         self.assertIn('유잔고계좌', values_all)
         self.assertIn('영잔고계좌', values_all)
 
+
+class ExcelAuditHardeningTests(TestCase):
+    """_excel 정밀검사 회귀 테스트"""
+
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.user = User.objects.create_user(
+            username='excel_audit_user',
+            email='excel_audit@example.com',
+            password='testpassword123',
+        )
+
+    def test_today_proxy_full_str_delegation(self):
+        current_today = timezone.localdate().strftime('%Y-%m-%d')
+        self.assertEqual(TODAY[:7], current_today[:7])
+        self.assertEqual(TODAY.strip(), current_today)
+        self.assertIn(current_today[:4], TODAY)
+        self.assertEqual(f'{TODAY:>12}', f'{current_today:>12}')
+        self.assertEqual(list(TODAY), list(current_today))
+        self.assertEqual(TODAY.find('-'), 4)
+        self.assertEqual(TODAY.count('-'), 2)
+
+    def test_dict_method_collision_and_private_attr_blocked(self):
+        data = {'clear': '완료', 'items': '항목A', 'values': '값B'}
+        self.assertEqual(ExcelExportMixin.get_field_value(data, 'clear'), '완료')
+        self.assertEqual(ExcelExportMixin.get_field_value(data, 'items'), '항목A')
+        self.assertEqual(ExcelExportMixin.get_field_value(data, 'values'), '값B')
+        # clear 메서드가 호출되어 dict가 비워지지 않아야 함
+        self.assertEqual(len(data), 3)
+
+        self.assertEqual(ExcelUtilsMixin.safe_get_attr(data, 'clear'), '완료')
+        self.assertEqual(len(data), 3)
+
+        # 비공개/매직 속성 차단
+        self.assertEqual(ExcelExportMixin.get_field_value(self.user, '__class__'), '')
+        self.assertEqual(ExcelExportMixin.get_field_value(self.user, '_state'), '')
+        self.assertEqual(ExcelUtilsMixin.safe_get_attr(self.user, '__class__', default='차단'), '차단')
+
+    def test_datetime_converted_to_local_timezone(self):
+        utc_dt = datetime.datetime(2026, 10, 23, 15, 30, tzinfo=datetime.timezone.utc)
+        # Asia/Seoul (UTC+9) -> 2026-10-24 00:30
+        self.assertEqual(ExcelExportMixin.get_field_value({'ts': utc_dt}, 'ts'), '2026-10-24 00:30')
+
+    def test_non_finite_numbers_handled_safely(self):
+        for val in (Decimal('NaN'), Decimal('Infinity'), Decimal('-Infinity'), float('nan'), float('inf')):
+            self.assertEqual(ExcelExportMixin.get_field_value({'v': val}, 'v'), '')
+            self.assertEqual(ExcelUtilsMixin.format_currency(val), '')
+
+    def test_response_security_headers_and_custom_ext(self):
+        output, workbook, worksheet = ExcelExportMixin.create_workbook('보안테스트')
+        worksheet.write(0, 0, 'ok')
+        response = ExcelExportMixin.create_response(output, workbook, 'sensitive_report')
+        self.assertEqual(response['Cache-Control'], 'no-store, private')
+        self.assertEqual(response['Pragma'], 'no-cache')
+        self.assertEqual(response['X-Content-Type-Options'], 'nosniff')
+
+        cd_csv = ExcelExportMixin.build_content_disposition('report.csv', ext='.csv')
+        self.assertIn('filename="report.csv"', cd_csv)
+        self.assertNotIn('.csv.csv', cd_csv)
+
+    def test_selected_columns_deduplicated(self):
+        req = self.factory.get('/excel/test/?col=3-1-2-1-3')
+        self.assertEqual(ProjectFilterMixin.get_selected_columns(req), [1, 2, 3])
+
+    def test_case_insensitive_bearer_auth(self):
+        from rest_framework_simplejwt.tokens import AccessToken
+        token = str(AccessToken.for_user(self.user))
+        request = self.factory.get('/excel/contracts/', HTTP_AUTHORIZATION=f'bearer {token}')
+        request.user = AnonymousUser()
+        response = ExcelExportMixin.as_view()(request)
+        self.assertEqual(response.status_code, 405)
+
+    def test_headers_sanitize_formulas(self):
+        import openpyxl
+        from io import BytesIO
+
+        output, workbook, worksheet = ExcelExportMixin.create_workbook('헤더테스트')
+        ExcelExportMixin().write_headers(worksheet, workbook, 0, [('=SUM(A1)', 'f1', 12)])
+        formats = AdvancedExcelMixin.create_format_objects(workbook)
+        next_row = AdvancedExcelMixin.write_multi_level_headers(
+            worksheet, workbook, 1, [[[0, 0, 0, 1, '@MALICIOUS']]], formats
+        )
+        self.assertEqual(next_row, 3)
+        workbook.close()
+        output.seek(0)
+        wb = openpyxl.load_workbook(BytesIO(output.getvalue()))
+        ws = wb.active
+        self.assertEqual(ws['A1'].value, "'=SUM(A1)")
+        self.assertEqual(ws['A2'].value, "'@MALICIOUS")
+

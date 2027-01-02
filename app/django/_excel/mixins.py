@@ -5,8 +5,11 @@ Excel Export Common Mixins
 """
 import datetime
 import io
+import logging
+import math
 import re
-from decimal import Decimal
+from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
 from urllib.parse import quote
 
 import xlsxwriter
@@ -18,6 +21,7 @@ from django.views.generic import View
 
 from project.models import Project
 
+logger = logging.getLogger(__name__)
 _MAX_BIGINT = 9_223_372_036_854_775_807
 
 
@@ -79,6 +83,39 @@ class _TodayProxy(str):
     def replace(self, old, new, count=-1):
         return self._val.replace(old, new, count)
 
+    def __getitem__(self, key):
+        return self._val[key]
+
+    def __contains__(self, item):
+        return item in self._val
+
+    def __iter__(self):
+        return iter(self._val)
+
+    def __format__(self, format_spec):
+        return format(self._val, format_spec)
+
+    def strip(self, chars=None):
+        return self._val.strip(chars)
+
+    def lstrip(self, chars=None):
+        return self._val.lstrip(chars)
+
+    def rstrip(self, chars=None):
+        return self._val.rstrip(chars)
+
+    def upper(self):
+        return self._val.upper()
+
+    def lower(self):
+        return self._val.lower()
+
+    def find(self, sub, *args):
+        return self._val.find(sub, *args)
+
+    def count(self, sub, *args):
+        return self._val.count(sub, *args)
+
 
 # 하위 호환성을 위해 TODAY 심볼 유지 (동적 프록시 적용)
 TODAY = _TodayProxy()
@@ -93,21 +130,26 @@ class ExcelExportMixin(LoginRequiredMixin, View):
         if not request.user.is_authenticated:
             raw_token = None
             auth_header = request.META.get('HTTP_AUTHORIZATION', '')
-            if auth_header.startswith('Bearer '):
-                raw_token = auth_header.split(' ', 1)[1].strip()
+            parts = auth_header.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == 'bearer':
+                raw_token = parts[1].strip()
 
             if not raw_token:
                 raw_token = request.COOKIES.get('accessToken') or request.COOKIES.get('token')
 
             if raw_token:
+                from rest_framework.exceptions import AuthenticationFailed
                 from rest_framework_simplejwt.authentication import JWTAuthentication
+                from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
                 try:
                     jwt_auth = JWTAuthentication()
                     validated_token = jwt_auth.get_validated_token(raw_token)
                     request.user = jwt_auth.get_user(validated_token)
                     request.auth = validated_token
-                except Exception:
+                except (InvalidToken, TokenError, AuthenticationFailed):
                     pass
+                except Exception:
+                    logger.warning("Unexpected error during JWT authentication in ExcelExportMixin", exc_info=True)
 
         # 2. 여전히 인증되지 않은 경우
         if not request.user.is_authenticated:
@@ -142,7 +184,9 @@ class ExcelExportMixin(LoginRequiredMixin, View):
         raw = str(filename or '').strip()
         # 제어문자, 따옴표, 슬래시, 역슬래시, 세미콜론 제거 및 상위 경로(..) 차단
         clean_name = re.sub(r'[\x00-\x1f\x7f"\\/;:]', '', raw).replace('..', '').strip()
-        if clean_name.lower().endswith('.xlsx'):
+        if ext and clean_name.lower().endswith(ext.lower()):
+            clean_name = clean_name[:-len(ext)]
+        elif clean_name.lower().endswith('.xlsx'):
             clean_name = clean_name[:-5]
         elif clean_name.lower().endswith('.xls'):
             clean_name = clean_name[:-4]
@@ -177,6 +221,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
             'in_memory': in_memory,
             'strings_to_formulas': False,
             'strings_to_urls': False,
+            'nan_inf_to_errors': True,
         }
         if constant_memory and not in_memory:
             options['constant_memory'] = True
@@ -276,7 +321,7 @@ class ExcelExportMixin(LoginRequiredMixin, View):
         for col_num, (header_name, field_name, width) in enumerate(headers):
             if header_name:  # 빈 헤더 제외
                 worksheet.set_column(col_num, col_num, width)
-                worksheet.write(row_num, col_num, header_name, h_format)
+                worksheet.write(row_num, col_num, self.sanitize_excel_cell(header_name), h_format)
 
         return row_num + 1
 
@@ -351,21 +396,24 @@ class ExcelExportMixin(LoginRequiredMixin, View):
             fields = field_name.split('__')
             value = obj
             for field in fields:
-                if hasattr(value, field):
-                    value = getattr(value, field)
-                elif isinstance(value, dict):
+                if not field or field.startswith('_'):
+                    return ''
+
+                # dict/Mapping 은 메서드명(items, values, clear 등) 충돌 방지를 위해 키 조회를 우선 수행
+                if isinstance(value, Mapping):
                     value = value.get(field, '')
+                elif hasattr(value, field):
+                    value = getattr(value, field)
+                    # choice 필드의 get_status_display 등 인자 없는 callable 속성 자동 평가
+                    if callable(value):
+                        try:
+                            value = value()
+                        except TypeError:
+                            pass
                 elif hasattr(value, 'get') and callable(getattr(value, 'get')):
                     value = value.get(field, '')
                 else:
                     return ''
-
-                # choice 필드의 get_status_display 등 인자 없는 callable 속성 자동 평가
-                if callable(value):
-                    try:
-                        value = value()
-                    except TypeError:
-                        pass
 
             if value is None:
                 return ''
@@ -374,19 +422,27 @@ class ExcelExportMixin(LoginRequiredMixin, View):
             if isinstance(value, bool):
                 return value
             if isinstance(value, Decimal):
+                if not value.is_finite():
+                    return ''
                 return float(value) if value % 1 else int(value)
-            if isinstance(value, (int, float)):
+            if isinstance(value, float):
+                if not math.isfinite(value):
+                    return ''
+                return value
+            if isinstance(value, int):
                 return value
 
-            # 2. 날짜/시간 포맷팅 (datetime은 date의 서브클래스이므로 먼저 검사)
+            # 2. 날짜/시간 포맷팅 (datetime은 date의 서브클래스이므로 먼저 검사, aware는 로컬 타임존 변환)
             if isinstance(value, datetime.datetime):
+                if timezone.is_aware(value):
+                    value = timezone.localtime(value)
                 return value.strftime('%Y-%m-%d %H:%M')
             elif isinstance(value, datetime.date):
                 return value.strftime('%Y-%m-%d')
 
             # 3. 기타 값은 문자열 반환
             return str(value)
-        except (AttributeError, KeyError, TypeError):
+        except (AttributeError, KeyError, TypeError, InvalidOperation):
             return ''
 
     @staticmethod
@@ -401,6 +457,9 @@ class ExcelExportMixin(LoginRequiredMixin, View):
             content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         )
         response['Content-Disposition'] = ExcelExportMixin.build_content_disposition(filename)
+        response['Cache-Control'] = 'no-store, private'
+        response['Pragma'] = 'no-cache'
+        response['X-Content-Type-Options'] = 'nosniff'
         return response
 
 
@@ -430,7 +489,7 @@ class ProjectFilterMixin:
         col_param = request.GET.get('col', '')
         if col_param:
             try:
-                return sorted([int(c) for c in col_param.split('-') if c.isdigit()])
+                return sorted({int(c) for c in col_param.split('-') if c.isdigit()})
             except (ValueError, TypeError):
                 return []
         return []
@@ -449,9 +508,13 @@ class ExcelUtilsMixin:
                 clean_str = amount.replace(',', '').strip()
                 amount = float(clean_str) if '.' in clean_str else int(clean_str)
             elif isinstance(amount, Decimal):
+                if not amount.is_finite():
+                    return ''
                 amount = float(amount) if amount % 1 else int(amount)
+            if isinstance(amount, float) and not math.isfinite(amount):
+                return ''
             return f"{amount:,}"
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, InvalidOperation):
             return str(amount)
 
     @staticmethod
@@ -478,20 +541,22 @@ class ExcelUtilsMixin:
             attrs = attr_path.split('__')
             result = obj
             for attr in attrs:
-                if hasattr(result, attr):
-                    result = getattr(result, attr)
-                elif isinstance(result, dict):
+                if not attr or attr.startswith('_'):
+                    return default
+
+                if isinstance(result, Mapping):
                     result = result.get(attr, default)
+                elif hasattr(result, attr):
+                    result = getattr(result, attr)
+                    if callable(result):
+                        try:
+                            result = result()
+                        except TypeError:
+                            pass
                 elif hasattr(result, 'get') and callable(getattr(result, 'get')):
                     result = result.get(attr, default)
                 else:
                     return default
-
-                if callable(result):
-                    try:
-                        result = result()
-                    except TypeError:
-                        pass
 
             return result if result is not None else default
         except (AttributeError, TypeError):
@@ -554,6 +619,7 @@ class AdvancedExcelMixin:
     @staticmethod
     def write_multi_level_headers(worksheet, workbook, row_num, header_structure, formats):
         """다단계 헤더 작성"""
+        max_row = row_num + len(header_structure) - 1
         for level, headers in enumerate(header_structure):
             current_row = row_num + level
             worksheet.set_row(current_row, 23)
@@ -561,16 +627,20 @@ class AdvancedExcelMixin:
             for header_info in headers:
                 if len(header_info) == 5:  # [start_col, end_col, start_row, end_row, text]
                     start_col, end_col, start_row, end_row, text = header_info
+                    safe_text = ExcelExportMixin.sanitize_excel_cell(text)
+                    target_end_row = current_row + end_row
+                    if target_end_row > max_row:
+                        max_row = target_end_row
                     if start_col == end_col and start_row == end_row:
-                        worksheet.write(current_row + start_row, start_col, text, formats['header'])
+                        worksheet.write(current_row + start_row, start_col, safe_text, formats['header'])
                     else:
                         worksheet.merge_range(
                             current_row + start_row, start_col,
-                            current_row + end_row, end_col,
-                            text, formats['header']
+                            target_end_row, end_col,
+                            safe_text, formats['header']
                         )
 
-        return row_num + len(header_structure)
+        return max_row + 1
 
     @staticmethod
     def write_summary_row(worksheet, workbook, row_num, data, formats, summary_format=None):
@@ -597,84 +667,3 @@ class AdvancedExcelMixin:
         """컬럼 너비 일괄 설정"""
         for col_num, width in enumerate(widths):
             worksheet.set_column(col_num, col_num, width)
-
-
-class XlwtStyleMixin:
-    """xlwt 라이브러리용 스타일 생성 믹스인"""
-
-    @staticmethod
-    def create_xlwt_styles():
-        """
-        xlwt용 재사용 가능한 스타일 세트 생성
-        xlwt는 최대 4094개의 스타일만 지원하므로 미리 생성하여 재사용
-
-        Returns:
-            dict: 스타일 이름을 키로 하는 xlwt.XFStyle 객체 딕셔너리
-        """
-        import xlwt
-
-        # 기본 스타일 (왼쪽 정렬)
-        style_default = xlwt.XFStyle()
-        style_default.borders.left = 1
-        style_default.borders.right = 1
-        style_default.borders.top = 1
-        style_default.borders.bottom = 1
-        style_default.alignment.vert = style_default.alignment.VERT_CENTER
-
-        # 가운데 정렬 스타일
-        style_center = xlwt.XFStyle()
-        style_center.borders.left = 1
-        style_center.borders.right = 1
-        style_center.borders.top = 1
-        style_center.borders.bottom = 1
-        style_center.alignment.vert = style_center.alignment.VERT_CENTER
-        style_center.alignment.horz = style_center.alignment.HORZ_CENTER
-
-        # 오른쪽 정렬 스타일
-        style_right = xlwt.XFStyle()
-        style_right.borders.left = 1
-        style_right.borders.right = 1
-        style_right.borders.top = 1
-        style_right.borders.bottom = 1
-        style_right.alignment.vert = style_right.alignment.VERT_CENTER
-        style_right.alignment.horz = style_right.alignment.HORZ_RIGHT
-
-        # 날짜 스타일 (가운데 정렬 + 날짜 포맷)
-        style_date = xlwt.XFStyle()
-        style_date.borders.left = 1
-        style_date.borders.right = 1
-        style_date.borders.top = 1
-        style_date.borders.bottom = 1
-        style_date.alignment.vert = style_date.alignment.VERT_CENTER
-        style_date.alignment.horz = style_date.alignment.HORZ_CENTER
-        style_date.num_format_str = 'yyyy-mm-dd'
-
-        # 금액 스타일 (숫자 포맷)
-        style_amount = xlwt.XFStyle()
-        style_amount.borders.left = 1
-        style_amount.borders.right = 1
-        style_amount.borders.top = 1
-        style_amount.borders.bottom = 1
-        style_amount.alignment.vert = style_amount.alignment.VERT_CENTER
-        style_amount.num_format_str = '#,##0'
-
-        # 헤더 스타일 (굵게 + 회색 배경 + 가운데 정렬)
-        style_header = xlwt.XFStyle()
-        style_header.font.bold = True
-        style_header.borders.left = 1
-        style_header.borders.right = 1
-        style_header.borders.top = 1
-        style_header.borders.bottom = 1
-        style_header.alignment.vert = style_header.alignment.VERT_CENTER
-        style_header.alignment.horz = style_header.alignment.HORZ_CENTER
-        style_header.pattern.pattern = xlwt.Pattern.SOLID_PATTERN
-        style_header.pattern.pattern_fore_colour = 22  # 회색
-
-        return {
-            'default': style_default,
-            'center': style_center,
-            'right': style_right,
-            'date': style_date,
-            'amount': style_amount,
-            'header': style_header,
-        }
