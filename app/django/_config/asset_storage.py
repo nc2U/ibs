@@ -1,6 +1,9 @@
+import logging
 import urllib.parse
 from django.conf import settings
 from storages.backends.s3boto3 import S3Boto3Storage
+
+logger = logging.getLogger(__name__)
 
 
 class MediaStorage(S3Boto3Storage):
@@ -26,6 +29,16 @@ class MediaStorage(S3Boto3Storage):
         prefix = f"/{parts[1]}" if len(parts) > 1 else ""
 
         parsed = urllib.parse.urlsplit(generated_url)
+
+        # SigV4 서명은 host를 포함하므로, 호스트가 다른 경우 사후 치환 시 403 SignatureDoesNotMatch 발생
+        if self.querystring_auth and parsed.netloc and target_host != parsed.netloc:
+            logger.warning(
+                "Skipping MediaStorage host rewrite for signed URL (signed=%s, target=%s) to preserve SigV4 signature.",
+                parsed.netloc,
+                target_host,
+            )
+            return generated_url
+
         path = parsed.path
 
         # 이미 경로에 버킷 prefix가 포함되어 있는지 확인하여 중복 방지

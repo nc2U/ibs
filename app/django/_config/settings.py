@@ -14,6 +14,7 @@ import sys
 from datetime import timedelta
 from pathlib import Path
 
+from celery.schedules import crontab
 from decouple import config, Csv
 from django.core.exceptions import ImproperlyConfigured
 
@@ -43,11 +44,11 @@ def _resolve_allowed_hosts(debug: bool, raw_hosts: list[str], domain_name: str =
 
 
 def _validate_production_secret_key(debug: bool, secret_key: str, argv: list[str]) -> None:
-    """운영 환경(DEBUG=False)에서 빌드 전용 커맨드 외 기동 시 기본/빈 SECRET_KEY 사용을 차단합니다."""
+    """운영 환경(DEBUG=False)에서 빌드 전용 커맨드 외 기동 시 기본/빈/짧은 SECRET_KEY 사용을 차단합니다."""
     is_offline_cmd = len(argv) > 1 and argv[1] in _OFFLINE_MGMT_COMMANDS
-    if not debug and not is_offline_cmd and (not secret_key or secret_key == 'SECRET_KEY'):
+    if not debug and not is_offline_cmd and (not secret_key or secret_key == 'SECRET_KEY' or len(secret_key) < 32):
         raise ImproperlyConfigured(
-            'Production 환경(DEBUG=False)에서는 기본값("SECRET_KEY")이나 빈 SECRET_KEY를 사용할 수 없습니다.'
+            'Production 환경(DEBUG=False)에서는 기본값("SECRET_KEY"), 빈 값 또는 32자 미만의 SECRET_KEY를 사용할 수 없습니다.'
         )
 
 
@@ -76,15 +77,16 @@ if DEBUG:
     CSRF_COOKIE_SECURE = False
     SESSION_COOKIE_SECURE = False
 else:
-    CSRF_COOKIE_SAMESITE = "None"
-    SESSION_COOKIE_SAMESITE = "None"
+    CSRF_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SAMESITE = "Lax"
     CSRF_COOKIE_SECURE = True
     SESSION_COOKIE_SECURE = True
-    SESSION_COOKIE_DOMAIN = config('SESSION_COOKIE_DOMAIN', default='')
-    CSRF_COOKIE_DOMAIN = config('CSRF_COOKIE_DOMAIN', default='')
+    SESSION_COOKIE_DOMAIN = config('SESSION_COOKIE_DOMAIN', default='') or None
+    CSRF_COOKIE_DOMAIN = config('CSRF_COOKIE_DOMAIN', default='') or None
     # 프로덕션 보안 헤더 강화
     SECURE_CONTENT_TYPE_NOSNIFF = True
     X_FRAME_OPTIONS = 'DENY'
+    SECURE_REFERRER_POLICY = 'strict-origin-when-cross-origin'
     SECURE_HSTS_SECONDS = config('SECURE_HSTS_SECONDS', default=31536000, cast=int)
     SECURE_HSTS_INCLUDE_SUBDOMAINS = config('SECURE_HSTS_INCLUDE_SUBDOMAINS', default=True, cast=bool)
     SECURE_HSTS_PRELOAD = config('SECURE_HSTS_PRELOAD', default=True, cast=bool)
@@ -196,7 +198,7 @@ CHANNEL_LAYERS = {
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-DATABASE_TYPE = config('DATABASE_TYPE', default='postgres')  # postgres | maraidb - selected docker db app
+DATABASE_TYPE = config('DATABASE_TYPE', default='postgres')  # postgres | mariadb - selected docker db app
 DB_ENGINE = 'postgresql' if DATABASE_TYPE == 'postgres' else 'mysql'
 DATABASE_NAME = config('DATABASE_NAME', default='')
 DATABASE_USER = config('DATABASE_USER', default='')
@@ -293,6 +295,7 @@ AWS_STORAGE_BUCKET_NAME = config('AWS_STORAGE_BUCKET_NAME', default='')
 AWS_S3_ACCESS_KEY_ID = config('AWS_S3_ACCESS_KEY_ID', default='')
 AWS_S3_SECRET_ACCESS_KEY = config('AWS_S3_SECRET_ACCESS_KEY', default='')
 AWS_REGION = config('AWS_REGION', default='ap-northeast-2')
+AWS_S3_REGION_NAME = config('AWS_S3_REGION_NAME', default=AWS_REGION)
 AWS_S3_ENDPOINT_URL = config('AWS_S3_ENDPOINT_URL', default='')  # ex: https://s3.dyibs.com
 
 _use_s3 = bool(AWS_STORAGE_BUCKET_NAME and AWS_S3_ENDPOINT_URL)
@@ -305,10 +308,6 @@ STORAGES = {
         "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage",
     },
 }
-
-DEFAULT_FILE_STORAGE = ('_config.asset_storage.MediaStorage'
-                        if _use_s3 else
-                        'django.core.files.storage.FileSystemStorage')
 
 # 각 media 파일에 관한 URL prefix
 # S3/MinIO 사용 시 Pre-signed URL이 자동 생성되므로 MEDIA_URL은 폴백용
@@ -353,6 +352,7 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 LOGIN_REDIRECT_URL = '/'
 LOGOUT_REDIRECT_URL = '/'
 
+ACCOUNT_ADAPTER = 'accounts.adapters.NoSignupAccountAdapter'
 ACCOUNT_LOGIN_METHODS = ['email']
 ACCOUNT_SIGNUP_FIELDS = ['username*', 'email*', 'password1*']
 
@@ -396,6 +396,9 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'anon': '20/hour',
         'user': '5000/hour',
+        'jwt_token_obtain': '60/hour',
+        'jwt_token_refresh': '240/hour',
+        'jwt_token_verify': '240/hour',
         'company_philosophy_public': '600/hour',
         'app_version_public': '600/hour',
         'notice_sms': '60/hour',
@@ -464,8 +467,7 @@ CELERY_TASK_SOFT_TIME_LIMIT = 25 * 60  # 25분
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_TASK_ACKS_LATE = True
 CELERY_WORKER_MAX_TASKS_PER_CHILD = 1000
-
-from celery.schedules import crontab
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
 CELERY_BEAT_SCHEDULE = {
     'purge-expired-contractor-rrns': {

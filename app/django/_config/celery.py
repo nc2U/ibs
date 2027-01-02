@@ -11,7 +11,3 @@ app.config_from_object('django.conf:settings', namespace='CELERY')
 
 # Django 앱에서 task 자동 탐색
 app.autodiscover_tasks()
-
-@app.task(bind=True, ignore_result=True)
-def debug_task(self):
-    print(f'Request: {self.request!r}')

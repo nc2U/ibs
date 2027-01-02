@@ -573,11 +573,13 @@ class PasswordAndAuthSecurityTests(APITestCase):
         from django.core.exceptions import ImproperlyConfigured
         from _config.settings import _resolve_allowed_hosts, _validate_production_secret_key
 
-        # DEBUG=False, 런타임(daphne)에서 기본/빈 SECRET_KEY 차단
+        # DEBUG=False, 런타임(daphne)에서 기본/빈/짧은 SECRET_KEY 차단
         with self.assertRaises(ImproperlyConfigured):
             _validate_production_secret_key(False, 'SECRET_KEY', ['daphne', '_config.asgi:application'])
         with self.assertRaises(ImproperlyConfigured):
             _validate_production_secret_key(False, '', ['celery', '-A', '_config', 'worker'])
+        with self.assertRaises(ImproperlyConfigured):
+            _validate_production_secret_key(False, 'short-key-under-32', ['daphne'])
 
         # Docker 빌드 단계(collectstatic)는 SECRET_KEY 미주입 상태여도 허용
         _validate_production_secret_key(False, 'SECRET_KEY', ['manage.py', 'collectstatic', '--noinput'])
@@ -592,3 +594,53 @@ class PasswordAndAuthSecurityTests(APITestCase):
 
         # DEBUG=True 에서 비어있으면 '*' 폴백
         self.assertEqual(_resolve_allowed_hosts(True, []), ['*'])
+
+        # django-storages가 실제로 참조하는 AWS_S3_REGION_NAME 설정 존재 확인
+        from django.conf import settings
+        self.assertEqual(settings.AWS_S3_REGION_NAME, settings.AWS_REGION)
+
+    def test_config_security_hardening(self):
+        """_config 정밀검사 회귀 테스트: allauth 가입 차단, POST 로그아웃, JWT 스로틀 분리, 라우터 폴백 로깅"""
+        from _config.database_router import MasterSlaveRouter
+        from _config.urls import (
+            JWTTokenObtainThrottle,
+            JWTTokenRefreshThrottle,
+            JWTTokenVerifyThrottle,
+            ThrottledTokenObtainPairView,
+            ThrottledTokenRefreshView,
+            ThrottledTokenVerifyView,
+        )
+
+        # 1. django-allauth 직접 회원가입 차단
+        res_signup_get = self.client.get('/accounts/signup/')
+        self.assertNotContains(res_signup_get, 'name="password1"', status_code=res_signup_get.status_code)
+        res_signup_post = self.client.post('/accounts/signup/', {
+            'username': 'blocked_allauth',
+            'email': 'blocked_allauth@test.com',
+            'password1': 'StrongPass1234!',
+        })
+        self.assertFalse(User.objects.filter(email='blocked_allauth@test.com').exists())
+        self.assertIn(res_signup_post.status_code, (status.HTTP_200_OK, status.HTTP_302_FOUND, status.HTTP_403_FORBIDDEN))
+
+        # 2. custom_logout: GET 차단(405), POST 허용 및 오픈 리다이렉트 방어
+        self.assertEqual(self.client.get('/logout/').status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        res_logout_ok = self.client.post('/logout/', {'next': '/book/'})
+        self.assertEqual(res_logout_ok.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(res_logout_ok['Location'], '/book/')
+
+        res_logout_evil = self.client.post('/logout/', {'next': 'https://evil.example.com/'})
+        self.assertEqual(res_logout_evil.status_code, status.HTTP_302_FOUND)
+        self.assertEqual(res_logout_evil['Location'], '/accounts/login/')
+
+        # 3. SimpleJWT 뷰 전용 스로틀 버킷 분리 확인
+        self.assertEqual(ThrottledTokenObtainPairView.throttle_classes, [JWTTokenObtainThrottle])
+        self.assertEqual(ThrottledTokenRefreshView.throttle_classes, [JWTTokenRefreshThrottle])
+        self.assertEqual(ThrottledTokenVerifyView.throttle_classes, [JWTTokenVerifyThrottle])
+
+        # 4. MasterSlaveRouter 장애 폴백 및 경고 로그 기록 확인
+        router = MasterSlaveRouter()
+        router._is_k8s = True
+        with patch('_config.database_router.connections', {'replica': None}):
+            with self.assertLogs('_config.database_router', level='WARNING') as cm:
+                self.assertFalse(router._check_replica_available())
+            self.assertTrue(any('falling back to default' in msg for msg in cm.output))

@@ -26,9 +26,13 @@
 
                             <ul class="dropdown-menu dropdown-menu-right" role="menu" style="position:absolute;">
                                 <li style="text-align: center;">
-                                    <a class="dropdown-item" href="{% url 'custom_logout' %}?next={{ request.path }}">
-                                        Sign out
-                                    </a>
+                                    <form method="post" action="{% url 'custom_logout' %}" style="margin: 0;">
+                                        {% csrf_token %}
+                                        <input type="hidden" name="next" value="{{ request.path }}">
+                                        <button type="submit" class="dropdown-item" style="cursor: pointer;">
+                                            Sign out
+                                        </button>
+                                    </form>
                                 </li>
                             </ul>
                         </li>

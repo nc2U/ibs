@@ -14,14 +14,31 @@ os.environ.setdefault('DJANGO_SETTINGS_MODULE', '_config.settings')
 django_asgi_app = get_asgi_application()
 
 from channels.routing import ProtocolTypeRouter, URLRouter
+from channels.security.websocket import AllowedHostsOriginValidator
 from chat.middleware import JWTAuthMiddleware
 import chat.routing
 
+
+class OptionalOriginValidator:
+    """브라우저(Origin 헤더 존재)만 ALLOWED_HOSTS 기준으로 검증하고, 네이티브 앱(Origin 없음)은 허용합니다."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.strict = AllowedHostsOriginValidator(inner)
+
+    async def __call__(self, scope, receive, send):
+        has_origin = any(k.lower() == b'origin' for k, _ in scope.get('headers', ()))
+        app = self.strict if has_origin else self.inner
+        return await app(scope, receive, send)
+
+
 application = ProtocolTypeRouter({
     'http': django_asgi_app,
-    'websocket': JWTAuthMiddleware(
-        URLRouter(
-            chat.routing.websocket_urlpatterns
+    'websocket': OptionalOriginValidator(
+        JWTAuthMiddleware(
+            URLRouter(
+                chat.routing.websocket_urlpatterns
+            )
         )
     ),
 })

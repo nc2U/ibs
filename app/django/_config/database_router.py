@@ -1,8 +1,12 @@
+import logging
 import os
+import threading
 import time
 from django.conf import settings
 from django.db import connection, connections
 from django.db.utils import OperationalError
+
+logger = logging.getLogger(__name__)
 
 
 class MasterSlaveRouter:
@@ -11,32 +15,47 @@ class MasterSlaveRouter:
     def __init__(self):
         self._replica_enabled = False
         self._last_checked = 0
+        self._lock = threading.Lock()
         self._is_k8s = bool('KUBERNETES_SERVICE_HOST' in os.environ or getattr(settings, 'KUBERNETES_SERVICE_HOST', None))
 
     def _check_replica_available(self):
-        """replica 데이터베이스 연결 가능 여부 주기적 확인 (TTL 60초)"""
+        """replica 데이터베이스 연결 가능 여부 주기적 확인 (스레드 안전, TTL 60초)"""
         # Kubernetes 환경이 아니면 replica 사용 안함
         if not self._is_k8s:
             return False
 
         now = time.time()
-        # 캐시 TTL이 유효하면 기존 상태 즉시 반환
+        # 캐시 TTL이 유효하면 락 없이 기존 상태 즉시 반환
         if (now - self._last_checked) < self.CHECK_INTERVAL:
             return self._replica_enabled
 
-        self._last_checked = now
-        try:
-            if 'replica' not in connections:
-                self._replica_enabled = False
-                return False
-            replica_conn = connections['replica']
-            replica_conn.ensure_connection()
-            self._replica_enabled = True
-        except (OperationalError, KeyError, Exception):
-            # replica 연결 실패 시 default 사용으로 안전하게 폴백
-            self._replica_enabled = False
+        with self._lock:
+            now = time.time()
+            if (now - self._last_checked) < self.CHECK_INTERVAL:
+                return self._replica_enabled
 
-        return self._replica_enabled
+            was_enabled = self._replica_enabled
+            was_checked = self._last_checked > 0
+            self._last_checked = now
+            try:
+                if 'replica' not in connections:
+                    self._replica_enabled = False
+                    return False
+                replica_conn = connections['replica']
+                replica_conn.ensure_connection()
+                self._replica_enabled = True
+                if not was_enabled and was_checked:
+                    logger.info("Replica database connection restored; resuming read routing to replica.")
+            except (OperationalError, KeyError, Exception) as exc:
+                # replica 연결 실패 시 default 사용으로 안전하게 폴백 및 상태 전환 시 경고 기록
+                self._replica_enabled = False
+                if was_enabled or not was_checked:
+                    logger.warning(
+                        "Replica database unavailable; falling back to default database: %s",
+                        exc,
+                    )
+
+            return self._replica_enabled
 
     def db_for_read(self, model, **hints):
         # 1. 쓰기 트랜잭션(atomic) 블록 내부인 경우 정합성(Read-your-own-writes)을 위해 항상 primary(default) 사용

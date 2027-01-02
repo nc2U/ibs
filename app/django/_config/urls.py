@@ -22,7 +22,9 @@ from django.http import JsonResponse
 from django.shortcuts import redirect
 from django.urls import path, include
 from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.decorators.http import require_POST
 from django.views.generic import TemplateView
+from rest_framework.throttling import SimpleRateThrottle
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenVerifyView,
@@ -60,9 +62,52 @@ def health_check(request):
     return health_ready(request)
 
 
+class JWTTokenObtainThrottle(SimpleRateThrottle):
+    """사내 NAT 단일 IP 환경의 로그인 스로틀 버킷 분리"""
+    scope = 'jwt_token_obtain'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {'scope': self.scope, 'ident': self.get_ident(request)}
+
+
+class JWTTokenRefreshThrottle(SimpleRateThrottle):
+    """모바일/웹 토큰 갱신 전용 스로틀 버킷 분리"""
+    scope = 'jwt_token_refresh'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {'scope': self.scope, 'ident': self.get_ident(request)}
+
+
+class JWTTokenVerifyThrottle(SimpleRateThrottle):
+    """토큰 검증 전용 스로틀 버킷 분리"""
+    scope = 'jwt_token_verify'
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {'scope': self.scope, 'ident': self.get_ident(request)}
+
+
+class ThrottledTokenObtainPairView(TokenObtainPairView):
+    throttle_classes = [JWTTokenObtainThrottle]
+
+
+class ThrottledTokenRefreshView(TokenRefreshView):
+    throttle_classes = [JWTTokenRefreshThrottle]
+
+
+class ThrottledTokenVerifyView(TokenVerifyView):
+    throttle_classes = [JWTTokenVerifyThrottle]
+
+
+@require_POST
 def custom_logout(request):
-    next_url = request.GET.get('redirect', '/accounts/login/')  # 기본값은 로그인 페이지
-    allowed_hosts = set(settings.ALLOWED_HOSTS) | {request.get_host()}
+    next_url = (
+        request.POST.get('next')
+        or request.POST.get('redirect')
+        or request.GET.get('next')
+        or request.GET.get('redirect')
+        or '/accounts/login/'
+    )
+    allowed_hosts = {h for h in settings.ALLOWED_HOSTS if h != '*'} | {request.get_host()}
     if not url_has_allowed_host_and_scheme(
         url=next_url,
         allowed_hosts=allowed_hosts,
@@ -83,13 +128,12 @@ urlpatterns = [
 
     path('admin/', admin.site.urls),
     path('api/v1/', include('apiV1.urls')),
-    path('api-auth/', include('rest_framework.urls')),
     # OpenAPI 스키마/문서: 슈퍼유저 전용
     path('api/schema/', SpectacularAPIView.as_view(permission_classes=[IsSuperUserOnly]), name='schema'),
     path('api/docs/', SpectacularSwaggerView.as_view(url_name='schema', permission_classes=[IsSuperUserOnly]), name='swagger-ui'),
-    path('api/v1/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
-    path('api/v1/token/verify/', TokenVerifyView.as_view(), name='token_verify'),
-    path('api/v1/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('api/v1/token/', ThrottledTokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('api/v1/token/verify/', ThrottledTokenVerifyView.as_view(), name='token_verify'),
+    path('api/v1/token/refresh/', ThrottledTokenRefreshView.as_view(), name='token_refresh'),
 
     path('pdf/', include('_pdf.urls')),
     path('excel/', include('_excel.urls')),
@@ -103,6 +147,7 @@ urlpatterns = [
     path('', install_check, name='home'),
 ]
 
-# DEBUG 모드에서 MEDIA 파일 제공
+# DEBUG 모드에서 DRF Browsable API 및 MEDIA 파일 제공
 if settings.DEBUG:
+    urlpatterns += [path('api-auth/', include('rest_framework.urls'))]
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
